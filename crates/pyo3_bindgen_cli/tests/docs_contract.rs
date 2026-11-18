@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used)]
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+use std::{env, fs, process, thread, time};
 
 /// Repository-locating variables, as `git rev-parse --local-env-vars` lists them. Git exports
 /// `GIT_DIR` and `GIT_INDEX_FILE` to hooks, absolute in a linked worktree, so a `git` child that
@@ -39,16 +42,14 @@ impl DocumentationFixture {
     fn empty() -> Self {
         // The clock alone does not separate fixtures that parallel tests create at once.
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nonce = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pyo3_bindgen_docs_{}_{nonce}_{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path).unwrap();
+        let path =
+            env::temp_dir().join(format!("pyo3_bindgen_docs_{}_{nonce}_{id}", process::id()));
+        fs::create_dir(&path).unwrap();
         Self(path)
     }
 
@@ -64,9 +65,9 @@ impl DocumentationFixture {
             "git init should create the documentation fixture: {}",
             String::from_utf8_lossy(&init.stderr)
         );
-        std::fs::create_dir(fixture.0.join("scripts")).unwrap();
-        std::fs::create_dir_all(fixture.0.join("docs/nested")).unwrap();
-        std::fs::copy(
+        fs::create_dir(fixture.0.join("scripts")).unwrap();
+        fs::create_dir_all(fixture.0.join("docs/nested")).unwrap();
+        fs::copy(
             workspace_root().join("scripts/check-docs.sh"),
             fixture.0.join("scripts/check-docs.sh"),
         )
@@ -83,10 +84,10 @@ impl DocumentationFixture {
     }
 
     fn write(&self, path: &str, contents: &str) {
-        std::fs::write(self.0.join(path), contents).unwrap();
+        fs::write(self.0.join(path), contents).unwrap();
     }
 
-    fn check(&self) -> std::process::Output {
+    fn check(&self) -> Output {
         without_git_repository_environment(&mut Command::new("bash"))
             .arg(self.0.join("scripts/check-docs.sh"))
             .current_dir(&self.0)
@@ -98,14 +99,14 @@ impl DocumentationFixture {
 
 impl Drop for DocumentationFixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .and_then(std::path::Path::parent)
+        .and_then(Path::parent)
         .expect("CLI crate is nested below the workspace root")
         .to_path_buf()
 }
@@ -151,7 +152,7 @@ fn documentation_contract_covers_nested_new_files_and_root_links() {
         "documentation error should identify the nested file\nstderr:\n{}",
         String::from_utf8_lossy(&orphan.stderr)
     );
-    std::fs::remove_file(fixture.0.join("docs/nested/unfinished.md")).unwrap();
+    fs::remove_file(fixture.0.join("docs/nested/unfinished.md")).unwrap();
 
     fixture.write("README.md", "[Missing](deleted-public-fixture.md)\n");
     let broken = fixture.check();
@@ -198,9 +199,9 @@ fn fixture_ignores_the_callers_git_repository_environment() {
         "git should create the separate repository fixture: {}",
         String::from_utf8_lossy(&init.stderr)
     );
-    let config = std::fs::read(git_dir.join("config")).unwrap();
+    let config = fs::read(git_dir.join("config")).unwrap();
 
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "documentation_contract_covers_nested_new_files_and_root_links",
@@ -217,7 +218,7 @@ fn fixture_ignores_the_callers_git_repository_environment() {
         String::from_utf8_lossy(&output.stderr),
     );
     assert_eq!(
-        std::fs::read(git_dir.join("config")).unwrap(),
+        fs::read(git_dir.join("config")).unwrap(),
         config,
         "the fixture test should leave the caller's Git config unchanged"
     );
@@ -228,8 +229,8 @@ fn concurrent_fixtures_get_distinct_directories() {
     // Tests run on parallel threads of one process, so fixtures created at the same instant
     // must still get distinct directories (`create_dir` failed with `EEXIST`).
     const THREADS: usize = 64;
-    let start = std::sync::Barrier::new(THREADS);
-    std::thread::scope(|scope| {
+    let start = Barrier::new(THREADS);
+    thread::scope(|scope| {
         // Every thread must start before the first join, or the barrier never opens.
         let mut creators = Vec::with_capacity(THREADS);
         for _ in 0..THREADS {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs, process};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -11,7 +12,7 @@ struct TestDirectory(PathBuf);
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -29,7 +30,7 @@ fn workspace_root() -> Option<PathBuf> {
             .parent()
             .and_then(Path::parent)
             .expect("CLI source-tree manifest must have a workspace parent");
-        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_else(|error| {
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_else(|error| {
             panic!(
                 "release identity test requires the source workspace manifest {}: {error}",
                 root.join("Cargo.toml").display()
@@ -44,7 +45,7 @@ fn workspace_root() -> Option<PathBuf> {
     }
 
     let root = manifest_dir.ancestors().find(|directory| {
-        std::fs::read_to_string(directory.join("Cargo.toml"))
+        fs::read_to_string(directory.join("Cargo.toml"))
             .is_ok_and(|manifest| manifest.contains("[workspace]"))
     });
     if let Some(root) = root {
@@ -52,7 +53,7 @@ fn workspace_root() -> Option<PathBuf> {
     }
 
     assert!(
-        std::env::var_os("PYO3_BINDGEN_REQUIRE_WORKSPACE").is_none(),
+        env::var_os("PYO3_BINDGEN_REQUIRE_WORKSPACE").is_none(),
         "release identity test requires the source workspace; packaged-archive runs may omit it only when PYO3_BINDGEN_REQUIRE_WORKSPACE is unset"
     );
     eprintln!(
@@ -64,12 +65,12 @@ fn workspace_root() -> Option<PathBuf> {
 fn write_executable(path: &Path, source: &str) {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::write(path, source).expect("release fixture should be writable");
-    let mut permissions = std::fs::metadata(path)
+    fs::write(path, source).expect("release fixture should be writable");
+    let mut permissions = fs::metadata(path)
         .expect("release fixture metadata should be readable")
         .permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions).expect("release fixture should be executable");
+    fs::set_permissions(path, permissions).expect("release fixture should be executable");
 }
 
 fn assert_output_success(name: &str, output: &Output) {
@@ -185,17 +186,17 @@ fn release_identity_is_pinned_and_checked_offline() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock should follow the Unix epoch")
         .as_nanos();
-    let directory_path = std::env::temp_dir().join(format!(
+    let directory_path = env::temp_dir().join(format!(
         "pyo3-bindgen-release-repository-{}-{nonce}-{}",
-        std::process::id(),
+        process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir(&directory_path).expect("release fixture directory should be exclusive");
+    fs::create_dir(&directory_path).expect("release fixture directory should be exclusive");
     let directory = TestDirectory(directory_path);
 
     let toolchain_root = directory.0.join("toolchain");
     let toolchain_bin = toolchain_root.join("bin");
-    std::fs::create_dir_all(&toolchain_bin).expect("toolchain fixture should be creatable");
+    fs::create_dir_all(&toolchain_bin).expect("toolchain fixture should be creatable");
     let cargo = directory.0.join("cargo");
     let rustup = directory.0.join("rustup");
     let git = directory.0.join("git");
@@ -241,7 +242,7 @@ exit 0
     );
 
     let mut python_candidates = Vec::<PathBuf>::new();
-    if let Some(configured) = std::env::var_os("PYO3_PYTHON") {
+    if let Some(configured) = env::var_os("PYO3_PYTHON") {
         python_candidates.push(PathBuf::from(configured));
     }
     python_candidates.push(PathBuf::from("python3"));
@@ -337,7 +338,7 @@ exit 0
     let preflight = root.join("scripts/release-preflight.sh");
     let publisher = root.join("scripts/publish-workspace.sh");
     for script in [&preflight, &publisher] {
-        let source = std::fs::read_to_string(script).expect("release script should be readable");
+        let source = fs::read_to_string(script).expect("release script should be readable");
         assert_eq!(
             source
                 .matches("release_common_validate_public_repository_url")
@@ -349,10 +350,9 @@ exit 0
     }
 
     for repository_url in accepted {
-        std::fs::write(&metadata, metadata_for(repository_url, &target_directory))
+        fs::write(&metadata, metadata_for(repository_url, &target_directory))
             .expect("metadata fixture should be writable");
-        let metadata_before =
-            std::fs::read(&metadata).expect("metadata fixture should be readable");
+        let metadata_before = fs::read(&metadata).expect("metadata fixture should be readable");
 
         let output = fixture
             .command(&preflight, None)
@@ -379,7 +379,7 @@ exit 0
         );
 
         assert_eq!(
-            std::fs::read(&metadata).expect("metadata fixture should remain readable"),
+            fs::read(&metadata).expect("metadata fixture should remain readable"),
             metadata_before,
             "check mode must not mutate workspace metadata"
         );
@@ -390,10 +390,9 @@ exit 0
     }
 
     for (name, repository_url) in rejected {
-        std::fs::write(&metadata, metadata_for(repository_url, &target_directory))
+        fs::write(&metadata, metadata_for(repository_url, &target_directory))
             .expect("metadata fixture should be writable");
-        let metadata_before =
-            std::fs::read(&metadata).expect("metadata fixture should be readable");
+        let metadata_before = fs::read(&metadata).expect("metadata fixture should be readable");
         let output = fixture
             .command(&preflight, None)
             .output()
@@ -432,7 +431,7 @@ exit 0
             "{name} publisher must fail before tag or network access"
         );
         assert_eq!(
-            std::fs::read(&metadata).expect("metadata fixture should remain readable"),
+            fs::read(&metadata).expect("metadata fixture should remain readable"),
             metadata_before,
             "{name} checks must not mutate workspace metadata"
         );

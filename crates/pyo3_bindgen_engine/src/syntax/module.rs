@@ -17,9 +17,16 @@ mod submodules;
 #[cfg(test)]
 mod tests;
 
+use crate::annotation::AsyncRole;
+use crate::emission::selected::SelectedEmission;
+use crate::emission::{AsyncTaskAnalysisDecision, EnumMappingDecision};
+use crate::enum_metadata::EnumValueEntry;
+use crate::live_enum_values::LiveEnumValuesResult;
 pub(crate) use crate::planning::{LocalType, LocalTypes};
+use crate::resource::StructuralResources;
 pub(crate) use ir::{IrAnnotationTypes, IrSchemaAnnotations};
 pub(super) use parse::live_attribute_module_path;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(crate) struct GenerationStats {
@@ -34,8 +41,8 @@ pub(crate) struct GenerationStats {
     /// normalized canonicalization (see `get_duplicate_modules`).
     input_hashes: HashMap<Path, String>,
     pub(crate) signatures: Vec<super::common::function_definition::ModuleSignatures>,
-    pub(crate) async_tasks: Vec<crate::emission::AsyncTaskAnalysisDecision>,
-    pub(crate) enum_mappings: Vec<crate::emission::EnumMappingDecision>,
+    pub(crate) async_tasks: Vec<AsyncTaskAnalysisDecision>,
+    pub(crate) enum_mappings: Vec<EnumMappingDecision>,
 }
 
 pub(crate) struct GenerationState<'a> {
@@ -45,11 +52,8 @@ pub(crate) struct GenerationState<'a> {
     literal_unions: bool,
     async_adapters: bool,
     annotations: Option<&'a AnnotationFacts>,
-    enum_values:
-        Option<&'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>>,
-    enum_value_observations: Option<
-        &'a std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
-    >,
+    enum_values: Option<&'a BTreeMap<String, EnumValueEntry>>,
+    enum_value_observations: Option<&'a BTreeMap<String, LiveEnumValuesResult>>,
     flag_enum_values: bool,
     open_enum_values: bool,
     enum_alias_identity: bool,
@@ -57,7 +61,7 @@ pub(crate) struct GenerationState<'a> {
     diagnostics: &'a mut Vec<DomainDiagnostic>,
     stats: &'a mut GenerationStats,
     inherited_members: &'a HashMap<Path, super::class::InheritedMemberPlan>,
-    selected: Option<&'a crate::emission::selected::SelectedEmission>,
+    selected: Option<&'a SelectedEmission>,
 }
 
 struct EmittedImport<'a> {
@@ -131,11 +135,7 @@ impl<'a> GenerationState<'a> {
     }
 
     #[must_use]
-    pub(crate) fn async_callable_handle(
-        &self,
-        path: &str,
-        role: crate::annotation::AsyncRole,
-    ) -> bool {
+    pub(crate) fn async_callable_handle(&self, path: &str, role: AsyncRole) -> bool {
         self.async_adapters
             && self
                 .annotations
@@ -143,10 +143,7 @@ impl<'a> GenerationState<'a> {
     }
 
     #[must_use]
-    pub(crate) fn with_selection(
-        mut self,
-        selected: Option<&'a crate::emission::selected::SelectedEmission>,
-    ) -> Self {
+    pub(crate) fn with_selection(mut self, selected: Option<&'a SelectedEmission>) -> Self {
         self.selected = selected;
         self
     }
@@ -154,12 +151,8 @@ impl<'a> GenerationState<'a> {
     #[must_use]
     pub(crate) fn with_enum_values(
         mut self,
-        values: Option<
-            &'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        >,
-        observations: Option<
-            &'a std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
-        >,
+        values: Option<&'a BTreeMap<String, EnumValueEntry>>,
+        observations: Option<&'a BTreeMap<String, LiveEnumValuesResult>>,
         options: &crate::GenerationOptions,
     ) -> Self {
         self.enum_values = values;
@@ -238,8 +231,8 @@ impl Module {
     ///
     /// Imports and preludes are references rather than definitions. Enum variants and aliases,
     /// class members, module members, type variables, and every module node are definitions.
-    pub(crate) fn direct_resource_shape(&self) -> crate::resource::StructuralResources {
-        let mut resources = crate::resource::StructuralResources {
+    pub(crate) fn direct_resource_shape(&self) -> StructuralResources {
+        let mut resources = StructuralResources {
             definitions: 1 + self.type_vars.len(),
             recursion_depth: 1,
             model_nodes: 1

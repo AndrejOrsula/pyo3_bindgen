@@ -1,5 +1,7 @@
 use super::*;
+use crate::analysis::{AnalysisOutputOptions, PrecisionPolicy};
 use crate::selection::SelectionOptions;
+use std::cell::Cell;
 
 fn selected_generator() -> Codegen {
     let schema: SchemaIr = serde_json::from_str(
@@ -19,9 +21,9 @@ fn selected_generator() -> Codegen {
 }
 
 fn manifest_builds(generate: impl FnOnce(Codegen)) -> usize {
-    let before = SEMANTIC_MANIFEST_BUILDS.with(std::cell::Cell::get);
+    let before = SEMANTIC_MANIFEST_BUILDS.with(Cell::get);
     generate(selected_generator());
-    SEMANTIC_MANIFEST_BUILDS.with(std::cell::Cell::get) - before
+    SEMANTIC_MANIFEST_BUILDS.with(Cell::get) - before
 }
 
 #[test]
@@ -45,7 +47,7 @@ fn only_semantic_manifest_terminals_build_a_manifest() {
     assert_eq!(
         manifest_builds(|codegen| {
             let _ = codegen
-                .generate_artifact_with_precision(crate::analysis::PrecisionPolicy::new(usize::MAX))
+                .generate_artifact_with_precision(PrecisionPolicy::new(usize::MAX))
                 .expect("precision terminal must generate");
         }),
         0,
@@ -54,9 +56,7 @@ fn only_semantic_manifest_terminals_build_a_manifest() {
     assert_eq!(
         manifest_builds(|codegen| {
             codegen
-                .generate_artifact_with_analysis_output(
-                    crate::analysis::AnalysisOutputOptions::default(),
-                )
+                .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
                 .expect("analysis-output terminal must generate");
         }),
         0,

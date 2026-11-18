@@ -8,9 +8,9 @@ use pyo3_bindgen_engine::{
     StubOptions, StubTargetProfile, produce_stubs,
 };
 use serde_json::Value;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -59,7 +59,7 @@ fn static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracl
     const CHILD: &str = "PYO3_BINDGEN_STUB_NO_PYTHON_CHILD";
     const TEST: &str =
         "static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracle";
-    if std::env::var_os(CHILD).is_some() {
+    if env::var_os(CHILD).is_some() {
         // SAFETY: Py_IsInitialized is a nullary status query that is valid before Python is initialized.
         assert_eq!(unsafe { ffi::Py_IsInitialized() }, 0);
         let output = produce_stubs(options("static_safe")).unwrap();
@@ -71,7 +71,7 @@ fn static_stubs_are_execution_free_complete_and_match_the_independent_wire_oracl
         return;
     }
 
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", TEST, "--nocapture"])
         .env(CHILD, "1")
         .env("PYTHONHOME", "/path/that/does/not/exist/pyo3-bindgen-stubs")
@@ -2095,7 +2095,7 @@ fn quoted_forward_annotation_escapes_are_decoded_and_generated_bindings_run() {
         ),
     )
     .unwrap();
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(consumer.path())
@@ -2319,7 +2319,7 @@ fn deterministic_output_ignores_source_root_location_and_default_ir_generation_s
     assert!(generated.artifact.as_ref().contains("pub mod unchanged"));
 }
 
-fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
+fn copy_tree(source: &Path, destination: &Path) {
     fs::create_dir_all(destination).unwrap();
     for entry in fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
@@ -2385,7 +2385,7 @@ fn generated_call_runs_against_a_runtime_module() -> PyResult<()> {
             ),
         )
         .unwrap();
-        let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
         command
             .args(["test", "--offline", "--quiet"])
             .current_dir(consumer.path())

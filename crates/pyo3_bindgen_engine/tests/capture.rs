@@ -1,14 +1,18 @@
 #![allow(clippy::unwrap_used)]
 use std::collections::BTreeMap;
 
+use pyo3::ffi::Py_IsInitialized;
 use pyo3_bindgen_engine::capture::{
-    CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput,
+    CaptureFailure, CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput,
 };
 use pyo3_bindgen_engine::{
     Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind, SchemaIr,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::process::Command;
+use std::time::Duration;
+use std::{env, iter, str};
 
 fn config() -> Config {
     Config::builder()
@@ -103,9 +107,7 @@ fn typed_numpy_capture_retains_exact_spelling_and_disabled_policy_keeps_default_
     assert!(replay.artifact.contents().contains("&[::pyo3::Bound"));
 }
 
-fn empty(
-    options: CaptureOptions,
-) -> Result<CaptureOutput, pyo3_bindgen_engine::capture::CaptureFailure> {
+fn empty(options: CaptureOptions) -> Result<CaptureOutput, CaptureFailure> {
     Codegen::new(config())
         .with_capture(options)
         .unwrap()
@@ -179,7 +181,7 @@ fn capture_public_envelope_is_deterministic_bounded_and_independently_identified
         "private hierarchy failure",
     ] {
         assert!(
-            !std::str::from_utf8(wire).unwrap().contains(forbidden),
+            !str::from_utf8(wire).unwrap().contains(forbidden),
             "{forbidden}"
         );
     }
@@ -225,7 +227,7 @@ fn capture_large_utf8_envelope_limits_count_serialized_bytes() {
     let rejected = empty(options.with_max_bytes(bytes.len() - 1)).unwrap_err();
     assert_eq!(rejected.byte_limit().unwrap().limit(), bytes.len() - 1);
     assert!(rejected.assessment().unwrap().complete());
-    let text = std::str::from_utf8(bytes).unwrap();
+    let text = str::from_utf8(bytes).unwrap();
     assert!(text.chars().count() < bytes.len());
     assert_eq!(
         captured.manifest().schema_sha256(),
@@ -301,7 +303,7 @@ fn capture_source_uncertainty_is_separate_from_representational_loss() {
     assert_eq!(partial.manifest().assessment(), assessment);
     let value: Value = serde_json::from_slice(partial.artifact().bytes()).unwrap();
     validator().validate(&value).unwrap();
-    let text = std::str::from_utf8(partial.artifact().bytes()).unwrap();
+    let text = str::from_utf8(partial.artifact().bytes()).unwrap();
     assert!(!text.contains("private discovery message"));
     assert!(!text.contains("/secret/path"));
 }
@@ -355,7 +357,7 @@ fn capture_activation_guard_and_existing_budget_are_enforced() {
         ),
         (
             GenerationBudget {
-                max_wall_time: std::time::Duration::ZERO,
+                max_wall_time: Duration::ZERO,
                 ..GenerationBudget::default()
             },
             ResourceKind::WallTime,
@@ -391,7 +393,7 @@ fn capture_options_are_canonical_and_do_not_apply_replay_emission_policy() {
     }
     assert!(
         CaptureOptions::default()
-            .with_distributions(std::iter::repeat_n("valid", 257))
+            .with_distributions(iter::repeat_n("valid", 257))
             .is_err()
     );
     assert!(
@@ -458,10 +460,10 @@ fn capture_wire_oracle_rejects_unknown_fields_and_inconsistent_completeness() {
 fn capture_nonlive_rejection_does_not_initialize_python() {
     const TEST: &str = "capture_nonlive_rejection_does_not_initialize_python";
     const MARKER: &str = "PYO3_BINDGEN_CAPTURE_NO_PYTHON_CHILD";
-    if std::env::var_os(MARKER).is_some() {
+    if env::var_os(MARKER).is_some() {
         // SAFETY: Py_IsInitialized only reads process-global interpreter state and is
         // documented for use before interpreter initialization; it requires no GIL.
-        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        assert_eq!(unsafe { Py_IsInitialized() }, 0);
         assert!(
             Codegen::default()
                 .with_capture(CaptureOptions::default())
@@ -482,10 +484,10 @@ fn capture_nonlive_rejection_does_not_initialize_python() {
         );
         // SAFETY: Py_IsInitialized only reads process-global interpreter state and is
         // documented for use before interpreter initialization; it requires no GIL.
-        assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+        assert_eq!(unsafe { Py_IsInitialized() }, 0);
         return;
     }
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
+    let result = Command::new(env::current_exe().unwrap())
         .args(["--exact", TEST, "--nocapture"])
         .env(MARKER, "1")
         .env("PYTHONHOME", "/definitely/absent/capture-python-home")

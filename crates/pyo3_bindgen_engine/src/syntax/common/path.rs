@@ -1,3 +1,4 @@
+use crate::planning::ImportPrefixes;
 pub(crate) use crate::planning::Path;
 
 impl Path {
@@ -46,7 +47,7 @@ pub(crate) enum ImportMode {
     /// Live import prefixes captured before emission. `deduplicated` controls only the emitted
     /// object model; import resolution is identical for both live candidates.
     Live {
-        prefixes: crate::planning::ImportPrefixes,
+        prefixes: ImportPrefixes,
         deduplicated: bool,
     },
     /// Resolve imports against a static set of known module paths (IR path).
@@ -74,7 +75,7 @@ impl ImportMode {
 pub(crate) enum ImportModeView<'a> {
     /// Live import prefixes captured before emission.
     Live {
-        prefixes: &'a crate::planning::ImportPrefixes,
+        prefixes: &'a ImportPrefixes,
         deduplicated: bool,
     },
     /// Resolve imports against a static set of known module paths (IR path).

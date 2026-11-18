@@ -3,7 +3,9 @@
 //! It validates the standalone envelope extension and derives owner maps for
 //! programmatic `SchemaIr` and captured live-module callers that explicitly opt in.
 
-use crate::{ClassIr, ModuleIr, SchemaIr};
+use crate::syntax::naming::{NameAllocator, SymbolKind};
+use crate::syntax::{Ident, Module, naming};
+use crate::{ClassIr, ModuleIr, SchemaIr, raw_json_number, schema_identity};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -83,7 +85,7 @@ pub(crate) fn parse_extension(
         return Err(NestedMetadataError::TooManyBytes);
     }
     check_json_depth(raw)?;
-    let normalized = crate::raw_json_number::normalize_integral_numbers(raw);
+    let normalized = raw_json_number::normalize_integral_numbers(raw);
     let json: UniqueJsonValue =
         serde_json::from_slice(&normalized).map_err(|_| NestedMetadataError::InvalidJson)?;
     let normalized = serde_json::to_vec(&json).map_err(|_| NestedMetadataError::InvalidJson)?;
@@ -225,9 +227,7 @@ pub(crate) fn derive_owner_map(
 }
 
 /// Derive nested ownership from live modules after acquisition, without consulting Python.
-pub(crate) fn derive_live_owner_map(
-    roots: &[crate::syntax::Module],
-) -> Result<NestedOwners, NestedMetadataError> {
+pub(crate) fn derive_live_owner_map(roots: &[Module]) -> Result<NestedOwners, NestedMetadataError> {
     let mut modules = BTreeSet::new();
     let mut class_modules = BTreeMap::<String, String>::new();
     let mut pending = roots
@@ -312,14 +312,14 @@ pub(crate) fn derive_live_owner_map(
 
 /// Assign deterministic companion Rust paths to validated nested class definitions.
 pub(crate) fn assign_companion_paths(
-    roots: &mut [crate::syntax::Module],
+    roots: &mut [Module],
     owners: &NestedOwners,
 ) -> Result<(), NestedMetadataError> {
     if owners.is_empty() {
         return Ok(());
     }
     let mut module_for_class = BTreeMap::<String, String>::new();
-    let mut module_paths = BTreeMap::<String, Vec<crate::syntax::Ident>>::new();
+    let mut module_paths = BTreeMap::<String, Vec<Ident>>::new();
     let mut pending = roots.iter().collect::<Vec<_>>();
     while let Some(module) = pending.pop() {
         let module_path = module.name.to_py();
@@ -380,18 +380,15 @@ pub(crate) fn assign_companion_paths(
         if !module_paths.contains_key(&owner) && !module_for_class.contains_key(&owner) {
             return Err(NestedMetadataError::InvalidSchema);
         }
-        let mut allocator = crate::syntax::naming::NameAllocator::default();
+        let mut allocator = NameAllocator::default();
         for child in children {
             let name = child
                 .rsplit('.')
                 .next()
                 .ok_or(NestedMetadataError::InvalidSchema)?;
-            let preferred = crate::syntax::naming::rust_ident(
-                &crate::syntax::Ident::from_py(name),
-                crate::syntax::naming::SymbolKind::Module,
-            )
-            .ok_or(NestedMetadataError::InvalidSchema)?
-            .to_string();
+            let preferred = naming::rust_ident(&Ident::from_py(name), SymbolKind::Module)
+                .ok_or(NestedMetadataError::InvalidSchema)?
+                .to_string();
             let allocated = allocator.allocate(&preferred).to_string();
             segment_for_class.insert(child, allocated);
         }
@@ -399,11 +396,8 @@ pub(crate) fn assign_companion_paths(
 
     let mut companion_for_module = BTreeMap::new();
     for (module, names) in module_paths {
-        let mut allocator = crate::syntax::naming::NameAllocator::default();
-        let existing = crate::syntax::naming::NameAllocator::from_python_names(
-            names.iter(),
-            crate::syntax::naming::SymbolKind::Class,
-        );
+        let mut allocator = NameAllocator::default();
+        let existing = NameAllocator::from_python_names(names.iter(), SymbolKind::Class);
         allocator.reserve_allocator(&existing);
         companion_for_module.insert(module, allocator.allocate("__nested_classes").to_string());
     }
@@ -598,7 +592,7 @@ fn schema_identity_matches(
         return Ok(false);
     }
     let (bytes, sha256) =
-        crate::schema_identity::serialized_schema_identity(schema, "schema length overflow")
+        schema_identity::serialized_schema_identity(schema, "schema length overflow")
             .map_err(|_| NestedMetadataError::InvalidSchema)?;
     Ok(identity.bytes == bytes && identity.sha256 == sha256)
 }
@@ -754,6 +748,8 @@ mod tests {
     use super::*;
     use crate::{EnumIr, EnumKindIr, FunctionIr, FunctionKindIr, ImportIr, ModuleIr};
     use sha2::{Digest, Sha256};
+    use std::mem;
+    use std::mem::ManuallyDrop;
 
     fn fixture() -> SchemaIr {
         SchemaIr {
@@ -1051,15 +1047,14 @@ mod tests {
     fn checks_module_depth_before_schema_hashing_and_accepts_the_ceiling() {
         assert!(derive_owner_map(&schema_with_module_depth(MAX_MODULE_DEPTH)).is_ok());
 
-        let mut too_deep =
-            std::mem::ManuallyDrop::new(schema_with_module_depth(MAX_MODULE_DEPTH + 1));
+        let mut too_deep = ManuallyDrop::new(schema_with_module_depth(MAX_MODULE_DEPTH + 1));
         let metadata = br#"{"schema_identity":{"algorithm":"pyo3_bindgen.schema_ir.serde_json","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0},"owners":[]}"#;
         assert_eq!(
             parse_extension(metadata, &too_deep),
             Err(NestedMetadataError::ModuleTooDeep)
         );
 
-        let mut pending = std::mem::take(&mut too_deep.modules);
+        let mut pending = mem::take(&mut too_deep.modules);
         while let Some(mut module) = pending.pop() {
             pending.append(&mut module.submodules);
         }

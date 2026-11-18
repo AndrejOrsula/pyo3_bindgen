@@ -14,10 +14,14 @@ mod members;
 mod planning;
 mod root_trait;
 
+use crate::resource::StructuralResources;
 pub(crate) use root_trait::{
     COLLECTION_WRAPPER_NAME, PY_TYPE_MARKER_NAME, ROOT_TRAIT_NAME, generate_collection_wrapper,
     generate_root_trait,
 };
+#[cfg(test)]
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// Resolve a base-class [`Path`] to its `<Base>Methods` trait path, relative to the
 /// module currently being generated.
@@ -104,8 +108,8 @@ struct GeneratedMembers {
     /// Python name. The origin name is required to distinguish a real override from a
     /// canonically equivalent but distinct inherited member. Empty on the live path.
     resolved_members: Vec<(String, String)>,
-    inherent_signatures: Vec<std::rc::Rc<super::common::function_definition::Signature>>,
-    trait_signatures: Vec<std::rc::Rc<super::common::function_definition::Signature>>,
+    inherent_signatures: Vec<Rc<super::common::function_definition::Signature>>,
+    trait_signatures: Vec<Rc<super::common::function_definition::Signature>>,
 }
 
 #[derive(Clone, Copy)]
@@ -177,9 +181,9 @@ struct ValidatedAncestorForwarders {
 
 #[cfg(test)]
 thread_local! {
-    static MEMBER_GENERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_GENERATION_CALLS: Cell<usize> = const { Cell::new(0) };
     /// Retained class token renders on this thread.
-    pub(crate) static CLASS_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CLASS_RENDERS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct LiveClassAnnotation {
@@ -262,8 +266,8 @@ pub(crate) struct Class {
 }
 
 impl Class {
-    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
-        let mut resources = crate::resource::StructuralResources {
+    pub(crate) fn resource_shape(&self) -> StructuralResources {
+        let mut resources = StructuralResources {
             definitions: 1,
             recursion_depth: 1 + self.base_classes.len(),
             model_nodes: 1 + self.direct_base_classes.len() + self.base_classes.len(),

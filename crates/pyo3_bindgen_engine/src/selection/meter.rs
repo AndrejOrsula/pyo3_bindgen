@@ -6,6 +6,8 @@
 //! an observed shape.  This module deliberately has no public budget surface.
 
 use crate::PyBindgenError;
+#[cfg(test)]
+use crate::resource::meter_trace;
 use crate::resource::{
     BudgetTracker, ResourceKind, ResourceLimitExceeded, ResourceMeasurementUnavailable,
     ResourcePhase,
@@ -92,7 +94,7 @@ impl<'a> SelectionMeter<'a> {
     /// Charge a future allocation or shape entry before it is created.
     pub(crate) fn charge(&mut self, amount: usize) -> Result<(), SelectionResourceError> {
         #[cfg(test)]
-        crate::resource::meter_trace::record(|| format!("selection.charge {amount}"));
+        meter_trace::record(|| format!("selection.charge {amount}"));
         let Some(next) = self.nodes.checked_add(amount) else {
             return Err(self.limit_failure(u128::MAX));
         };
@@ -113,7 +115,7 @@ impl<'a> SelectionMeter<'a> {
     /// Record one traversal visit and checkpoint every 128 visits.
     pub(crate) fn visit(&mut self) -> Result<(), SelectionResourceError> {
         #[cfg(test)]
-        crate::resource::meter_trace::record(|| "selection.visit".to_owned());
+        meter_trace::record(|| "selection.visit".to_owned());
         self.charge(1)?;
         let Some(visits) = self.visits.checked_add(1) else {
             return Err(self.overflow());
@@ -128,7 +130,7 @@ impl<'a> SelectionMeter<'a> {
     /// Check wall time and peak RSS at a traversal boundary.
     pub(crate) fn checkpoint(&self) -> Result<(), SelectionResourceError> {
         #[cfg(test)]
-        crate::resource::meter_trace::record(|| "selection.checkpoint".to_owned());
+        meter_trace::record(|| "selection.checkpoint".to_owned());
         let Some(tracker) = self.tracker else {
             return Ok(());
         };
@@ -143,14 +145,14 @@ impl<'a> SelectionMeter<'a> {
     /// Entry checkpoint for a metered selection operation.
     pub(crate) fn entry(&self) -> Result<(), SelectionResourceError> {
         #[cfg(test)]
-        crate::resource::meter_trace::record(|| "selection.entry".to_owned());
+        meter_trace::record(|| "selection.entry".to_owned());
         self.checkpoint()
     }
 
     /// Exit checkpoint for a metered selection operation.
     pub(crate) fn exit(&self) -> Result<(), SelectionResourceError> {
         #[cfg(test)]
-        crate::resource::meter_trace::record(|| "selection.exit".to_owned());
+        meter_trace::record(|| "selection.exit".to_owned());
         self.checkpoint()
     }
 

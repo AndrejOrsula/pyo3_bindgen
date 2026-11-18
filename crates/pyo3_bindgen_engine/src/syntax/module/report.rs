@@ -2,7 +2,8 @@
 
 use super::{GenerationStats, Module};
 use crate::report::{DomainDiagnostic, GeneratedCounts, ModuleReport};
-use crate::{Config, Result};
+use crate::syntax::PyEnum;
+use crate::{Config, Result, report};
 use serde::Serialize;
 
 const IMPORTED_MODULE_FINGERPRINT_KIND: &str = "pyo3_bindgen.imported_module";
@@ -39,12 +40,12 @@ impl Module {
             source_hash: self
                 .source_code
                 .as_ref()
-                .map(|source_code| crate::report::stable_hash(source_code.as_bytes())),
+                .map(|source_code| report::stable_hash(source_code.as_bytes())),
             enums: if emitted {
                 self.enums
                     .iter()
                     .filter(|py_enum| stats.emitted_enums.contains(&py_enum.name))
-                    .map(crate::syntax::PyEnum::report)
+                    .map(PyEnum::report)
                     .collect()
             } else {
                 Vec::new()
@@ -68,7 +69,7 @@ impl Module {
         if let Some(ir_input_hash) = &self.ir_input_hash {
             Ok(ir_input_hash.clone())
         } else if let Some(source_code) = &self.source_code {
-            Ok(crate::report::stable_hash(source_code.as_bytes()))
+            Ok(report::stable_hash(source_code.as_bytes()))
         } else {
             self.imported_module_fingerprint()
         }
@@ -85,6 +86,6 @@ impl Module {
                 self.name
             ))
         })?;
-        Ok(crate::report::stable_hash(bytes))
+        Ok(report::stable_hash(bytes))
     }
 }

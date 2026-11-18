@@ -1,10 +1,13 @@
 #![allow(clippy::unwrap_used)]
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fmt::{Display, Formatter};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{io, thread};
+use std::{env, fmt, io, panic, process, thread};
 
 const PACKAGES: &[&str] = &[
     "pyo3_bindgen",
@@ -129,13 +132,10 @@ fn source_workspace() -> Option<(PathBuf, String)> {
 /// loaded to finish the nested builds in time. A malformed or out-of-range value fails the test
 /// instead of falling back.
 fn nested_cargo_timeout(default: Duration) -> Duration {
-    nested_cargo_timeout_from(
-        std::env::var_os(NESTED_CARGO_TIMEOUT_ENV).as_deref(),
-        default,
-    )
+    nested_cargo_timeout_from(env::var_os(NESTED_CARGO_TIMEOUT_ENV).as_deref(), default)
 }
 
-fn nested_cargo_timeout_from(value: Option<&std::ffi::OsStr>, default: Duration) -> Duration {
+fn nested_cargo_timeout_from(value: Option<&OsStr>, default: Duration) -> Duration {
     let Some(value) = value else {
         return default;
     };
@@ -158,7 +158,7 @@ fn nested_cargo_timeout_override_accepts_only_whole_seconds_in_range() {
     );
     for (value, seconds) in [("1", 1), ("2700", 2_700), ("86400", 86_400)] {
         assert_eq!(
-            nested_cargo_timeout_from(Some(std::ffi::OsStr::new(value)), CARGO_TIMEOUT),
+            nested_cargo_timeout_from(Some(OsStr::new(value)), CARGO_TIMEOUT),
             Duration::from_secs(seconds),
         );
     }
@@ -172,8 +172,8 @@ fn nested_cargo_timeout_override_accepts_only_whole_seconds_in_range() {
         "86401",
         "18446744073709551616",
     ] {
-        let payload = match std::panic::catch_unwind(|| {
-            nested_cargo_timeout_from(Some(std::ffi::OsStr::new(value)), CARGO_TIMEOUT)
+        let payload = match panic::catch_unwind(|| {
+            nested_cargo_timeout_from(Some(OsStr::new(value)), CARGO_TIMEOUT)
         }) {
             Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
             Err(payload) => payload,
@@ -310,9 +310,9 @@ impl TempDir {
 
         for attempt in 0..128_u32 {
             let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = env::temp_dir().join(format!(
                 "pyo3_bindgen_{name}_{}_{}_{}_{}",
-                std::process::id(),
+                process::id(),
                 timestamp,
                 sequence,
                 attempt
@@ -399,8 +399,8 @@ struct BoundedCommandError {
     working_directory: PathBuf,
 }
 
-impl std::fmt::Display for BoundedCommandError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for BoundedCommandError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match &self.kind {
             BoundedCommandErrorKind::OutputFile {
                 stream,
@@ -447,10 +447,10 @@ impl std::fmt::Display for BoundedCommandError {
 }
 
 fn write_termination_results(
-    formatter: &mut std::fmt::Formatter<'_>,
+    formatter: &mut Formatter<'_>,
     kill: &io::Result<()>,
     reap: &io::Result<ExitStatus>,
-) -> std::fmt::Result {
+) -> fmt::Result {
     write!(
         formatter,
         "owned-process kill={kill:?}; direct-child reap={reap:?}"
@@ -776,8 +776,8 @@ mod libtest_execution_tests {
 
 #[test]
 fn bounded_consumer_timeout_kills_descendants_and_retains_directory() {
-    if std::env::var(TIMEOUT_CHILD_ENV).as_deref() == Ok(TIMEOUT_CHILD_ROLE) {
-        let marker_path = std::env::var_os(CHILD_START_MARKER_ENV)
+    if env::var(TIMEOUT_CHILD_ENV).as_deref() == Ok(TIMEOUT_CHILD_ROLE) {
+        let marker_path = env::var_os(CHILD_START_MARKER_ENV)
             .expect("timeout child must receive its start-marker path");
         // A nested Cargo build owns descendants; this stand-in must die with the child. Its PID
         // is recorded before the start marker.
@@ -793,7 +793,7 @@ fn bounded_consumer_timeout_kills_descendants_and_retains_directory() {
                 .spawn()
                 .expect("timeout child descendant must spawn");
             fs::write(
-                std::env::var_os(DESCENDANT_PID_ENV)
+                env::var_os(DESCENDANT_PID_ENV)
                     .expect("timeout child must receive its descendant PID path"),
                 descendant.id().to_string(),
             )
@@ -805,7 +805,7 @@ fn bounded_consumer_timeout_kills_descendants_and_retains_directory() {
         }
     }
     assert!(
-        std::env::var_os(TIMEOUT_CHILD_ENV).is_none(),
+        env::var_os(TIMEOUT_CHILD_ENV).is_none(),
         "timeout regression child role must be exact"
     );
 
@@ -813,7 +813,7 @@ fn bounded_consumer_timeout_kills_descendants_and_retains_directory() {
     let root = directory.path().to_owned();
     let marker_path = root.join("child.started");
     let descendant_pid_path = root.join("child.descendant-pid");
-    let mut command = Command::new(std::env::current_exe().expect("test executable must exist"));
+    let mut command = Command::new(env::current_exe().expect("test executable must exist"));
     command
         .args([
             "--exact",
@@ -899,7 +899,7 @@ fn run_or_panic(
 }
 
 fn host_target(working_directory: &mut TempDir) -> String {
-    let rustc = std::env::var_os("RUSTC").map_or_else(
+    let rustc = env::var_os("RUSTC").map_or_else(
         || {
             Path::new(env!("CARGO"))
                 .parent()
@@ -1369,7 +1369,7 @@ fn assert_packaged_cli_contract(root: &mut TempDir, archives: &[PackagedArchive]
         .flat_map(|line| line.split_whitespace())
         .map(|token| token.trim_end_matches(','))
         .filter(|token| token.starts_with("--"))
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     assert_eq!(
         actual_long_flags,
         CLI_LONG_FLAGS.iter().copied().collect(),

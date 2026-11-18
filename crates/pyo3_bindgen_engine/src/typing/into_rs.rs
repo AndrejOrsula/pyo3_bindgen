@@ -1026,8 +1026,9 @@ mod tests {
 #[cfg(test)]
 mod decision_tests {
     use super::*;
-    use crate::planning::{KnownType, KnownTypeAvailability, SelectedTypePolicy};
+    use crate::planning::{KnownType, KnownTypeAvailability, LocalType, SelectedTypePolicy};
     use std::collections::BTreeSet;
+    use std::iter;
 
     fn known(
         definition: &str,
@@ -1037,9 +1038,8 @@ mod decision_tests {
     ) -> (Path, KnownType) {
         let definition = Rc::new(Path::from_py(definition));
         let lookup = definition.as_ref().clone();
-        let emitted = emitted.map(|path| {
-            crate::planning::LocalType::try_from_path(Path::from_rs(path), is_enum).unwrap()
-        });
+        let emitted =
+            emitted.map(|path| LocalType::try_from_path(Path::from_rs(path), is_enum).unwrap());
         (
             lookup,
             KnownType::new(definition, None, is_enum, emitted, availability),
@@ -1065,12 +1065,9 @@ mod decision_tests {
     #[test]
     fn opted_in_alias_lookup_supplies_enum_kind_when_selection_has_only_canonical_identity() {
         let canonical = Rc::new(Path::from_py("enum_owner.Mode"));
-        let emitted = crate::planning::LocalType::try_from_path(
-            Path::from_rs("super::enum_owner::Mode"),
-            false,
-        )
-        .unwrap()
-        .with_definition(canonical.clone());
+        let emitted = LocalType::try_from_path(Path::from_rs("super::enum_owner::Mode"), false)
+            .unwrap()
+            .with_definition(canonical.clone());
         let selected = KnownType::new(
             canonical.clone(),
             None,
@@ -1078,25 +1075,22 @@ mod decision_tests {
             Some(emitted),
             KnownTypeAvailability::Enabled,
         );
-        let alias = crate::planning::LocalType::try_from_path(
-            Path::from_rs("super::enum_owner::Mode"),
-            true,
-        )
-        .unwrap()
-        .with_definition(canonical.clone());
+        let alias = LocalType::try_from_path(Path::from_rs("super::enum_owner::Mode"), true)
+            .unwrap()
+            .with_definition(canonical.clone());
         let types = LocalTypes::from_maps(
-            Rc::new(std::iter::once((Path::from_py("PublicMode"), alias.clone())).collect()),
-            Rc::new(std::iter::once((Path::from_py("consumer.PublicMode"), alias)).collect()),
+            Rc::new(iter::once((Path::from_py("PublicMode"), alias.clone())).collect()),
+            Rc::new(iter::once((Path::from_py("consumer.PublicMode"), alias)).collect()),
             None,
         )
         .in_module(Path::from_py("consumer"))
         .scoped_to(Path::from_py("consumer"))
         .with_enum_alias_identity(true)
         .with_selection(
-            std::iter::once((Path::from_py("consumer.PublicMode"), selected.clone())).collect(),
-            std::iter::once((Path::from_py("consumer.PublicMode"), selected)).collect(),
+            iter::once((Path::from_py("consumer.PublicMode"), selected.clone())).collect(),
+            iter::once((Path::from_py("consumer.PublicMode"), selected)).collect(),
             SelectedTypePolicy::Include,
-            Rc::new(std::iter::once(canonical.as_ref().clone()).collect()),
+            Rc::new(iter::once(canonical.as_ref().clone()).collect()),
         );
 
         let lowered = Type::Other("PublicMode".into()).into_rs_owned_observed(&types);
@@ -1124,15 +1118,14 @@ mod decision_tests {
     #[test]
     fn selection_observations_keep_canonical_identity_and_declaring_scope() {
         let definition = Rc::new(Path::from_py("pkg.a.Item"));
-        let local =
-            crate::planning::LocalType::try_from_path(Path::from_rs("super::a::Item"), false)
-                .unwrap()
-                .with_definition(definition.clone());
-        let other = crate::planning::LocalType::try_from_path(Path::from_rs("self::Item"), false)
+        let local = LocalType::try_from_path(Path::from_rs("super::a::Item"), false)
+            .unwrap()
+            .with_definition(definition.clone());
+        let other = LocalType::try_from_path(Path::from_rs("self::Item"), false)
             .unwrap()
             .with_definition(Rc::new(Path::from_py("pkg.b.Item")));
         let types = LocalTypes::from_maps(
-            Rc::new(std::iter::once((Path::from_py("Item"), other.clone())).collect()),
+            Rc::new(iter::once((Path::from_py("Item"), other.clone())).collect()),
             Rc::new(
                 [
                     (Path::from_py("pkg.a.Item"), local.clone()),
@@ -1166,13 +1159,12 @@ mod decision_tests {
     #[test]
     fn opted_in_enum_identity_keeps_lookup_alias_and_canonical_owner() {
         let canonical = Rc::new(Path::from_py("enum_owner.Mode"));
-        let alias =
-            crate::planning::LocalType::try_from_path(Path::from_rs("enum_owner::Mode"), true)
-                .unwrap()
-                .with_definition(canonical.clone());
+        let alias = LocalType::try_from_path(Path::from_rs("enum_owner::Mode"), true)
+            .unwrap()
+            .with_definition(canonical.clone());
         let types = LocalTypes::from_maps(
-            Rc::new(std::iter::once((Path::from_py("PublicMode"), alias.clone())).collect()),
-            Rc::new(std::iter::once((Path::from_py("consumer.PublicMode"), alias)).collect()),
+            Rc::new(iter::once((Path::from_py("PublicMode"), alias.clone())).collect()),
+            Rc::new(iter::once((Path::from_py("consumer.PublicMode"), alias)).collect()),
             None,
         )
         .in_module(Path::from_py("consumer"))
@@ -1204,10 +1196,10 @@ mod decision_tests {
 
     #[test]
     fn selection_observations_follow_only_retained_type_children() {
-        fn local(name: &str, is_enum: bool) -> (Path, crate::planning::LocalType) {
+        fn local(name: &str, is_enum: bool) -> (Path, LocalType) {
             (
                 Path::from_py(name),
-                crate::planning::LocalType::try_from_path(Path::from_rs(name), is_enum)
+                LocalType::try_from_path(Path::from_rs(name), is_enum)
                     .unwrap()
                     .with_definition(Rc::new(Path::from_py(&format!("pkg.{name}")))),
             )
@@ -1288,12 +1280,10 @@ mod decision_tests {
             let output = input.clone().into_rs_owned_observed(&types);
             assert_eq!(targets(&output.decision.resolution), expected, "{input:?}");
         }
-        let support =
-            crate::planning::LocalType::try_from_path(Path::from_rs("PyCollection"), false)
-                .unwrap();
+        let support = LocalType::try_from_path(Path::from_rs("PyCollection"), false).unwrap();
         assert!(support.definition.is_none());
         let types = LocalTypes::from_maps(
-            Rc::new(std::iter::once(local("Item", false)).collect()),
+            Rc::new(iter::once(local("Item", false)).collect()),
             Rc::default(),
             Some(Rc::new(support)),
         );
@@ -1318,11 +1308,11 @@ mod decision_tests {
                 ReferenceTarget::Unresolved
             }
         );
-        let local = crate::planning::LocalType::try_from_path(Path::from_rs("LocalArray"), false)
+        let local = LocalType::try_from_path(Path::from_rs("LocalArray"), false)
             .unwrap()
             .with_definition(Rc::new(Path::from_py("numpy.ndarray")));
         let types = LocalTypes::from_maps(
-            Rc::new(std::iter::once((Path::from_py("numpy.ndarray"), local)).collect()),
+            Rc::new(iter::once((Path::from_py("numpy.ndarray"), local)).collect()),
             Rc::default(),
             None,
         );
@@ -1413,9 +1403,8 @@ mod decision_tests {
     #[test]
     fn lowering_decisions_preserve_local_type_precedence_and_collection_children() {
         let path = Path::from_py("numpy.ndarray");
-        let local =
-            crate::planning::LocalType::try_from_path(Path::from_rs("LocalArray"), false).unwrap();
-        let map = Rc::new(std::iter::once((path, local)).collect::<rustc_hash::FxHashMap<_, _>>());
+        let local = LocalType::try_from_path(Path::from_rs("LocalArray"), false).unwrap();
+        let map = Rc::new(iter::once((path, local)).collect::<rustc_hash::FxHashMap<_, _>>());
         let types = LocalTypes::from_maps(map.clone(), map.clone(), None);
         let named = Type::Other("numpy.ndarray[int]".into()).into_rs_owned_observed(&types);
         assert_eq!(

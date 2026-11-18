@@ -4,9 +4,12 @@ use crate::planning::{
     KnownType, KnownTypeAvailability, LocalType, LocalTypes, Path, SelectedTypePolicy,
 };
 use crate::report::DomainDiagnostic;
+use crate::resource::BudgetTracker;
+#[cfg(test)]
+use crate::resource::meter_trace;
 use crate::syntax::Import;
 use crate::syntax::naming::SymbolKind;
-use crate::syntax::selected::SelectedMembers;
+use crate::syntax::selected::{MemberScope, SelectedMembers};
 use rustc_hash::FxHashMap as HashMap;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +44,7 @@ pub(crate) struct SelectedEmission {
 /// Independently bound persistent selected-emission caches. A tracker clone preserves the
 /// original terminal start time and peak-RSS baseline; it never starts another operation.
 pub(crate) struct SelectionAccounting {
-    budget: crate::resource::BudgetTracker,
+    budget: BudgetTracker,
     nodes: Cell<usize>,
     visits: Cell<usize>,
 }
@@ -50,7 +53,7 @@ impl SelectionAccounting {
     pub(crate) fn charge(&self, amount: usize) -> crate::Result<()> {
         use crate::resource::{ResourceKind, ResourcePhase};
         #[cfg(test)]
-        crate::resource::meter_trace::record(|| format!("accounting.charge {amount}"));
+        meter_trace::record(|| format!("accounting.charge {amount}"));
         let next = (self.nodes.get() as u128).saturating_add(amount as u128);
         self.budget.check_whole_resource(
             ResourceKind::ModelNodes,
@@ -86,7 +89,7 @@ impl SelectedEmission {
         }
     }
 
-    pub(crate) fn with_budget(mut self, budget: &crate::resource::BudgetTracker) -> Self {
+    pub(crate) fn with_budget(mut self, budget: &BudgetTracker) -> Self {
         let accounting = Rc::new(SelectionAccounting {
             budget: budget.clone(),
             nodes: Cell::new(0),
@@ -104,10 +107,7 @@ impl SelectedEmission {
         Ok(())
     }
 
-    pub(crate) fn with_member_scopes(
-        mut self,
-        scopes: BTreeMap<Path, crate::syntax::selected::MemberScope>,
-    ) -> Self {
+    pub(crate) fn with_member_scopes(mut self, scopes: BTreeMap<Path, MemberScope>) -> Self {
         self.members = self.members.with_scopes(scopes);
         self
     }
@@ -229,6 +229,8 @@ impl SelectedEmission {
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+    use crate::resource::BudgetTracker;
+    use std::time::Duration;
 
     #[test]
     fn selected_namespace_growth_has_an_inclusive_independent_limit() {
@@ -248,12 +250,10 @@ mod accounting_tests {
                 )]),
                 SelectedTypePolicy::Dynamic,
             )
-            .with_budget(&crate::resource::BudgetTracker::new(
-                crate::GenerationBudget {
-                    max_model_nodes: maximum,
-                    ..crate::GenerationBudget::default()
-                },
-            ));
+            .with_budget(&BudgetTracker::new(crate::GenerationBudget {
+                max_model_nodes: maximum,
+                ..crate::GenerationBudget::default()
+            }));
             let result = selected.complete_namespace(
                 &Path::from_py("cache"),
                 &HashMap::default(),
@@ -280,12 +280,10 @@ mod accounting_tests {
             BTreeMap::new(),
             SelectedTypePolicy::Dynamic,
         )
-        .with_budget(&crate::resource::BudgetTracker::new(
-            crate::GenerationBudget {
-                max_wall_time: std::time::Duration::ZERO,
-                ..crate::GenerationBudget::default()
-            },
-        ));
+        .with_budget(&BudgetTracker::new(crate::GenerationBudget {
+            max_wall_time: Duration::ZERO,
+            ..crate::GenerationBudget::default()
+        }));
         assert!(matches!(selected.charge(1),
             Err(crate::PyBindgenError::ResourceLimitExceeded(error))
             if error.kind == crate::ResourceKind::WallTime

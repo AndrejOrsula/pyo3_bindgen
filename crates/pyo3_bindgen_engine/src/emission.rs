@@ -77,20 +77,24 @@ mod tests {
     use super::{EmissionPolicy, TokenStreamMetadata, generation};
 
     use super::report::OverloadSignatures;
-    use crate::Config;
+    use crate::annotation::AnnotationFacts;
+    use crate::live_operation::LivePolicy;
     use crate::normalized::{NormalizedGraph, NormalizedPlan};
     use crate::planning::ImportPrefixes;
+    use crate::runtime_sentinels::TestAttributeRestore;
     use crate::syntax::common::function_definition::{EmittedSignature, ModuleSignatures};
     use crate::syntax::{Module, Path};
+    use crate::{Config, io_utils, live_operation};
     use pyo3::types::{PyAnyMethods, PyModule};
     use rustc_hash::FxHashMap as HashMap;
+    use std::cell::Cell;
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
     use std::path::{Path as FsPath, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::rc::Rc;
-    use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::{env, process, thread};
 
     const LIVE_EMISSION_CHILD_ENV: &str = "PYO3_BINDGEN_LIVE_EMISSION_NO_HOST_IMPORTS_CHILD";
     const LIVE_EMISSION_CHILD_ROLE: &str = "pyo3-bindgen-live-emission-no-host-imports-child-v1";
@@ -114,9 +118,9 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos();
             for attempt in 0..128_u32 {
-                let directory = std::env::temp_dir().join(format!(
+                let directory = env::temp_dir().join(format!(
                     "pyo3_bindgen_live_emission_{}_{}_{}",
-                    std::process::id(),
+                    process::id(),
                     timestamp,
                     attempt,
                 ));
@@ -223,10 +227,10 @@ mod tests {
 
     #[test]
     fn live_emission_performs_no_host_imports() {
-        if std::env::var(LIVE_EMISSION_CHILD_ENV).as_deref() == Ok(LIVE_EMISSION_CHILD_ROLE) {
+        if env::var(LIVE_EMISSION_CHILD_ENV).as_deref() == Ok(LIVE_EMISSION_CHILD_ROLE) {
             run_live_emission_no_host_imports();
             let marker_path = PathBuf::from(
-                std::env::var_os(LIVE_EMISSION_CHILD_MARKER_ENV)
+                env::var_os(LIVE_EMISSION_CHILD_MARKER_ENV)
                     .expect("live-emission child marker path must be provided"),
             );
             let mut marker = OpenOptions::new()
@@ -246,7 +250,7 @@ mod tests {
         let marker = LiveEmissionMarker::allocate()
             .expect("live-emission marker directory must be allocated exclusively");
         let mut child = LiveEmissionChild::new(
-            Command::new(std::env::current_exe().expect("current test executable must exist"))
+            Command::new(env::current_exe().expect("current test executable must exist"))
                 .args(["--exact", LIVE_EMISSION_TEST_NAME, "--nocapture"])
                 .env(LIVE_EMISSION_CHILD_ENV, LIVE_EMISSION_CHILD_ROLE)
                 .env(LIVE_EMISSION_CHILD_MARKER_ENV, marker.path())
@@ -290,24 +294,17 @@ mod tests {
 
     fn run_live_emission_no_host_imports() {
         let config = Config::default();
-        let module = crate::live_operation::with_attached(
-            crate::live_operation::LivePolicy::from_config(&config),
-            |py| {
-                let module = PyModule::from_code(
-                    py,
-                    pyo3::ffi::c_str!(
-                        "class Item:\n    pass\n\ndef make() -> Item:\n    return Item()\n"
-                    ),
-                    pyo3::ffi::c_str!("emission_probe.py"),
-                    pyo3::ffi::c_str!("emission_probe"),
-                )?;
-                Module::parse(
-                    &config,
-                    &module,
-                    &mut crate::annotation::AnnotationFacts::default(),
-                )
-            },
-        )
+        let module = live_operation::with_attached(LivePolicy::from_config(&config), |py| {
+            let module = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    "class Item:\n    pass\n\ndef make() -> Item:\n    return Item()\n"
+                ),
+                pyo3::ffi::c_str!("emission_probe.py"),
+                pyo3::ffi::c_str!("emission_probe"),
+            )?;
+            Module::parse(&config, &module, &mut AnnotationFacts::default())
+        })
         .expect("live fixture parses");
         let mut hashes = HashMap::default();
         hashes.insert(
@@ -349,11 +346,10 @@ mod tests {
             let tracker = tracker_module
                 .getattr("tracker")
                 .expect("live emission tracker instance must be present");
-            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+            let _runtime_permit = io_utils::acquire_python_runtime(py)
                 .expect("live emission fixture must acquire the Python runtime permit");
-            let _restore =
-                crate::runtime_sentinels::TestAttributeRestore::new(py, &builtins, "__import__")
-                    .expect("live emission import observer must be restorable");
+            let _restore = TestAttributeRestore::new(py, &builtins, "__import__")
+                .expect("live emission import observer must be restorable");
             builtins
                 .setattr("__import__", &tracker)
                 .expect("live emission import observer must be installed");
@@ -394,7 +390,7 @@ mod tests {
     }
 
     thread_local! {
-        static OVERLOAD_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static OVERLOAD_PROBES: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(super) fn count_overload_probe() {
@@ -466,7 +462,7 @@ mod tests {
                 .collect();
             assert_eq!(indexed, scanned);
             assert!(indexed.iter().all(|found| found == &["pkg", "pkg.alias"]));
-            (comparisons, OVERLOAD_PROBES.with(std::cell::Cell::get))
+            (comparisons, OVERLOAD_PROBES.with(Cell::get))
         });
         // The scan compares every lookup with every signature; the index inserts each
         // signature once and probes once per lookup.

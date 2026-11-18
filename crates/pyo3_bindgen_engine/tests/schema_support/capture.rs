@@ -1,5 +1,6 @@
 //! Exercise function-local capture wire DTOs through their production serializer.
 use crate::capture::model::{CaptureOptions, CaptureRuntime};
+use crate::capture::{CaptureDiscovery, wire};
 use crate::enum_metadata::EnumValueEntry;
 use crate::resource::BudgetTracker;
 use crate::schema_parity_support::config as config_fixture;
@@ -12,7 +13,7 @@ pub fn projection() -> Projection {
     Projection {
         schema: SchemaIr { modules: vec![] },
         losses: vec![],
-        discovery: crate::capture::CaptureDiscovery {
+        discovery: CaptureDiscovery {
             complete: true,
             observations: vec![],
         },
@@ -43,7 +44,7 @@ pub fn extension(
     entries: BTreeMap<String, EnumValueEntry>,
     name: &str,
 ) -> Value {
-    let output = crate::capture::wire::finish(
+    let output = wire::finish(
         projection,
         config_fixture::config(),
         CaptureOptions::default(),

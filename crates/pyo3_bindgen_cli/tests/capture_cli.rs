@@ -4,9 +4,15 @@ mod owned_temp;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
+#[cfg(unix)]
+use pyo3_bindgen::publication::Request;
 use serde_json::{Value, json};
-use std::fs;
+#[cfg(unix)]
+use std::os::unix;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::time::Duration;
+use std::{fs, time};
 
 const EXTENSION: &str = "pyo3_bindgen.capture";
 
@@ -213,9 +219,7 @@ fn capture_file_checks_and_conditional_writes_keep_exact_bytes() {
         .write(true)
         .open(&path)
         .unwrap()
-        .set_times(
-            fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10)),
-        )
+        .set_times(fs::FileTimes::new().set_modified(time::UNIX_EPOCH + Duration::from_secs(10)))
         .unwrap();
     #[cfg(unix)]
     {
@@ -354,7 +358,7 @@ fn unsafe_capture_path_is_rejected_before_python_startup() {
     let target = directory.join("target.json");
     let output = directory.join("capture.json");
     fs::write(&target, b"retained").unwrap();
-    std::os::unix::fs::symlink(&target, &output).unwrap();
+    unix::fs::symlink(&target, &output).unwrap();
     let result = command(&directory)
         .env("PYTHONHOME", directory.join("unavailable-python"))
         .args(["-m", "anything", "-o"])
@@ -728,7 +732,7 @@ fn capture_holds_the_output_lock_before_startup_and_revalidates_after_python() {
     let directory = TempDir::create("capture_lock");
     let path = directory.join("capture.json");
     fs::write(&path, b"retained").unwrap();
-    let owner = pyo3_bindgen::publication::Request::new(None, Some(path.clone()), None, false)
+    let owner = Request::new(None, Some(path.clone()), None, false)
         .start()
         .unwrap();
     let locked = command(&directory)
@@ -772,7 +776,7 @@ fn capture_stdout_io_failure_returns_partial_publication() {
     fs::write(directory.join("empty.py"), "").unwrap();
     // The fixed shell wrapper replaces itself with the CLI. The owned-child deadline
     // still controls that direct child, while stdout reaches the real failing device.
-    let output = std::process::Command::new("sh")
+    let output = Command::new("sh")
         .args([
             "-c",
             "exec \"$1\" capture -m empty > /dev/full",

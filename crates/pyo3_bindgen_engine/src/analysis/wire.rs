@@ -14,6 +14,8 @@ use crate::{Config, PyBindgenError, RustArtifact, TextArtifact};
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io;
 use std::io::Write;
 
 #[derive(Serialize)]
@@ -43,7 +45,7 @@ struct Options<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     call_builders: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    type_families: Option<std::collections::BTreeMap<&'static str, u32>>,
+    type_families: Option<BTreeMap<&'static str, u32>>,
 }
 
 /// Source options already retained by the operation's identity projection.
@@ -52,7 +54,7 @@ pub(crate) struct AnalysisSource<'a> {
     pub(crate) kind: &'a str,
     pub(crate) capture_ownership: bool,
     pub(crate) call_builders: bool,
-    pub(crate) type_families: std::collections::BTreeMap<&'static str, u32>,
+    pub(crate) type_families: BTreeMap<&'static str, u32>,
 }
 
 #[derive(Serialize)]
@@ -545,13 +547,13 @@ struct Sink<'a> {
 }
 
 impl Write for Sink<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let observed = self.bytes.len() as u128 + bytes.len() as u128;
         if observed > self.maximum as u128 {
             self.failure = Some(SerializationFailure::ByteLimit(
                 AnalysisByteLimitExceeded::new(observed, self.maximum),
             ));
-            return Err(std::io::Error::other("analysis byte limit exceeded"));
+            return Err(io::Error::other("analysis byte limit exceeded"));
         }
         let mut remaining = bytes;
         while !remaining.is_empty() {
@@ -562,14 +564,14 @@ impl Write for Sink<'_> {
             if self.since_checkpoint == 65_536 {
                 if let Err(error) = checkpoint(self.budget) {
                     self.failure = Some(SerializationFailure::Generation(error));
-                    return Err(std::io::Error::other("analysis resource check failed"));
+                    return Err(io::Error::other("analysis resource check failed"));
                 }
                 self.since_checkpoint = 0;
             }
         }
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -664,6 +666,9 @@ pub(crate) fn serialize_analysis(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsonschema::draft202012;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
 
     #[test]
     fn minimal_sidecar_has_fixed_field_order_and_canonical_bytes() {
@@ -688,7 +693,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
-                type_families: std::collections::BTreeMap::new(),
+                type_families: BTreeMap::new(),
             },
             usize::MAX,
             &budget,
@@ -754,7 +759,7 @@ mod tests {
         };
         let artifact = RustArtifact::from_tokens(proc_macro2::TokenStream::new()).unwrap();
         let budget = BudgetTracker::new(crate::GenerationBudget::default());
-        let families = std::collections::BTreeMap::from([("overloads", 1)]);
+        let families = BTreeMap::from([("overloads", 1)]);
         let result = serialize_analysis(
             &analysis,
             None,
@@ -810,7 +815,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
-                type_families: std::collections::BTreeMap::from([("overloads", 1)]),
+                type_families: BTreeMap::from([("overloads", 1)]),
             },
             usize::MAX,
             &budget,
@@ -851,7 +856,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
-                type_families: std::collections::BTreeMap::from([("async_tasks", 1)]),
+                type_families: BTreeMap::from([("async_tasks", 1)]),
             },
             usize::MAX,
             &budget,
@@ -873,7 +878,7 @@ mod tests {
             "/../../schemas/analysis.json"
         )))
         .unwrap();
-        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        let validator = draft202012::new(&schema).unwrap();
         assert!(validator.is_valid(&document));
 
         let disabled = serialize_analysis(
@@ -885,7 +890,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
-                type_families: std::collections::BTreeMap::new(),
+                type_families: BTreeMap::new(),
             },
             usize::MAX,
             &budget,
@@ -938,7 +943,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
-                type_families: std::collections::BTreeMap::from([("flag_enum_values", 1)]),
+                type_families: BTreeMap::from([("flag_enum_values", 1)]),
             },
             usize::MAX,
             &budget,
@@ -985,7 +990,7 @@ mod tests {
                     kind: "external_ir",
                     capture_ownership: false,
                     call_builders: false,
-                    type_families: std::collections::BTreeMap::from([("open_enum_values", 1)]),
+                    type_families: BTreeMap::from([("open_enum_values", 1)]),
                 },
                 usize::MAX,
                 &budget,
@@ -1061,7 +1066,7 @@ mod tests {
                 kind: "external_ir",
                 capture_ownership: false,
                 call_builders: false,
-                type_families: std::collections::BTreeMap::from([("enum_alias_identity", 1)]),
+                type_families: BTreeMap::from([("enum_alias_identity", 1)]),
             },
             usize::MAX,
             &budget,
@@ -1132,7 +1137,7 @@ mod tests {
             matches!(sink.failure, Some(SerializationFailure::ByteLimit(error)) if error.observed() == 4 && error.limit() == 3)
         );
         let budget = BudgetTracker::new(crate::GenerationBudget {
-            max_wall_time: std::time::Duration::ZERO,
+            max_wall_time: Duration::ZERO,
             ..crate::GenerationBudget::default()
         });
         let mut sink = Sink {

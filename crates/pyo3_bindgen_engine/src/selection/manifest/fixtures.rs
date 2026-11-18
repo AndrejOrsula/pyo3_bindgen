@@ -1,6 +1,7 @@
 //! Typed fixtures shared by manifest encoding and schema parity tests.
 use super::*;
 use crate::analysis::SymbolKind;
+use crate::schema_parity_support::config;
 use crate::selection::ProducerAssessment;
 use crate::selection::precision::{
     SelectionFallback as PrecisionFallback, SelectionFallbackReason, SelectionPosition,
@@ -40,7 +41,7 @@ pub(crate) fn full_manifest_fixture() -> SemanticManifest {
         requested: SelectionProfile {
             roots: vec!["pkg.mod".to_owned()],
             referenced_types: "include".to_owned(),
-            config: crate::schema_parity_support::config::config(),
+            config: config::config(),
             call_builders: true,
             type_families: Some([("explicit_none", 1)].into()),
         },

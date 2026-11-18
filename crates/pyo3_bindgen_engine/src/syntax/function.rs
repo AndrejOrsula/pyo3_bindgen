@@ -11,6 +11,7 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
+use crate::resource::StructuralResources;
 pub(crate) use parse::literal_spelling_has_local_shadow;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -75,9 +76,9 @@ impl Function {
         }
     }
 
-    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
+    pub(crate) fn resource_shape(&self) -> StructuralResources {
         let (return_nodes, return_depth) = self.return_annotation.resource_shape();
-        let mut resources = crate::resource::StructuralResources {
+        let mut resources = StructuralResources {
             definitions: 1,
             recursion_depth: return_depth,
             model_nodes: 1 + return_nodes,

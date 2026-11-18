@@ -2,12 +2,13 @@
 
 use super::super::meter::{SelectionMeter, SelectionResourceError};
 use super::{AliasSpec, CallableKind, Declaration, DeclarationKind, EdgeKind, SourceInventory};
-use crate::schema::{ClassIr, FunctionKindIr, MethodKindIr, ModuleIr};
+use crate::schema::{ClassIr, FunctionKindIr, MethodKindIr, ModuleIr, SchemaIr};
 use crate::schema_validation::ValidatedSchema;
 use crate::syntax::Path;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 
 impl SourceInventory {
     /// Capture canonical declarations from a schema that crossed IR validation.
@@ -68,7 +69,7 @@ fn collect_classes<'a>(module: &'a ModuleIr, classes: &mut BTreeMap<String, &'a 
 impl Capture {
     fn inherited_nested_aliases(
         &mut self,
-        schema: &crate::schema::SchemaIr,
+        schema: &SchemaIr,
         c3_linearizations: Option<&BTreeMap<String, Vec<String>>>,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<(), SelectionResourceError> {
@@ -159,7 +160,7 @@ impl Capture {
             .checked_mul(4)
             .ok_or_else(|| meter.overflow())?;
         meter.charge(additional)?;
-        let aliases = std::mem::take(&mut self.aliases);
+        let aliases = mem::take(&mut self.aliases);
         for alias in &aliases {
             meter.visit()?;
             self.insert_alias(

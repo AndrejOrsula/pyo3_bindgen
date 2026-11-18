@@ -2,6 +2,8 @@
 
 use super::{AnalyzedArtifact, PrecisionAssessment, PrecisionFailure, PrecisionPolicy};
 use crate::{GeneratedArtifactFailure, GenerationReport, PyBindgenError, TextArtifact};
+use std::fmt::{Display, Formatter};
+use std::{error, fmt};
 
 /// Options for producing an analysis sidecar in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,8 +216,8 @@ impl AnalysisOutputFailure {
     }
 }
 
-impl std::fmt::Display for AnalysisOutputFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for AnalysisOutputFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match &self.inner {
             FailureData::Generation(failure) => failure.fmt(formatter),
             FailureData::Precision(failure) => failure.fmt(formatter),
@@ -224,8 +226,8 @@ impl std::fmt::Display for AnalysisOutputFailure {
     }
 }
 
-impl std::error::Error for AnalysisOutputFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for AnalysisOutputFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match &self.inner {
             FailureData::Generation(failure) => Some(failure.error()),
             FailureData::Precision(failure) => Some(failure),

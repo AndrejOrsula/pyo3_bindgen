@@ -2,11 +2,14 @@
 //! tables, annotation origin resolution, and `Module::from_ir_in_schema`.
 
 use super::Module;
-use crate::annotation::AnnotationFacts;
+use crate::annotation::{AnnotationFacts, TypeDeclarationKind};
+use crate::schema::{ClassIr, FunctionKindIr, ImportIr, ModuleIr};
 use crate::syntax::{
     Class, Function, FunctionType, Ident, Import, Path, Property, PropertyOwner, PyEnum, TypeVar,
 };
-use crate::{Config, Result};
+use crate::{Config, Result, report};
+#[cfg(test)]
+use std::slice;
 
 enum IrAnnotationOrigin {
     AuthoredType,
@@ -15,7 +18,7 @@ enum IrAnnotationOrigin {
 }
 
 fn register_qualified_annotation_paths(
-    modules: &[crate::schema::ModuleIr],
+    modules: &[ModuleIr],
     index: &IrSchemaIndex<'_>,
     annotation_types: &mut rustc_hash::FxHashMap<String, String>,
 ) {
@@ -61,10 +64,7 @@ fn register_qualified_annotation_paths(
 // descendants such as `t.Type`, while these more-specific entries ensure an
 // authored child under a standard-looking root still wins longest-prefix
 // resolution (`typing.Type` authored by the schema is not the stdlib alias).
-fn collect_authored_type_paths<'a>(
-    modules: &'a [crate::schema::ModuleIr],
-    paths: &mut Vec<&'a str>,
-) {
+fn collect_authored_type_paths<'a>(modules: &'a [ModuleIr], paths: &mut Vec<&'a str>) {
     for module in modules {
         paths.extend(module.classes.iter().map(|class| class.name.as_str()));
         paths.extend(module.enums.iter().map(|py_enum| py_enum.name.as_str()));
@@ -74,7 +74,7 @@ fn collect_authored_type_paths<'a>(
 }
 
 fn register_authored_standard_module_aliases(
-    modules: &[crate::schema::ModuleIr],
+    modules: &[ModuleIr],
     index: &IrSchemaIndex<'_>,
     authored_paths: &[&str],
     annotation_types: &mut rustc_hash::FxHashMap<String, String>,
@@ -131,18 +131,18 @@ fn register_authored_standard_module_aliases(
 #[derive(Debug, Default)]
 pub(crate) struct IrSchemaIndex<'a> {
     direct_types: rustc_hash::FxHashSet<&'a str>,
-    imports_by_target: rustc_hash::FxHashMap<&'a str, Vec<&'a crate::schema::ImportIr>>,
+    imports_by_target: rustc_hash::FxHashMap<&'a str, Vec<&'a ImportIr>>,
 }
 
 impl<'a> IrSchemaIndex<'a> {
     #[must_use]
-    pub(crate) fn new(all_modules: &'a [crate::schema::ModuleIr]) -> Self {
+    pub(crate) fn new(all_modules: &'a [ModuleIr]) -> Self {
         let mut index = Self::default();
         index.register(all_modules);
         index
     }
 
-    fn register(&mut self, modules: &'a [crate::schema::ModuleIr]) {
+    fn register(&mut self, modules: &'a [ModuleIr]) {
         for module in modules {
             self.direct_types
                 .extend(module.classes.iter().map(|class| class.name.as_str()));
@@ -170,7 +170,7 @@ impl<'a> IrSchemaIndex<'a> {
     /// Imports whose target equals `path` or is a dotted prefix of it, schema order first
     /// by target length descending is *not* applied here: the caller owns that choice.
     #[must_use]
-    fn imports_covering(&self, path: &str) -> Vec<&'a crate::schema::ImportIr> {
+    fn imports_covering(&self, path: &str) -> Vec<&'a ImportIr> {
         let mut covering = Vec::new();
         if let Some(imports) = self.imports_by_target.get(path) {
             covering.extend(imports.iter().copied());
@@ -202,7 +202,7 @@ pub(crate) struct IrSchemaAnnotations<'a> {
 
 impl<'a> IrSchemaAnnotations<'a> {
     #[must_use]
-    pub(crate) fn new(all_modules: &'a [crate::schema::ModuleIr]) -> Self {
+    pub(crate) fn new(all_modules: &'a [ModuleIr]) -> Self {
         let index = IrSchemaIndex::new(all_modules);
         let mut qualified = rustc_hash::FxHashMap::default();
         register_qualified_annotation_paths(all_modules, &index, &mut qualified);
@@ -316,7 +316,7 @@ impl Module {
             is_package: true,
             source_code: None,
             diagnostics: Vec::default(),
-            ir_input_hash: Some(crate::report::stable_hash(synthetic_identity.as_bytes())),
+            ir_input_hash: Some(report::stable_hash(synthetic_identity.as_bytes())),
             is_synthetic_external_ir_parent: true,
         }
     }
@@ -406,7 +406,7 @@ impl Module {
     /// how to lower.
     #[must_use]
     pub(crate) fn ir_annotation_types(
-        ir: &crate::schema::ModuleIr,
+        ir: &ModuleIr,
         schema_annotations: &IrSchemaAnnotations<'_>,
     ) -> rustc_hash::FxHashMap<String, String> {
         let mut local_annotation_types = rustc_hash::FxHashMap::default();
@@ -486,8 +486,8 @@ impl Module {
     /// to a content-derived hash of the source [`crate::schema::ModuleIr`], making
     /// the drift gate deterministic and independent of any Python interpreter.
     #[cfg(test)]
-    pub(crate) fn from_ir(cfg: &Config, ir: &crate::schema::ModuleIr) -> Result<Self> {
-        let all_modules = std::slice::from_ref(ir);
+    pub(crate) fn from_ir(cfg: &Config, ir: &ModuleIr) -> Result<Self> {
+        let all_modules = slice::from_ref(ir);
         Self::from_ir_in_schema(
             cfg,
             ir,
@@ -503,7 +503,7 @@ impl Module {
     /// module names.
     pub(crate) fn from_ir_in_schema(
         cfg: &Config,
-        ir: &crate::schema::ModuleIr,
+        ir: &ModuleIr,
         schema_annotations: &IrSchemaAnnotations<'_>,
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
@@ -584,16 +584,10 @@ impl Module {
             .map(|class| &class.name)
             .chain(ir.enums.iter().map(|py_enum| &py_enum.name));
         for name in declared_type_names {
-            facts.declare_type(
-                name.clone(),
-                crate::annotation::TypeDeclarationKind::Nominal,
-            );
+            facts.declare_type(name.clone(), TypeDeclarationKind::Nominal);
         }
         for name in &ir.type_vars {
-            facts.declare_type(
-                name.clone(),
-                crate::annotation::TypeDeclarationKind::TypeVariable,
-            );
+            facts.declare_type(name.clone(), TypeDeclarationKind::TypeVariable);
         }
 
         let mut diagnostics = Vec::new();
@@ -609,7 +603,7 @@ impl Module {
             .map(|submodule| Self::from_ir_in_schema(cfg, submodule, schema_annotations, facts))
             .collect::<Result<Vec<_>>>()?;
         let mut enums = Vec::new();
-        let mut enum_fallback_classes: Vec<crate::schema::ClassIr> = Vec::new();
+        let mut enum_fallback_classes: Vec<ClassIr> = Vec::new();
         if cfg.generate_enums {
             for py_enum in &ir.enums {
                 match PyEnum::from_ir(cfg, py_enum) {
@@ -624,7 +618,7 @@ impl Module {
                     // `ClassIr` (`register_definition`), so this synthesized class cannot
                     // duplicate a real one.
                     Err(err) if cfg.enum_ir_class_fallback => {
-                        crate::report::warn(
+                        report::warn(
                             &mut diagnostics,
                             "enum_ir_mirror_fallback",
                             py_enum.name.clone(),
@@ -636,7 +630,7 @@ impl Module {
                                 name = py_enum.name,
                             ),
                         );
-                        enum_fallback_classes.push(crate::schema::ClassIr {
+                        enum_fallback_classes.push(ClassIr {
                             name: py_enum.name.clone(),
                             base_classes: Vec::new(),
                             docstring: py_enum.docstring.clone(),
@@ -677,7 +671,7 @@ impl Module {
             .map(|function| {
                 if matches!(
                     &function.kind,
-                    crate::schema::FunctionKindIr::Method { .. }
+                    FunctionKindIr::Method { .. }
                 ) {
                     return Err(crate::PyBindgenError::CodegenError(format!(
                         "module lowering invariant violated: module-level function '{}' cannot use FunctionKindIr::Method",
@@ -718,7 +712,7 @@ impl Module {
                 ir.name
             ))
         })?;
-        let ir_input_hash = Some(crate::report::stable_hash(ir_bytes));
+        let ir_input_hash = Some(report::stable_hash(ir_bytes));
 
         Ok(Self {
             name,

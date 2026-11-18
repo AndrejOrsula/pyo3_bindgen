@@ -1,8 +1,20 @@
 //! Private state and policy shared by canonical emission and its report consumers.
 
+use crate::analysis::{
+    AnalysisOutputOptions, GenerationAnalysis, PrecisionAssessment, PrecisionConfigError,
+    PrecisionPolicy, RustScope, SymbolKind,
+};
+use crate::annotation::{AnnotationFacts, AnnotationObservation};
+use crate::enum_metadata::EnumValueEntry;
 use crate::generated_bindings::GeneratedBindings;
+use crate::live_enum_values::LiveEnumValuesResult;
 use crate::report::PythonMetadata;
-use crate::syntax::common::function_definition::ModuleSignatures;
+use crate::selection::manifest::SemanticManifest;
+use crate::selection::source::SourceSelection;
+use crate::selection::{ProducerAssessment, Request};
+use crate::syntax::common::function_definition::{MemberLocation, ModuleSignatures};
+use crate::typing::Type;
+use crate::typing::into_rs::LoweredType;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -15,17 +27,17 @@ pub(crate) struct EmittedBindings {
     pub(crate) validation_lowering_passes: usize,
     pub(crate) normalization_passes: usize,
     pub(crate) decisions: EmissionDecisions,
-    pub(crate) analysis: Option<crate::analysis::GenerationAnalysis>,
-    pub(crate) precision: Option<crate::analysis::PrecisionAssessment>,
+    pub(crate) analysis: Option<GenerationAnalysis>,
+    pub(crate) precision: Option<PrecisionAssessment>,
     pub(crate) analysis_output: Option<crate::TextArtifact>,
-    pub(crate) selection: Option<crate::selection::source::SourceSelection>,
-    pub(crate) semantic: Option<crate::selection::manifest::SemanticManifest>,
+    pub(crate) selection: Option<SourceSelection>,
+    pub(crate) semantic: Option<SemanticManifest>,
     pub(crate) semantic_bytes: Option<Vec<u8>>,
 }
 
 /// Observations from exactly one successfully emitted candidate.
 pub(crate) struct EmissionDecisions {
-    pub(crate) annotations: Arc<crate::annotation::AnnotationFacts>,
+    pub(crate) annotations: Arc<AnnotationFacts>,
     pub(crate) modules: Vec<ModuleSignatures>,
     /// Source-derived overload declarations with locations from this emitted candidate.
     pub(crate) overloads: Option<Vec<OverloadAnalysisGroup>>,
@@ -39,14 +51,14 @@ pub(crate) struct EmissionDecisions {
 pub(crate) struct AsyncTaskAnalysisDecision {
     /// Canonical acquired callable identity, unaffected by binding aliases.
     pub(crate) source: String,
-    pub(crate) symbol_kind: crate::analysis::SymbolKind,
+    pub(crate) symbol_kind: SymbolKind,
     pub(crate) bound_symbol: String,
     pub(crate) declaring_member: Option<String>,
     pub(crate) rust_module: String,
-    pub(crate) awaited_type: crate::typing::Type,
-    pub(crate) annotation: crate::annotation::AnnotationObservation,
+    pub(crate) awaited_type: Type,
+    pub(crate) annotation: AnnotationObservation,
     /// Final result conversion selected by the ordinary per-position planner.
-    pub(crate) lowered_type: crate::typing::into_rs::LoweredType,
+    pub(crate) lowered_type: LoweredType,
     pub(crate) helper_locations: Vec<AsyncTaskAnalysisLocation>,
 }
 
@@ -56,7 +68,7 @@ pub(crate) struct AsyncTaskAnalysisLocation {
     pub(crate) rust_module: String,
     /// Allocated `<source>_task` spelling at this emitted location.
     pub(crate) helper_member: String,
-    pub(crate) location: crate::syntax::common::function_definition::MemberLocation,
+    pub(crate) location: MemberLocation,
     /// Parameter names and finalized types, independent from raw return locations.
     pub(crate) parameters: Vec<AsyncTaskAnalysisParameter>,
 }
@@ -69,7 +81,7 @@ pub(crate) struct AsyncTaskAnalysisParameter {
     pub(crate) parameter_ordinal: usize,
     /// Allocated identifier actually used by this helper, after collision handling.
     pub(crate) helper_ident: String,
-    pub(crate) lowered_type: crate::typing::into_rs::LoweredType,
+    pub(crate) lowered_type: LoweredType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +96,7 @@ pub(crate) struct EnumMappingDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverloadAnalysisGroup {
     pub(crate) symbol: String,
-    pub(crate) symbol_kind: crate::analysis::SymbolKind,
+    pub(crate) symbol_kind: SymbolKind,
     pub(crate) signatures: Vec<OverloadAnalysisSignature>,
 }
 
@@ -108,7 +120,7 @@ pub(crate) struct OverloadAnalysisParameter {
 pub(crate) struct OverloadAnalysisLocation {
     pub(crate) bound_symbol: String,
     pub(crate) rust_module: String,
-    pub(crate) scope: crate::analysis::RustScope,
+    pub(crate) scope: RustScope,
     pub(crate) member: String,
 }
 
@@ -137,17 +149,16 @@ impl EmittedBindings {
 #[derive(Debug, Clone)]
 pub(crate) struct EmissionPolicy {
     generation_options: crate::GenerationOptions,
-    enum_values: Option<Arc<BTreeMap<String, crate::enum_metadata::EnumValueEntry>>>,
-    enum_value_observations:
-        Option<Arc<BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>>>,
+    enum_values: Option<Arc<BTreeMap<String, EnumValueEntry>>>,
+    enum_value_observations: Option<Arc<BTreeMap<String, LiveEnumValuesResult>>>,
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
     operation_id: Option<String>,
     analysis: bool,
-    precision: Option<Arc<crate::analysis::PrecisionPolicy>>,
+    precision: Option<Arc<PrecisionPolicy>>,
     analysis_max_bytes: Option<usize>,
-    selection: Option<Arc<crate::selection::Request>>,
-    semantic_producer: Option<Arc<crate::selection::ProducerAssessment>>,
+    selection: Option<Arc<Request>>,
+    semantic_producer: Option<Arc<ProducerAssessment>>,
 }
 
 pub(crate) enum TokenStreamMetadata {
@@ -177,16 +188,13 @@ impl EmissionPolicy {
         self.token_stream_metadata
     }
 
-    pub(crate) fn with_semantic_producer(
-        mut self,
-        producer: crate::selection::ProducerAssessment,
-    ) -> Self {
+    pub(crate) fn with_semantic_producer(mut self, producer: ProducerAssessment) -> Self {
         self.semantic_producer = Some(Arc::new(producer));
         self
     }
 
     #[must_use = "the semantic producer assessment controls semantic report projection"]
-    pub(crate) fn semantic_producer(&self) -> Option<&crate::selection::ProducerAssessment> {
+    pub(crate) fn semantic_producer(&self) -> Option<&ProducerAssessment> {
         self.semantic_producer.as_deref()
     }
 
@@ -195,9 +203,7 @@ impl EmissionPolicy {
         self
     }
 
-    pub(crate) fn resolve_precision_for_options(
-        mut self,
-    ) -> Result<Self, crate::analysis::PrecisionConfigError> {
+    pub(crate) fn resolve_precision_for_options(mut self) -> Result<Self, PrecisionConfigError> {
         if let Some(precision) = self.precision.as_deref() {
             self.precision = Some(Arc::new(
                 precision
@@ -215,8 +221,8 @@ impl EmissionPolicy {
 
     pub(crate) fn with_enum_values(
         mut self,
-        entries: BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        observations: BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+        entries: BTreeMap<String, EnumValueEntry>,
+        observations: BTreeMap<String, LiveEnumValuesResult>,
     ) -> Self {
         self.enum_values = Some(Arc::new(entries));
         self.enum_value_observations = Some(Arc::new(observations));
@@ -224,16 +230,14 @@ impl EmissionPolicy {
     }
 
     #[must_use = "enum values carry source facts needed for emitted enum members"]
-    pub(crate) fn enum_values(
-        &self,
-    ) -> Option<&BTreeMap<String, crate::enum_metadata::EnumValueEntry>> {
+    pub(crate) fn enum_values(&self) -> Option<&BTreeMap<String, EnumValueEntry>> {
         self.enum_values.as_deref()
     }
 
     #[must_use = "enum observations carry live values needed for emitted enum members"]
     pub(crate) fn enum_value_observations(
         &self,
-    ) -> Option<&BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>> {
+    ) -> Option<&BTreeMap<String, LiveEnumValuesResult>> {
         self.enum_value_observations.as_deref()
     }
 
@@ -247,21 +251,18 @@ impl EmissionPolicy {
         self.analysis
     }
 
-    pub(crate) fn with_precision(mut self, precision: crate::analysis::PrecisionPolicy) -> Self {
+    pub(crate) fn with_precision(mut self, precision: PrecisionPolicy) -> Self {
         self.analysis = true;
         self.precision = Some(Arc::new(precision));
         self
     }
 
     #[must_use = "precision policy controls analysis classification"]
-    pub(crate) fn precision(&self) -> Option<&Arc<crate::analysis::PrecisionPolicy>> {
+    pub(crate) fn precision(&self) -> Option<&Arc<PrecisionPolicy>> {
         self.precision.as_ref()
     }
 
-    pub(crate) fn with_analysis_output(
-        mut self,
-        options: crate::analysis::AnalysisOutputOptions,
-    ) -> Self {
+    pub(crate) fn with_analysis_output(mut self, options: AnalysisOutputOptions) -> Self {
         let (maximum, precision) = options.into_parts();
         self.analysis = true;
         self.analysis_max_bytes = Some(maximum);
@@ -274,13 +275,13 @@ impl EmissionPolicy {
         self.analysis_max_bytes
     }
 
-    pub(crate) fn with_selection(mut self, selection: Arc<crate::selection::Request>) -> Self {
+    pub(crate) fn with_selection(mut self, selection: Arc<Request>) -> Self {
         self.selection = Some(selection);
         self
     }
 
     #[must_use = "the selection request controls which declarations are emitted"]
-    pub(super) fn selection(&self) -> Option<&crate::selection::Request> {
+    pub(super) fn selection(&self) -> Option<&Request> {
         self.selection.as_deref()
     }
 

@@ -8,6 +8,9 @@ mod submodules;
 
 use super::{Module, PreludeExtraction};
 use crate::annotation::AnnotationFacts;
+#[cfg(test)]
+use crate::enum_metadata;
+use crate::live_enum_values::LiveEnumValuesResult;
 use crate::report::DomainDiagnostic;
 use crate::syntax::{
     AttributeVariant, Class, Function, Ident, Import, ImportClassification, Path, Property, PyEnum,
@@ -16,8 +19,12 @@ use crate::syntax::{
 use crate::{Config, Result};
 use itertools::Itertools;
 use members::{acquire_direct_member, is_canonical_typing_self};
+use pyo3::exceptions::{PyAttributeError, PyTypeError};
 use pyo3::prelude::*;
+use pyo3::types::{PyCFunction, PyFunction, PyString, PyType};
 use rustc_hash::FxHashSet as HashSet;
+use std::cell::RefCell;
+use std::mem;
 
 /// Read an object's defining module without stringifying malformed metadata or
 /// turning a failing callable metadata lookup into an invented empty origin.
@@ -27,7 +34,7 @@ use rustc_hash::FxHashSet as HashSet;
 pub(crate) fn live_attribute_module_path(
     py: Python<'_>,
     attr: &Bound<'_, PyAny>,
-    attr_type: &Bound<'_, pyo3::types::PyType>,
+    attr_type: &Bound<'_, PyType>,
     owner_name: &Path,
 ) -> Result<Path> {
     match acquire_defining_module(py, attr, attr_type)? {
@@ -41,26 +48,21 @@ pub(crate) fn live_attribute_module_path(
 fn acquire_defining_module(
     py: Python<'_>,
     attr: &Bound<'_, PyAny>,
-    attr_type: &Bound<'_, pyo3::types::PyType>,
+    attr_type: &Bound<'_, PyType>,
 ) -> Result<Option<String>> {
     let requires_module = requires_defining_module(attr, attr_type);
     let module = match attr.getattr(pyo3::intern!(py, "__module__")) {
         Ok(module) if module.is_none() => {
             return validate_unavailable_defining_module(py, attr, attr_type);
         }
-        Ok(module) if module.is_instance_of::<pyo3::types::PyString>() => {
-            module.extract::<String>()?
-        }
+        Ok(module) if module.is_instance_of::<PyString>() => module.extract::<String>()?,
         Ok(_) => {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
+            return Err(PyTypeError::new_err(
                 "defining-module metadata '__module__' must be a string",
             )
             .into());
         }
-        Err(error)
-            if !requires_module
-                && error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) =>
-        {
+        Err(error) if !requires_module && error.is_instance_of::<PyAttributeError>(py) => {
             String::new()
         }
         Err(error) => return Err(error.into()),
@@ -71,26 +73,18 @@ fn acquire_defining_module(
 fn validate_unavailable_defining_module(
     py: Python<'_>,
     attr: &Bound<'_, PyAny>,
-    attr_type: &Bound<'_, pyo3::types::PyType>,
+    attr_type: &Bound<'_, PyType>,
 ) -> Result<Option<String>> {
     if AttributeVariant::allows_unavailable_module_origin(py, attr, attr_type)? {
         return Ok(None);
     }
-    Err(pyo3::exceptions::PyTypeError::new_err(
-        "defining-module metadata '__module__' must be a string",
-    )
-    .into())
+    Err(PyTypeError::new_err("defining-module metadata '__module__' must be a string").into())
 }
 
-fn requires_defining_module(
-    attr: &Bound<'_, PyAny>,
-    attr_type: &Bound<'_, pyo3::types::PyType>,
-) -> bool {
-    attr_type
-        .is_subclass_of::<pyo3::types::PyType>()
-        .unwrap_or(false)
-        || attr.is_instance_of::<pyo3::types::PyFunction>()
-        || attr.is_instance_of::<pyo3::types::PyCFunction>()
+fn requires_defining_module(attr: &Bound<'_, PyAny>, attr_type: &Bound<'_, PyType>) -> bool {
+    attr_type.is_subclass_of::<PyType>().unwrap_or(false)
+        || attr.is_instance_of::<PyFunction>()
+        || attr.is_instance_of::<PyCFunction>()
 }
 
 struct DirectMemberParseContext<'a, 'py> {
@@ -99,9 +93,9 @@ struct DirectMemberParseContext<'a, 'py> {
     name: &'a Path,
     facts: &'a mut AnnotationFacts,
     options: &'a crate::GenerationOptions,
-    enum_observations: &'a mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+    enum_observations: &'a mut Vec<(String, LiveEnumValuesResult)>,
     remaining_members: &'a mut usize,
-    diagnostics: &'a std::cell::RefCell<Vec<DomainDiagnostic>>,
+    diagnostics: &'a RefCell<Vec<DomainDiagnostic>>,
     attr_names: Vec<Ident>,
     prelude: PreludeExtraction<'py>,
     submodules_to_process: HashSet<Ident>,
@@ -125,9 +119,9 @@ struct SubmoduleParseContext<'a, 'py> {
     name: &'a Path,
     facts: &'a mut AnnotationFacts,
     options: &'a crate::GenerationOptions,
-    enum_observations: &'a mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+    enum_observations: &'a mut Vec<(String, LiveEnumValuesResult)>,
     remaining_members: &'a mut usize,
-    diagnostics: &'a std::cell::RefCell<Vec<DomainDiagnostic>>,
+    diagnostics: &'a RefCell<Vec<DomainDiagnostic>>,
     submodules_to_process: HashSet<Ident>,
     discovery_facts: AnnotationFacts,
     conflicting_imports: &'a [Import],
@@ -203,7 +197,7 @@ impl Module {
         module: &Bound<'_, PyModule>,
         facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<Self> {
         let name = Path::from_live_module(&module.name()?.to_string())?;
@@ -225,7 +219,7 @@ impl Module {
         name: Path,
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
-        let mut remaining_members = crate::enum_metadata::MAX_MEMBERS;
+        let mut remaining_members = enum_metadata::MAX_MEMBERS;
         Self::parse_named_with_enum_values(
             cfg,
             module,
@@ -243,7 +237,7 @@ impl Module {
         name: Path,
         facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<Self> {
         // Optional children can fail after parsing valid earlier members. Publish their
@@ -272,7 +266,7 @@ impl Module {
         name: Path,
         facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        enum_observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        enum_observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<Self> {
         let py = module.py();
@@ -282,7 +276,7 @@ impl Module {
         let nested_reserved_names =
             acquire_nested_reserved_names(module, &attr_names, facts.nested_classes_enabled());
 
-        let diagnostics = std::cell::RefCell::new(Vec::new());
+        let diagnostics = RefCell::new(Vec::new());
 
         // Extract the index of the module as prelude (if enabled)
         let prelude = if cfg.generate_preludes {
@@ -398,11 +392,11 @@ impl Module {
             type_vars: Vec::new(),
             functions: Vec::new(),
             properties: Vec::new(),
-            submodules_to_process: std::mem::take(&mut context.submodules_to_process),
+            submodules_to_process: mem::take(&mut context.submodules_to_process),
         };
         let mut pre_filter_blocked = Vec::new();
         let selection_enabled = context.facts.selection().is_some();
-        for attr_name in std::mem::take(&mut context.attr_names) {
+        for attr_name in mem::take(&mut context.attr_names) {
             let Some((attr_name, attr)) = acquire_direct_member(
                 &context,
                 attr_name,
@@ -473,12 +467,7 @@ fn acquire_nested_reserved_names(
                     .get_item(attr_name.as_py())
                     .ok()
                     .flatten()
-                    .filter(|value| {
-                        value
-                            .get_type()
-                            .is_subclass_of::<pyo3::types::PyType>()
-                            .unwrap_or(false)
-                    })
+                    .filter(|value| value.get_type().is_subclass_of::<PyType>().unwrap_or(false))
                     .map(|_| attr_name.clone())
             })
             .collect()
@@ -492,7 +481,7 @@ fn discover_module_submodules(
     module: &Bound<'_, PyModule>,
     name: &Path,
     facts: &AnnotationFacts,
-    diagnostics: &std::cell::RefCell<Vec<DomainDiagnostic>>,
+    diagnostics: &RefCell<Vec<DomainDiagnostic>>,
     is_package: bool,
 ) -> (HashSet<Ident>, AnnotationFacts) {
     let mut discovery_facts = facts.new_scope();

@@ -9,13 +9,16 @@ use super::model::{
     CaptureManifest, CaptureOptions, CaptureOutput, CapturePackage, CapturePolicy, CaptureRuntime,
     FailureData, SchemaIdentity,
 };
+use crate::async_metadata::AsyncRole;
 use crate::enum_metadata::{
     EnumFamily, EnumStorage, EnumValue, EnumValueEntry, FlagBoundary, FlagClassKind,
     MetadataSupport,
 };
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
 use crate::schema::{FunctionKindIr, ParameterKindIr};
+use crate::syntax::capture::Projection;
 use crate::{Config, PyBindgenError, SchemaIr, TextArtifact};
+use std::io;
 
 impl Serialize for CaptureAssessment {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -100,14 +103,14 @@ impl<'a> Sink<'a> {
 }
 
 impl Write for Sink<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let observed = self.length as u128 + bytes.len() as u128;
         if observed > self.maximum as u128 {
             self.failure = Some(FailureData::ByteLimit(CaptureByteLimitExceeded {
                 observed,
                 limit: self.maximum,
             }));
-            return Err(std::io::Error::other("capture byte limit exceeded"));
+            return Err(io::Error::other("capture byte limit exceeded"));
         }
         if let Err(error) = self.budget.check_whole_resource(
             ResourceKind::OutputBytes,
@@ -115,7 +118,7 @@ impl Write for Sink<'_> {
             observed,
         ) {
             self.failure = Some(FailureData::Engine(error));
-            return Err(std::io::Error::other("capture output budget exceeded"));
+            return Err(io::Error::other("capture output budget exceeded"));
         }
         let mut remaining = bytes;
         while !remaining.is_empty() {
@@ -131,20 +134,20 @@ impl Write for Sink<'_> {
             if self.since_checkpoint == 65_536 {
                 if let Err(error) = checkpoint(self.budget) {
                     self.failure = Some(FailureData::Engine(error));
-                    return Err(std::io::Error::other("capture resource check failed"));
+                    return Err(io::Error::other("capture resource check failed"));
                 }
                 self.since_checkpoint = 0;
             }
         }
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
 pub(crate) fn finish(
-    projection: crate::syntax::capture::Projection,
+    projection: Projection,
     mut cfg: Config,
     options: CaptureOptions,
     runtime: CaptureRuntime,
@@ -182,7 +185,7 @@ pub(crate) fn finish(
     #[derive(Serialize)]
     struct AsyncRecord<'a> {
         path: &'a str,
-        role: crate::async_metadata::AsyncRole,
+        role: AsyncRole,
         kind: &'static str,
         awaited_return: &'a Option<String>,
     }

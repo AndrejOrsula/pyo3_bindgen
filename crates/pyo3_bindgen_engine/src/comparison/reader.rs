@@ -1,11 +1,14 @@
 //! Independent closed wire reader; generation's private model is not a reader API.
 
 use super::{ComparisonError, ComparisonOptions};
+use crate::raw_json_number;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Formatter;
+use std::{fmt, mem};
 
 macro_rules! object {
     ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
@@ -155,7 +158,7 @@ pub(super) fn read(bytes: &[u8], options: &ComparisonOptions) -> Result<Value, C
         remaining: options.max_nodes,
         exceeded: false,
     };
-    let normalized = crate::raw_json_number::normalize_integral_numbers(bytes);
+    let normalized = raw_json_number::normalize_integral_numbers(bytes);
     let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
     let value = Node(&mut budget)
         .deserialize(&mut deserializer)
@@ -498,7 +501,7 @@ fn canonicalize_impls(value: &mut Value) -> Result<(), ComparisonError> {
     };
     let mut groups: BTreeMap<Vec<String>, Value> = BTreeMap::new();
     let mut result = Vec::new();
-    for mut item in std::mem::take(items) {
+    for mut item in mem::take(items) {
         if item["kind"] != "impl" {
             result.push(item);
             continue;
@@ -606,7 +609,7 @@ impl<'de> DeserializeSeed<'de> for Node<'_> {
 }
 impl<'de> Visitor<'de> for Node<'_> {
     type Value = Value;
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("bounded JSON")
     }
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {

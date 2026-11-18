@@ -5,13 +5,14 @@ use pyo3_bindgen_engine::{
     produce_stubs,
 };
 use std::fmt::Write as _;
+use std::fs;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
 fn produce(source: &str) -> StubOutput {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_parameters").expect("temporary root");
-    std::fs::write(root.path().join("sample.pyi"), source).expect("write stub");
+    fs::write(root.path().join("sample.pyi"), source).expect("write stub");
     produce_stubs(
         StubOptions::new(StubTargetProfile::new(3, 12, "linux").expect("valid target"))
             .with_source_root(root.path())

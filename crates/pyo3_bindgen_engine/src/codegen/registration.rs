@@ -1,13 +1,28 @@
 use super::{Codegen, GenerationOptions, SourceMode};
+use crate::annotation::{AnnotationFacts, ClassAnnotationIssue};
+use crate::capture::CaptureOptions;
+#[cfg(test)]
+use crate::emission::EmittedBindings;
 #[cfg(test)]
 use crate::emission::{EmissionPolicy, TokenStreamMetadata};
+use crate::external_ir::ExternalIrState;
+use crate::live_enum_values::{EnumValueLimit, LiveEnumValuesResult};
+use crate::live_operation::LivePolicy;
 #[cfg(feature = "stubs")]
 use crate::report::DomainDiagnostic;
-use crate::schema::SchemaIr;
+use crate::schema::{ModuleIr, SchemaIr};
+#[cfg(test)]
+use crate::selection::ReferencedTypes;
+use crate::selection::SelectionOptions;
+use crate::source::ExternalIrSourceContext;
 use crate::syntax::{Module, Path};
-use crate::{Config, GenerationBudget, PyBindgenError, Result, SchemaSource};
+use crate::{
+    Config, GenerationBudget, PyBindgenError, Result, SchemaSource, enum_metadata, live_operation,
+};
 use pyo3::prelude::{Bound, PyModule, Python};
 use rustc_hash::FxHashSet as HashSet;
+use std::any;
+use std::sync::Arc;
 
 impl Codegen {
     fn select_source_mode(&mut self, requested: SourceMode) -> Result<()> {
@@ -57,21 +72,19 @@ impl Codegen {
 
     pub(super) fn retain_live_enum_observations(
         &mut self,
-        observations: Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        observations: Vec<(String, LiveEnumValuesResult)>,
     ) -> Result<()> {
         let mut member_count = self
             .enum_value_observations
             .values()
             .filter_map(|result| match result {
-                crate::live_enum_values::LiveEnumValuesResult::Recognized { entry, .. } => {
-                    Some(entry.members.len())
-                }
+                LiveEnumValuesResult::Recognized { entry, .. } => Some(entry.members.len()),
                 _ => None,
             })
             .sum::<usize>();
         for (path, result) in observations {
-            if let crate::live_enum_values::LiveEnumValuesResult::OverLimit {
-                limit: crate::live_enum_values::EnumValueLimit::MemberCount,
+            if let LiveEnumValuesResult::OverLimit {
+                limit: EnumValueLimit::MemberCount,
                 observed,
                 maximum,
             } = &result
@@ -80,17 +93,16 @@ impl Codegen {
                     "live enum value member count {observed} exceeds the total acquisition limit {maximum}"
                 )));
             }
-            if let crate::live_enum_values::LiveEnumValuesResult::Recognized { entry, .. } = &result
-            {
+            if let LiveEnumValuesResult::Recognized { entry, .. } = &result {
                 member_count = member_count
                     .checked_add(entry.members.len())
                     .ok_or_else(|| {
                         PyBindgenError::CodegenError("live enum member count overflow".into())
                     })?;
-                if member_count > crate::enum_metadata::MAX_MEMBERS {
+                if member_count > enum_metadata::MAX_MEMBERS {
                     return Err(PyBindgenError::CodegenError(format!(
                         "live enum member count {member_count} exceeds the total acquisition limit {}",
-                        crate::enum_metadata::MAX_MEMBERS
+                        enum_metadata::MAX_MEMBERS
                     )));
                 }
                 self.enum_value_entries
@@ -133,12 +145,12 @@ impl Codegen {
 
     pub(super) fn sanitize_ambiguous_live_hierarchies(
         modules: &mut [Module],
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
     ) {
         fn apply(
             modules: &mut [Module],
             ambiguous: &rustc_hash::FxHashSet<Path>,
-            facts: &mut crate::annotation::AnnotationFacts,
+            facts: &mut AnnotationFacts,
         ) {
             for module in modules {
                 for class in &mut module.classes {
@@ -146,7 +158,7 @@ impl Codegen {
                         facts.class_annotation_failure(
                             class.name.to_py(),
                             class.name.to_py(),
-                            crate::annotation::ClassAnnotationIssue::HierarchyUnavailable,
+                            ClassAnnotationIssue::HierarchyUnavailable,
                         );
                     }
                 }
@@ -254,7 +266,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn with_capture(mut self, options: crate::capture::CaptureOptions) -> Result<Self> {
+    pub fn with_capture(mut self, options: CaptureOptions) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
                 "with_capture must precede source registration".into(),
@@ -347,14 +359,14 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn with_selection(mut self, options: crate::selection::SelectionOptions) -> Result<Self> {
+    pub fn with_selection(mut self, options: SelectionOptions) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
                 "with_selection must precede source registration".into(),
             ));
         }
         self.annotation_facts.enable_selection();
-        self.selection_request = Some(std::sync::Arc::new(options.into()));
+        self.selection_request = Some(Arc::new(options.into()));
         Ok(self)
     }
 
@@ -363,16 +375,15 @@ impl Codegen {
     pub(crate) fn with_live_selection(
         self,
         roots: &[&str],
-        referenced_types: crate::selection::ReferencedTypes,
+        referenced_types: ReferencedTypes,
     ) -> Result<Self> {
         self.with_selection(
-            crate::selection::SelectionOptions::new(roots.iter().copied())
-                .with_referenced_types(referenced_types),
+            SelectionOptions::new(roots.iter().copied()).with_referenced_types(referenced_types),
         )
     }
 
     #[cfg(test)]
-    pub(crate) fn generate_selected_fixture(self) -> Result<crate::emission::EmittedBindings> {
+    pub(crate) fn generate_selected_fixture(self) -> Result<EmittedBindings> {
         self.generate_with_report_unemitted_policy(
             EmissionPolicy::new(TokenStreamMetadata::Omitted),
             None,
@@ -397,7 +408,7 @@ impl Codegen {
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn prime_live_runtime(py: Python<'_>) -> Result<()> {
-        crate::live_operation::prime(py)
+        live_operation::prime(py)
     }
 
     /// Add a caller-created Python module to the generation input.
@@ -412,12 +423,12 @@ impl Codegen {
     pub fn module(mut self, module: &Bound<'_, PyModule>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         self.record_source_provenance("live:preloaded_module");
-        let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
-        crate::live_operation::with_preloaded(module, policy, |_| {
+        let policy = LivePolicy::from_config(&self.cfg);
+        live_operation::with_preloaded(module, policy, |_| {
             let mut observations = Vec::new();
             let mut remaining_members =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
-            let parsed = crate::live_operation::LiveSession::inspect_module_with_enum_values(
+                enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            let parsed = live_operation::LiveSession::inspect_module_with_enum_values(
                 &self.cfg,
                 module,
                 None,
@@ -427,7 +438,7 @@ impl Codegen {
                 &mut remaining_members,
             )?;
             self.enum_value_members_acquired =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
             self.retain_live_enum_observations(observations)?;
             self.add_live_module(parsed)
         })
@@ -449,13 +460,13 @@ impl Codegen {
         self.record_source_provenance("live:module_import");
         let expected_path = Path::from_live_module(module_name)?;
         self.ensure_live_module_path_available(&expected_path)?;
-        let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
-        crate::live_operation::with_session(policy, |session| {
+        let policy = LivePolicy::from_config(&self.cfg);
+        live_operation::with_session(policy, |session| {
             // Python may expose an imported module through an alias whose requested path
             // differs from `module.__name__` (for example, `os.path` -> `posixpath`).
             let mut observations = Vec::new();
             let mut remaining_members =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+                enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
             let parsed = session.import_module_with_enum_values(
                 &self.cfg,
                 &expected_path,
@@ -465,7 +476,7 @@ impl Codegen {
                 &mut remaining_members,
             )?;
             self.enum_value_members_acquired =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
             self.retain_live_enum_observations(observations)?;
             self.add_live_module(parsed)
         })
@@ -498,11 +509,11 @@ impl Codegen {
         let expected_path = Path::from_live_module(module_name)?;
         self.ensure_live_module_path_available(&expected_path)?;
         let canonical_name = expected_path.to_py();
-        let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
-        let mut codegen = crate::live_operation::with_session(policy, |session| {
+        let policy = LivePolicy::from_config(&self.cfg);
+        let mut codegen = live_operation::with_session(policy, |session| {
             let mut observations = Vec::new();
             let mut remaining_members =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+                enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
             let parsed = session.execute_module_with_enum_values(
                 &self.cfg,
                 source_code,
@@ -513,7 +524,7 @@ impl Codegen {
                 &mut remaining_members,
             )?;
             self.enum_value_members_acquired =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
             self.retain_live_enum_observations(observations)?;
             self.add_live_module(parsed)
         })?;
@@ -632,7 +643,7 @@ impl Codegen {
     pub fn modules_from_ir_with_source_context(
         self,
         schema: SchemaIr,
-        context: crate::source::ExternalIrSourceContext,
+        context: ExternalIrSourceContext,
     ) -> Result<Self> {
         let span = tracing::info_span!(
             "pyo3_bindgen.source.acquire",
@@ -645,7 +656,7 @@ impl Codegen {
     fn register_external_ir(
         mut self,
         schema: SchemaIr,
-        context: Option<crate::source::ExternalIrSourceContext>,
+        context: Option<ExternalIrSourceContext>,
     ) -> Result<Self> {
         let incoming_modules = schema.modules.len();
         let span = tracing::info_span!(
@@ -656,8 +667,7 @@ impl Codegen {
         let _entered = span.enter();
         let extends_existing = self.external_ir_state.is_some();
         // Own raw input in the iterative-drop guard before any registration rejection.
-        let state =
-            crate::external_ir::ExternalIrState::register(self.external_ir_state.take(), schema);
+        let state = ExternalIrState::register(self.external_ir_state.take(), schema);
         self.select_source_mode(SourceMode::ExternalIr)?;
         if extends_existing && (self.external_ir_source_context.is_some() || context.is_some()) {
             return Err(PyBindgenError::CodegenError(
@@ -689,7 +699,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn module_from_ir(self, module_ir: crate::schema::ModuleIr) -> Result<Self> {
+    pub fn module_from_ir(self, module_ir: ModuleIr) -> Result<Self> {
         self.modules_from_ir(SchemaIr {
             modules: vec![module_ir],
         })
@@ -744,7 +754,7 @@ impl Codegen {
             loaded
         }?;
         let mut codegen = self.schema_source(loaded)?;
-        codegen.record_source_provenance(format!("binding_source:{}", std::any::type_name::<S>()));
+        codegen.record_source_provenance(format!("binding_source:{}", any::type_name::<S>()));
         Ok(codegen)
     }
 

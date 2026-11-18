@@ -4,7 +4,9 @@ use super::{AnalyzedArtifact, GenerationAnalysis, Reason};
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
 use crate::{GeneratedArtifactFailure, GenerationReport, PyBindgenError, Result};
 use std::collections::BTreeMap;
+use std::fmt::{Display, Formatter};
 use std::sync::Arc;
+use std::{error, fmt, result};
 
 /// Validated selection and inclusive limit for an opt-in precision operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +75,7 @@ impl PrecisionPolicy {
     pub fn with_reasons(
         mut self,
         reasons: impl IntoIterator<Item = Reason>,
-    ) -> std::result::Result<Self, PrecisionConfigError> {
+    ) -> result::Result<Self, PrecisionConfigError> {
         let mut reasons: Vec<_> = reasons.into_iter().collect();
         if reasons.is_empty()
             || reasons
@@ -94,7 +96,7 @@ impl PrecisionPolicy {
     pub(crate) fn resolve_for_options(
         mut self,
         options: &crate::GenerationOptions,
-    ) -> std::result::Result<Self, PrecisionConfigError> {
+    ) -> result::Result<Self, PrecisionConfigError> {
         let literal_union_reasons = [
             Reason::LiteralUnionAmbiguous,
             Reason::LiteralUnionLimit,
@@ -128,10 +130,7 @@ impl PrecisionPolicy {
     /// # Errors
     ///
     /// Returns an error if the filter set is empty or contains an invalid filter.
-    pub fn with_symbols<I, S>(
-        mut self,
-        symbols: I,
-    ) -> std::result::Result<Self, PrecisionConfigError>
+    pub fn with_symbols<I, S>(mut self, symbols: I) -> result::Result<Self, PrecisionConfigError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -449,8 +448,8 @@ impl PrecisionFailure {
     }
 }
 
-impl std::fmt::Display for PrecisionFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for PrecisionFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match &self.inner {
             FailureData::Generation(value) => value.fmt(formatter),
             FailureData::Configuration(value) => value.error.fmt(formatter),
@@ -470,8 +469,8 @@ impl std::fmt::Display for PrecisionFailure {
     }
 }
 
-impl std::error::Error for PrecisionFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for PrecisionFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match &self.inner {
             FailureData::Generation(value) => Some(value.error()),
             FailureData::Configuration(value) => Some(&value.error),

@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::{env, fs, process};
 use yaml_rust2::{Yaml, YamlLoader};
 
 fn workspace_root() -> Option<PathBuf> {
@@ -15,7 +17,7 @@ fn workspace_root() -> Option<PathBuf> {
             .parent()
             .and_then(Path::parent)
             .expect("CLI source-tree manifest must have a workspace parent");
-        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_else(|error| {
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_else(|error| {
             panic!(
                 "release configuration tests require the source workspace manifest {}: {error}",
                 root.join("Cargo.toml").display()
@@ -30,7 +32,7 @@ fn workspace_root() -> Option<PathBuf> {
     }
 
     let root = manifest_dir.ancestors().find(|directory| {
-        std::fs::read_to_string(directory.join("Cargo.toml"))
+        fs::read_to_string(directory.join("Cargo.toml"))
             .is_ok_and(|manifest| manifest.contains("[workspace]"))
     });
     if let Some(root) = root {
@@ -38,7 +40,7 @@ fn workspace_root() -> Option<PathBuf> {
     }
 
     assert!(
-        std::env::var_os("PYO3_BINDGEN_REQUIRE_WORKSPACE").is_none(),
+        env::var_os("PYO3_BINDGEN_REQUIRE_WORKSPACE").is_none(),
         "release configuration tests require the source workspace; packaged-archive runs may omit it only when PYO3_BINDGEN_REQUIRE_WORKSPACE is unset"
     );
     eprintln!(
@@ -285,7 +287,7 @@ fn assert_pre_commit_revisions_are_sha_pinned(config: &str) {
 }
 
 fn workspace_manifest(root: &Path) -> String {
-    std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace Cargo.toml should exist")
+    fs::read_to_string(root.join("Cargo.toml")).expect("workspace Cargo.toml should exist")
 }
 
 fn quoted_value_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -346,7 +348,7 @@ fn release_notes_path(root: &Path, release_minor_version: &str) -> PathBuf {
 }
 
 fn release_notes(root: &Path, release_minor_version: &str) -> String {
-    std::fs::read_to_string(release_notes_path(root, release_minor_version))
+    fs::read_to_string(release_notes_path(root, release_minor_version))
         .expect("release notes for workspace package version should exist")
 }
 
@@ -375,7 +377,7 @@ fn workspace_layout_separates_publishable_crates_from_examples() {
         return;
     };
     let manifest =
-        std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
+        fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
     let members = bounded_section(&manifest, "members = [", "]", "workspace manifest");
     let default_members =
         bounded_section(&manifest, "default-members = [", "]", "workspace manifest");
@@ -406,7 +408,7 @@ fn workspace_layout_separates_publishable_crates_from_examples() {
         members.contains("\"examples\"") && !default_members.contains("\"examples\""),
         "examples should be a non-default workspace member"
     );
-    let examples_manifest = std::fs::read_to_string(root.join("examples/Cargo.toml"))
+    let examples_manifest = fs::read_to_string(root.join("examples/Cargo.toml"))
         .expect("examples manifest should exist");
     assert!(
         examples_manifest.contains("publish = false"),
@@ -440,8 +442,8 @@ fn release_version_examples_track_workspace_package_version() {
         "internal workspace dependency versions should track the workspace package version"
     );
 
-    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
+    let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version);
 
@@ -490,9 +492,9 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
         let fixture = root
             .join("crates/pyo3_bindgen_engine/tests/fixtures")
             .join(fixture);
-        let manifest = std::fs::read_to_string(fixture.join("Cargo.toml.fixture"))
+        let manifest = fs::read_to_string(fixture.join("Cargo.toml.fixture"))
             .expect("feature consumer manifest should exist");
-        let lock = std::fs::read_to_string(fixture.join("Cargo.lock.fixture"))
+        let lock = fs::read_to_string(fixture.join("Cargo.lock.fixture"))
             .expect("feature consumer lockfile should exist");
 
         assert!(
@@ -514,7 +516,7 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
         "crates/pyo3_bindgen_engine/tests/schema_ir.rs",
     ] {
         let source_text =
-            std::fs::read_to_string(root.join(source)).expect("consumer test source should exist");
+            fs::read_to_string(root.join(source)).expect("consumer test source should exist");
         assert!(
             source_text.contains(r#"env!("PYO3_BINDGEN_PYO3_VERSION")"#)
                 && source_text.contains(r#"version = "={pyo3_version}""#)
@@ -559,7 +561,7 @@ fn every_tracked_pyo3_version_matches_the_workspace_pin() {
         .rsplit_once('.')
         .map(|(series, _)| series.to_owned())
         .expect("the workspace PyO3 pin has three parts");
-    let listing = std::process::Command::new("git")
+    let listing = process::Command::new("git")
         .arg("-C")
         .arg(&root)
         .args(["ls-files", "-z"])
@@ -578,7 +580,7 @@ fn every_tracked_pyo3_version_matches_the_workspace_pin() {
         .split('\0')
         .filter(|path| !path.is_empty() && !exempt.contains(path))
     {
-        let Ok(source) = std::fs::read_to_string(root.join(path)) else {
+        let Ok(source) = fs::read_to_string(root.join(path)) else {
             continue;
         };
         let lockfile = path.ends_with("Cargo.lock.fixture");
@@ -644,7 +646,7 @@ fn dependabot_covers_every_cargo_lockfile_and_holds_msrv_majors() {
     let Some(root) = workspace_root() else {
         return;
     };
-    let listing = std::process::Command::new("git")
+    let listing = process::Command::new("git")
         .arg("-C")
         .arg(&root)
         .args(["ls-files", "-z"])
@@ -663,7 +665,7 @@ fn dependabot_covers_every_cargo_lockfile_and_holds_msrv_majors() {
         .collect::<Vec<_>>();
     lock_directories.sort();
 
-    let config = std::fs::read_to_string(root.join(".github/dependabot.yml"))
+    let config = fs::read_to_string(root.join(".github/dependabot.yml"))
         .expect("Dependabot configuration should exist");
     let config = parse_yaml("Dependabot configuration", &config);
     let cargo_updates = config["updates"]
@@ -691,7 +693,7 @@ fn dependabot_covers_every_cargo_lockfile_and_holds_msrv_majors() {
     );
 
     let manifest =
-        std::fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
+        fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should exist");
     let msrv = manifest
         .split_once("rust-version = \"")
         .and_then(|(_, version)| version.split_once('"'))
@@ -749,7 +751,7 @@ fn duplicated_pyo3_pins_track_the_workspace_version() {
         ("examples/playground/compiler/Cargo.toml", 1),
         ("README.md", 3),
     ] {
-        let source = std::fs::read_to_string(root.join(path))
+        let source = fs::read_to_string(root.join(path))
             .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));
         assert_eq!(
             source.matches(&exact_pin).count(),
@@ -758,8 +760,8 @@ fn duplicated_pyo3_pins_track_the_workspace_version() {
         );
     }
 
-    let workspace = std::fs::read_to_string(root.join("Cargo.toml"))
-        .expect("workspace manifest should be readable");
+    let workspace =
+        fs::read_to_string(root.join("Cargo.toml")).expect("workspace manifest should be readable");
     for dependency in ["pyo3", "pyo3-build-config"] {
         assert!(
             workspace.contains(&format!(r#"{dependency} = {{ version = "={version}""#)),
@@ -785,14 +787,14 @@ fn duplicated_pyo3_pins_track_the_workspace_version() {
             format!(r#"or "{version}""#),
         ),
     ] {
-        let source = std::fs::read_to_string(root.join(path))
+        let source = fs::read_to_string(root.join(path))
             .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));
         assert!(source.contains(&pin), "{path} should use PyO3 {version}");
     }
 }
 
 /// `(name, version) -> checksum` for every registry package in a Cargo lockfile.
-fn locked_registry_packages(lock: &str) -> std::collections::BTreeMap<(String, String), String> {
+fn locked_registry_packages(lock: &str) -> BTreeMap<(String, String), String> {
     let field = |entry: &str, key: &str| {
         entry.lines().find_map(|line| {
             line.strip_prefix(key)
@@ -819,11 +821,11 @@ fn compile_sweep_fixture_lock_matches_the_workspace_lock() {
         return;
     };
     let workspace_lock = locked_registry_packages(
-        &std::fs::read_to_string(root.join("Cargo.lock"))
+        &fs::read_to_string(root.join("Cargo.lock"))
             .expect("workspace Cargo.lock should be readable"),
     );
     let fixture_lock = locked_registry_packages(
-        &std::fs::read_to_string(root.join(
+        &fs::read_to_string(root.join(
             "crates/pyo3_bindgen_engine/tests/fixtures/compile_sweep_consumer/Cargo.lock.fixture",
         ))
         .expect("compile-sweep consumer lockfile should exist"),
@@ -858,17 +860,17 @@ fn release_remote_tag_parser_accepts_only_lightweight_or_annotated_tags() {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
     fn write_executable(path: &Path, source: &str) {
-        std::fs::write(path, source).expect("fake Git source should be writable");
-        let mut permissions = std::fs::metadata(path)
+        fs::write(path, source).expect("fake Git source should be writable");
+        let mut permissions = fs::metadata(path)
             .expect("fake Git metadata should be readable")
             .permissions();
         permissions.set_mode(0o700);
-        std::fs::set_permissions(path, permissions).expect("fake Git should become executable");
+        fs::set_permissions(path, permissions).expect("fake Git should become executable");
     }
 
     let Some(root) = workspace_root() else {
@@ -878,12 +880,12 @@ fn release_remote_tag_parser_accepts_only_lightweight_or_annotated_tags() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock should follow the Unix epoch")
         .as_nanos();
-    let test_directory = TestDirectory(std::env::temp_dir().join(format!(
+    let test_directory = TestDirectory(env::temp_dir().join(format!(
         "pyo3-bindgen-release-tag-parser-{}-{nonce}-{}",
-        std::process::id(),
+        process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )));
-    std::fs::create_dir_all(&test_directory.0).expect("parser test directory should be creatable");
+    fs::create_dir_all(&test_directory.0).expect("parser test directory should be creatable");
     let fake_git = test_directory.0.join("fake-git");
     let git_args_log = test_directory.0.join("git-args.log");
     write_executable(
@@ -927,7 +929,7 @@ release_common_resolve_remote_tag_commit "$FAKE_GIT" https://example.invalid v0.
         String::from_utf8_lossy(&output.stdout),
         format!("{}\n", direct.to_lowercase())
     );
-    let git_args = std::fs::read(&git_args_log).expect("fake Git should record its arguments");
+    let git_args = fs::read(&git_args_log).expect("fake Git should record its arguments");
     let git_args = git_args
         .split(|byte| *byte == 0)
         .filter(|argument| !argument.is_empty())
@@ -1105,17 +1107,17 @@ fn release_scripts_stabilize_relative_tool_overrides_before_chdir() {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
     fn write_executable(path: &Path, source: &str) {
-        std::fs::write(path, source).expect("wrapper source should be writable");
-        let mut permissions = std::fs::metadata(path)
+        fs::write(path, source).expect("wrapper source should be writable");
+        let mut permissions = fs::metadata(path)
             .expect("wrapper metadata should be readable")
             .permissions();
         permissions.set_mode(0o700);
-        std::fs::set_permissions(path, permissions).expect("wrapper should become executable");
+        fs::set_permissions(path, permissions).expect("wrapper should become executable");
     }
 
     fn assert_success(name: &str, output: &Output) {
@@ -1137,13 +1139,13 @@ fn release_scripts_stabilize_relative_tool_overrides_before_chdir() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock should follow the Unix epoch")
         .as_nanos();
-    let test_directory = TestDirectory(std::env::temp_dir().join(format!(
+    let test_directory = TestDirectory(env::temp_dir().join(format!(
         "pyo3-bindgen-release-relative-tools-{}-{nonce}-{}",
-        std::process::id(),
+        process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )));
     let tools = test_directory.0.join("tools");
-    std::fs::create_dir_all(&tools).expect("wrapper directory should be creatable");
+    fs::create_dir_all(&tools).expect("wrapper directory should be creatable");
     let cargo_wrapper = tools.join("cargo-wrapper");
     let python_wrapper = tools.join("python-wrapper");
     let git_wrapper = tools.join("git-wrapper");
@@ -1159,7 +1161,7 @@ fn release_scripts_stabilize_relative_tool_overrides_before_chdir() {
     let curl_log = test_directory.0.join("curl-invocations.log");
     let token_log = test_directory.0.join("token-inheritance.log");
     let bash_function_log = test_directory.0.join("bash-function-inheritance.log");
-    std::fs::create_dir_all(&fixture_toolchain_bin)
+    fs::create_dir_all(&fixture_toolchain_bin)
         .expect("fixture toolchain directory should be creatable");
     write_executable(
         &fixture_toolchain_bin.join("cargo"),
@@ -1254,7 +1256,7 @@ esac
     let rust_version = "1.2.3";
 
     let mut python_candidates = Vec::<OsString>::new();
-    if let Some(configured) = std::env::var_os("PYO3_PYTHON") {
+    if let Some(configured) = env::var_os("PYO3_PYTHON") {
         python_candidates.push(configured);
     }
     python_candidates.push(OsString::from("python3"));
@@ -1286,7 +1288,7 @@ esac
     let real_cargo = if real_cargo.is_absolute() {
         real_cargo
     } else {
-        std::env::current_dir()
+        env::current_dir()
             .expect("test process should have a current directory")
             .join(real_cargo)
     };
@@ -1426,7 +1428,7 @@ esac
         assert_success(&format!("{name} with an inherited token"), &output);
     }
     let token_log_contents =
-        std::fs::read_to_string(&token_log).expect("token inheritance log should exist");
+        fs::read_to_string(&token_log).expect("token inheritance log should exist");
     let token_states = token_log_contents.lines().collect::<Vec<_>>();
     assert!(
         !token_states.is_empty() && token_states.iter().all(|state| *state == "absent"),
@@ -1436,7 +1438,7 @@ esac
         !bash_env_log.exists(),
         "token checks must keep BASH_ENV out of child Bash helpers"
     );
-    let function_log_contents = std::fs::read_to_string(&bash_function_log)
+    let function_log_contents = fs::read_to_string(&bash_function_log)
         .expect("child Bash function inheritance log should exist");
     let function_states = function_log_contents.lines().collect::<Vec<_>>();
     assert!(
@@ -1488,11 +1490,10 @@ exit 99
         );
     }
 
-    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let original_path = env::var_os("PATH").unwrap_or_default();
     let mut lookup_paths = vec![tools.clone()];
-    lookup_paths.extend(std::env::split_paths(&original_path));
-    let lookup_path =
-        std::env::join_paths(lookup_paths).expect("wrapper PATH should be representable");
+    lookup_paths.extend(env::split_paths(&original_path));
+    let lookup_path = env::join_paths(lookup_paths).expect("wrapper PATH should be representable");
     let mut bare_lookup = command(&preflight, "cargo-wrapper", "python-wrapper");
     bare_lookup.env("PATH", lookup_path);
     let output = bare_lookup
@@ -1501,7 +1502,7 @@ exit 99
     assert_success("release preflight with bare PATH wrappers", &output);
 
     let not_executable = tools.join("not-executable");
-    std::fs::write(&not_executable, "#!/usr/bin/env bash\nexit 0\n")
+    fs::write(&not_executable, "#!/usr/bin/env bash\nexit 0\n")
         .expect("non-executable fixture should be writable");
     let output = command(&preflight, "./tools/not-executable", relative_python)
         .output()
@@ -1570,7 +1571,7 @@ exit 99
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let cargo_cwds = std::fs::read_to_string(&cargo_log).expect("cargo wrapper log should exist");
+    let cargo_cwds = fs::read_to_string(&cargo_log).expect("cargo wrapper log should exist");
     let cargo_cwds = cargo_cwds.lines().collect::<Vec<_>>();
     assert!(
         cargo_cwds.len() >= 4
@@ -1579,8 +1580,7 @@ exit 99
                 .all(|directory| Path::new(directory) == root),
         "every Cargo wrapper invocation should survive the scripts' chdir: {cargo_cwds:?}"
     );
-    let python_cwds =
-        std::fs::read_to_string(&python_log).expect("Python wrapper log should exist");
+    let python_cwds = fs::read_to_string(&python_log).expect("Python wrapper log should exist");
     assert!(
         python_cwds
             .lines()
@@ -1603,17 +1603,17 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
     fn write_executable(path: &Path, source: &str) {
-        std::fs::write(path, source).expect("Rust setup fixture should be writable");
-        let mut permissions = std::fs::metadata(path)
+        fs::write(path, source).expect("Rust setup fixture should be writable");
+        let mut permissions = fs::metadata(path)
             .expect("Rust setup fixture metadata should be readable")
             .permissions();
         permissions.set_mode(0o700);
-        std::fs::set_permissions(path, permissions)
+        fs::set_permissions(path, permissions)
             .expect("Rust setup fixture should become executable");
     }
 
@@ -1648,7 +1648,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     let Some(root) = workspace_root() else {
         return;
     };
-    let action = std::fs::read_to_string(root.join(".github/actions/setup-rust/action.yml"))
+    let action = fs::read_to_string(root.join(".github/actions/setup-rust/action.yml"))
         .expect("Rust setup composite action should exist");
     assert_actions_are_sha_pinned("setup-rust", &action);
     for required in [
@@ -1679,7 +1679,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         !action.contains("1.97") && !action.contains("1.98"),
         "Rust setup sanity checks must derive versions from the selected rustup toolchain"
     );
-    let rust_workflow = std::fs::read_to_string(root.join(".github/workflows/rust.yml"))
+    let rust_workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
         .expect("Rust workflow should exist");
     assert_eq!(
         rust_workflow
@@ -1701,12 +1701,12 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         .duration_since(UNIX_EPOCH)
         .expect("system clock should follow the Unix epoch")
         .as_nanos();
-    let root_path = std::env::temp_dir().join(format!(
+    let root_path = env::temp_dir().join(format!(
         "pyo3-bindgen-rust-setup-{}-{nonce}-{}",
-        std::process::id(),
+        process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir(&root_path).expect("Rust setup fixture root should be creatable");
+    fs::create_dir(&root_path).expect("Rust setup fixture root should be creatable");
     let test_directory = TestDirectory(root_path);
     let hostile_bin = test_directory.0.join("hostile-bin");
     let global_bin = test_directory.0.join("global-bin");
@@ -1717,8 +1717,8 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     let github_path = test_directory.0.join("github-path");
     let github_env = test_directory.0.join("github-env");
     let hostile_marker = test_directory.0.join("hostile-invoked");
-    std::fs::create_dir(&hostile_bin).expect("hostile PATH directory should be creatable");
-    std::fs::create_dir(&global_bin).expect("global Rust bin directory should be creatable");
+    fs::create_dir(&hostile_bin).expect("hostile PATH directory should be creatable");
+    fs::create_dir(&global_bin).expect("global Rust bin directory should be creatable");
     assert!(
         !rustup_bin.exists(),
         "Rust setup should begin with no installed rustup proxy directory"
@@ -1735,7 +1735,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     let selected_cargo = selected_bin.join("cargo");
     let selected_rustc = selected_bin.join("rustc");
 
-    let original_path = std::env::var_os("PATH").expect("PATH should be available");
+    let original_path = env::var_os("PATH").expect("PATH should be available");
     let hostile_path = format!(
         "{}:{}:{}",
         global_bin.display(),
@@ -1771,12 +1771,11 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         );
     }
     assert_eq!(
-        std::fs::read_to_string(&github_path)
-            .expect("bootstrap should publish the future proxy path"),
+        fs::read_to_string(&github_path).expect("bootstrap should publish the future proxy path"),
         format!("{}\n", rustup_bin.display()),
         "clean-runner bootstrap must publish the path before the installer runs"
     );
-    let bootstrap_env = std::fs::read_to_string(&github_env)
+    let bootstrap_env = fs::read_to_string(&github_env)
         .expect("bootstrap should persist PATH for nested installer actions");
     assert!(
         bootstrap_env
@@ -1791,8 +1790,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
 
     // Simulate the pinned installer finding an existing rustup and installing the toolchain
     // without creating proxies in the configured Cargo home.
-    std::fs::create_dir_all(&selected_bin)
-        .expect("selected toolchain directory should be creatable");
+    fs::create_dir_all(&selected_bin).expect("selected toolchain directory should be creatable");
     write_executable(
         &selected_cargo,
         &format!(
@@ -1853,7 +1851,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     }
 
     // Keep the pre-existing-proxy path covered as well.
-    std::fs::write(&github_path, "").expect("Rust setup path fixture should be resettable");
+    fs::write(&github_path, "").expect("Rust setup path fixture should be resettable");
     let preexisting_bootstrap = run(&bootstrap, &cargo_home, &hostile_path);
     assert!(
         preexisting_bootstrap.status.success(),
@@ -1861,7 +1859,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         String::from_utf8_lossy(&preexisting_bootstrap.stdout),
         String::from_utf8_lossy(&preexisting_bootstrap.stderr)
     );
-    let published_path = std::fs::read_to_string(&github_path)
+    let published_path = fs::read_to_string(&github_path)
         .expect("Rust setup should write GITHUB_PATH")
         .trim()
         .to_owned();
@@ -1879,7 +1877,7 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         String::from_utf8_lossy(&verify_output.stderr)
     );
     let persisted_env =
-        std::fs::read_to_string(&github_env).expect("Rust setup should write GITHUB_ENV");
+        fs::read_to_string(&github_env).expect("Rust setup should write GITHUB_ENV");
     let persisted_toolchain = persisted_env
         .lines()
         .find_map(|line| line.strip_prefix("RUSTUP_TOOLCHAIN="))
@@ -1926,9 +1924,9 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         "system cargo/rustc must not execute after rustup bin is prepended"
     );
 
-    let github_env_before_failure = std::fs::read_to_string(&github_env)
+    let github_env_before_failure = fs::read_to_string(&github_env)
         .expect("Rust setup should persist GITHUB_ENV after successful verification");
-    std::fs::remove_file(rustup_bin.join("cargo")).expect("cargo proxy should be removable");
+    fs::remove_file(rustup_bin.join("cargo")).expect("cargo proxy should be removable");
     write_executable(
         &rustup_bin.join("cargo"),
         "#!/bin/sh\nprintf '%s\\n' 'cargo 8.8.8 (wrong proxy)'\n",
@@ -1950,20 +1948,20 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         String::from_utf8_lossy(&wrong_version.stderr)
     );
     assert_eq!(
-        std::fs::read_to_string(&github_env)
+        fs::read_to_string(&github_env)
             .expect("Rust setup should retain GITHUB_ENV after failed verification"),
         github_env_before_failure,
         "Rust setup must persist RUSTUP_TOOLCHAIN only after version validation"
     );
 
-    std::fs::remove_file(rustup_bin.join("cargo")).expect("cargo proxy should be replaceable");
+    fs::remove_file(rustup_bin.join("cargo")).expect("cargo proxy should be replaceable");
     write_executable(
         &rustup_bin.join("cargo"),
         &format!(
             "#!/bin/sh\n[ \"${{RUSTUP_TOOLCHAIN:-}}\" = fixture ] || exit 96\nprintf '%s\\n' '{cargo_version}'\n"
         ),
     );
-    std::fs::remove_file(rustup_bin.join("rustc")).expect("rustc proxy should be removable");
+    fs::remove_file(rustup_bin.join("rustc")).expect("rustc proxy should be removable");
     let missing_proxy = run(&verify, &cargo_home, &selected_path);
     assert!(
         !missing_proxy.status.success()
@@ -2007,7 +2005,7 @@ fn local_doc_checks_deny_rustdoc_warnings_like_ci() {
     let command =
         "cargo doc --workspace --all-features --locked --no-deps --document-private-items";
 
-    let config = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
+    let config = fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
     let config = parse_yaml("pre-commit configuration", &config);
     let hooks = config["repos"]
@@ -2046,38 +2044,36 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let Some(root) = workspace_root() else {
         return;
     };
-    let rust_workflow = std::fs::read_to_string(root.join(".github/workflows/rust.yml"))
+    let rust_workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
         .expect("rust workflow should exist");
     let embedded_python_action =
-        std::fs::read_to_string(root.join(".github/actions/setup-embedded-python/action.yml"))
+        fs::read_to_string(root.join(".github/actions/setup-embedded-python/action.yml"))
             .expect("embedded Python composite action should exist");
-    let pre_commit_workflow =
-        std::fs::read_to_string(root.join(".github/workflows/pre-commit.yml"))
-            .expect("pre-commit workflow should exist");
-    let security_workflow = std::fs::read_to_string(root.join(".github/workflows/security.yml"))
+    let pre_commit_workflow = fs::read_to_string(root.join(".github/workflows/pre-commit.yml"))
+        .expect("pre-commit workflow should exist");
+    let security_workflow = fs::read_to_string(root.join(".github/workflows/security.yml"))
         .expect("scheduled security workflow should exist");
-    let cargo_deny_workflow =
-        std::fs::read_to_string(root.join(".github/workflows/cargo-deny.yml"))
-            .expect("reusable cargo-deny workflow should exist");
-    let publish_workflow = std::fs::read_to_string(root.join(".github/workflows/publish.yml"))
+    let cargo_deny_workflow = fs::read_to_string(root.join(".github/workflows/cargo-deny.yml"))
+        .expect("reusable cargo-deny workflow should exist");
+    let publish_workflow = fs::read_to_string(root.join(".github/workflows/publish.yml"))
         .expect("manual publish workflow should exist");
     assert!(
         publish_workflow.contains(&format!("    runs-on: {PUBLISH_RUNNER}\n")),
         "publish must use the supported hosted Linux runner"
     );
-    let security_policy = std::fs::read_to_string(root.join("SECURITY.md"))
+    let security_policy = fs::read_to_string(root.join("SECURITY.md"))
         .expect("repository security policy should exist");
     let deny_config =
-        std::fs::read_to_string(root.join("deny.toml")).expect("cargo-deny config should exist");
-    let pre_commit_config = std::fs::read_to_string(root.join(".pre-commit-config.yaml"))
+        fs::read_to_string(root.join("deny.toml")).expect("cargo-deny config should exist");
+    let pre_commit_config = fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
-    let dependabot_config = std::fs::read_to_string(root.join(".github/dependabot.yml"))
+    let dependabot_config = fs::read_to_string(root.join(".github/dependabot.yml"))
         .expect("Dependabot configuration should exist");
-    let release_preflight = std::fs::read_to_string(root.join("scripts/release-preflight.sh"))
+    let release_preflight = fs::read_to_string(root.join("scripts/release-preflight.sh"))
         .expect("release preflight should exist");
-    let workspace_publisher = std::fs::read_to_string(root.join("scripts/publish-workspace.sh"))
+    let workspace_publisher = fs::read_to_string(root.join("scripts/publish-workspace.sh"))
         .expect("workspace publisher should exist");
-    let release_common = std::fs::read_to_string(root.join("scripts/release-common.sh"))
+    let release_common = fs::read_to_string(root.join("scripts/release-common.sh"))
         .expect("shared release policy should exist");
     let rust_yaml = parse_yaml("Rust workflow", &rust_workflow);
     let pre_commit_yaml = parse_yaml("pre-commit workflow", &pre_commit_workflow);
@@ -3200,8 +3196,8 @@ fn pyo3_version_examples_track_workspace_pin() {
     let pyo3_version = workspace_pyo3_version(&root);
     let pyo3_minor_version = minor_version(&pyo3_version);
 
-    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
+    let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version(&root));
 
@@ -3247,8 +3243,8 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
         "pyo3_bindgen = {{ version = \"{release_minor_version}\", features = [\"macros\"] }}"
     );
 
-    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let public_docs = std::fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
+    let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
 
     for (name, document, build_dependency) in [

@@ -1,7 +1,11 @@
 use crate::Result;
 use crate::runtime_sentinels::{self, StdlibModule};
 use crate::syntax::Path;
+use pyo3::ffi::{
+    PyClassMethodDescr_Type, PyMethodDescr_Type, PyObject_TypeCheck, PyWrapperDescr_Type,
+};
 use pyo3::prelude::*;
+use pyo3::types::{PyCFunction, PyFunction, PyType};
 
 #[derive(Clone, Copy)]
 pub(crate) enum AttributeVariant {
@@ -31,18 +35,13 @@ impl AttributeVariant {
     pub(crate) fn allows_unavailable_module_origin(
         py: Python<'_>,
         attr: &Bound<'_, PyAny>,
-        attr_type: &Bound<'_, pyo3::types::PyType>,
+        attr_type: &Bound<'_, PyType>,
     ) -> Result<bool> {
-        if attr_type
-            .is_subclass_of::<pyo3::types::PyType>()
-            .unwrap_or(false)
-        {
+        if attr_type.is_subclass_of::<PyType>().unwrap_or(false) {
             return Ok(false);
         }
-        if attr.is_instance_of::<pyo3::types::PyFunction>()
-            || attr_type
-                .is_subclass_of::<pyo3::types::PyCFunction>()
-                .unwrap_or(false)
+        if attr.is_instance_of::<PyFunction>()
+            || attr_type.is_subclass_of::<PyCFunction>().unwrap_or(false)
             || is_builtin_method_descriptor(py, attr)
         {
             return Ok(true);
@@ -56,19 +55,15 @@ impl AttributeVariant {
     pub(crate) fn determine(
         py: Python<'_>,
         attr: &Bound<'_, PyAny>,
-        attr_type: &Bound<'_, pyo3::types::PyType>,
+        attr_type: &Bound<'_, PyType>,
         attr_module: &Path,
         owner_name: &Path,
         import_classification: ImportClassification,
     ) -> Result<Self> {
         // Cheapest signals first: C-level subclass-flag checks, no Python-level call.
         let is_submodule = attr_type.is_subclass_of::<PyModule>().unwrap_or(false);
-        let is_class = attr_type
-            .is_subclass_of::<pyo3::types::PyType>()
-            .unwrap_or(false);
-        let is_builtin_function = attr_type
-            .is_subclass_of::<pyo3::types::PyCFunction>()
-            .unwrap_or(false);
+        let is_class = attr_type.is_subclass_of::<PyType>().unwrap_or(false);
+        let is_builtin_function = attr_type.is_subclass_of::<PyCFunction>().unwrap_or(false);
         let is_builtin_method_descriptor =
             matches!(import_classification, ImportClassification::IgnoreImports)
                 && is_builtin_method_descriptor(py, attr);
@@ -211,17 +206,11 @@ fn is_builtin_method_descriptor(_py: Python<'_>, attr: &Bound<'_, PyAny>) -> boo
     // The C-level test preserves real subtypes without invoking replaceable Python
     // `types` exports or user-defined instance checks.
     unsafe {
-        pyo3::ffi::PyObject_TypeCheck(
-            attr.as_ptr(),
-            std::ptr::addr_of_mut!(pyo3::ffi::PyMethodDescr_Type),
-        ) != 0
-            || pyo3::ffi::PyObject_TypeCheck(
+        PyObject_TypeCheck(attr.as_ptr(), std::ptr::addr_of_mut!(PyMethodDescr_Type)) != 0
+            || PyObject_TypeCheck(attr.as_ptr(), std::ptr::addr_of_mut!(PyWrapperDescr_Type)) != 0
+            || PyObject_TypeCheck(
                 attr.as_ptr(),
-                std::ptr::addr_of_mut!(pyo3::ffi::PyWrapperDescr_Type),
-            ) != 0
-            || pyo3::ffi::PyObject_TypeCheck(
-                attr.as_ptr(),
-                std::ptr::addr_of_mut!(pyo3::ffi::PyClassMethodDescr_Type),
+                std::ptr::addr_of_mut!(PyClassMethodDescr_Type),
             ) != 0
     }
 }
@@ -251,7 +240,9 @@ fn is_generic_alias(py: Python<'_>, attr: &Bound<'_, PyAny>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
+    use crate::io_utils;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList};
+    use std::{convert, thread};
 
     #[test]
     fn closure_classification_fixture_waits_for_runtime_restoration() {
@@ -262,7 +253,7 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
         let (worker, observation) = Python::attach(|py| {
-            let permit = crate::io_utils::acquire_python_runtime(py)
+            let permit = io_utils::acquire_python_runtime(py)
                 .expect("fixture must acquire the Python runtime permit");
             let functools = py
                 .import(pyo3::intern!(py, "functools"))
@@ -273,7 +264,7 @@ mod tests {
             functools
                 .delattr("partial")
                 .expect("fixture must hide functools.partial while the worker waits");
-            let worker = std::thread::spawn(move || {
+            let worker = thread::spawn(move || {
                 started_tx
                     .send(())
                     .expect("fixture start receiver must remain connected");
@@ -309,7 +300,7 @@ mod tests {
     fn closure_classification_requires_exact_functools_partial_type() {
         Python::initialize();
         Python::attach(|py| {
-            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+            let _runtime_permit = io_utils::acquire_python_runtime(py)
                 .expect("fixture must acquire the Python runtime permit");
             let globals = PyDict::new(py);
             py.run(
@@ -356,7 +347,7 @@ mod tests {
     fn builtin_descriptor_classification_ignores_mutated_types_sentinels() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 runtime_sentinels::prime(py)?;
                 let types = py.import(pyo3::intern!(py, "types"))?;
                 let names = [
@@ -375,7 +366,7 @@ mod tests {
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let method = inspect.call_method1(
                     pyo3::intern!(py, "getattr_static"),
-                    (py.get_type::<pyo3::types::PyList>(), "append"),
+                    (py.get_type::<PyList>(), "append"),
                 )?;
                 let wrapper = inspect.call_method1(
                     pyo3::intern!(py, "getattr_static"),
@@ -389,7 +380,7 @@ mod tests {
                     .map(|descriptor| is_builtin_method_descriptor(py, descriptor));
 
                 assert!(
-                    results.into_iter().all(std::convert::identity),
+                    results.into_iter().all(convert::identity),
                     "canonical C descriptor types must survive mutable `types` aliases",
                 );
                 Ok(())
@@ -402,7 +393,7 @@ mod tests {
     fn type_like_classification_ignores_mutated_types_sentinels() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 runtime_sentinels::prime(py)?;
                 let types = py.import(pyo3::intern!(py, "types"))?;
                 let _restore = ["GenericAlias", "UnionType"]

@@ -14,17 +14,31 @@ use super::source::{
 use super::{EdgeKind, ReferencedTypes};
 #[cfg(test)]
 use crate::GenerationOptions;
-use crate::PyBindgenError;
 #[cfg(test)]
 use crate::emission::TokenStreamMetadata;
 use crate::emission::selected::SelectedEmission;
 use crate::emission::{EmissionPolicy, PlanEmission};
+#[cfg(test)]
+use crate::external_ir::ExternalIrState;
+#[cfg(test)]
+use crate::normalized;
 use crate::normalized::NormalizedPlan;
 use crate::planning::{KnownType, KnownTypeAvailability, Path, SelectedTypePolicy};
 use crate::resource::{BudgetTracker, ResourcePhase};
+#[cfg(test)]
+use crate::schema::FunctionIr;
+#[cfg(test)]
+use crate::schema::FunctionKindIr;
+#[cfg(test)]
+use crate::schema::PropertyIr;
 use crate::syntax::common::function_definition::SignatureResult;
 use crate::typing::into_rs::{Mapping, ReferenceTarget, Resolution};
+use crate::{PyBindgenError, emission};
+#[cfg(test)]
+use pyo3::ffi::Py_IsInitialized;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::env;
 use std::rc::Rc;
 
 impl From<Availability> for KnownTypeAvailability {
@@ -245,10 +259,10 @@ fn generate(
     builders: bool,
 ) -> Result<(PlanEmission, SourceSelection), Error> {
     let mut meter = SelectionMeter::unbounded();
-    let (finish, inventory) = crate::external_ir::ExternalIrState::register(None, schema)
+    let (finish, inventory) = ExternalIrState::register(None, schema)
         .finish_observed(&cfg, SourceInventory::from_validated)?;
     assert_eq!(finish.validation_lowering_passes, 1);
-    let candidates = crate::normalized::normalize(
+    let candidates = normalized::normalize(
         NormalizationInput {
             acquisition: AcquisitionFacts::external_ir(vec!["selected_fixture".into()], None)
                 .with_annotations(finish.annotations),
@@ -284,7 +298,7 @@ fn generate(
         .with_generation_options(GenerationOptions::new().with_call_builders(builders))
         .with_operation_id("op:private-selection-fixture");
     loop {
-        let emitted = crate::emission::emit_selected_plan(&plan, &policy, &selected)?;
+        let emitted = emission::emit_selected_plan(&plan, &policy, &selected)?;
         let previous = source.selection.retained.clone();
         source = source.extend_dependencies(
             roots,
@@ -370,7 +384,7 @@ pub(crate) fn emit_candidate(
         meter
             .checkpoint()
             .map_err(SelectionResourceError::into_generation)?;
-        let emitted = crate::emission::emit_selected_plan(plan, policy, &selected)?;
+        let emitted = emission::emit_selected_plan(plan, policy, &selected)?;
         meter
             .checkpoint()
             .map_err(SelectionResourceError::into_generation)?;
@@ -816,10 +830,10 @@ fn selected_ir_full_root_preserves_canonical_output_and_report() {
             builders,
         )
         .unwrap();
-        let finish = crate::external_ir::ExternalIrState::register(None, fixture())
+        let finish = ExternalIrState::register(None, fixture())
             .finish(&cfg)
             .unwrap();
-        let candidates = crate::normalized::normalize(
+        let candidates = normalized::normalize(
             NormalizationInput {
                 acquisition: AcquisitionFacts::external_ir(vec!["selected_fixture".into()], None)
                     .with_annotations(finish.annotations),
@@ -833,7 +847,7 @@ fn selected_ir_full_root_preserves_canonical_output_and_report() {
         .unwrap();
         let candidate = &candidates;
         let plan = NormalizedPlan::build(candidate.graph(), candidate.config(), None).unwrap();
-        let full = crate::emission::emit_plan(
+        let full = emission::emit_plan(
             &plan,
             &EmissionPolicy::new(TokenStreamMetadata::Included)
                 .with_generation_options(GenerationOptions::new().with_call_builders(builders))
@@ -979,9 +993,9 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
     use std::process::Command;
 
     const CHILD: &str = "PYO3_BINDGEN_SELECTED_CONSUMER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if env::var_os(CHILD).is_none() {
         let mut directory = bounded_consumer::OwnedTempDir::allocate("selected_child").unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(env::current_exe().unwrap());
         command.args([
             "--exact",
             "selection::emission::selected_ir_consumers_run_without_initializing_generation_python",
@@ -999,7 +1013,7 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
         return;
     }
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
     let retention_roots: &[&str] = &[
         "retention.A.foo",
         "retention.B.bar",
@@ -1064,27 +1078,23 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
             for builders in [false, true] {
                 let mut fixture: SchemaIr = serde_json::from_str(schema).unwrap();
                 if name == "colliding_aliases" {
-                    fixture.modules[2]
-                        .properties
-                        .push(crate::schema::PropertyIr {
-                            name: "pkg.exports.PublicItem".to_owned(),
-                            py_type: "int".to_owned(),
-                            setter_type: None,
-                            readonly: true,
-                            docstring: None,
-                            setter_docstring: None,
-                        });
+                    fixture.modules[2].properties.push(PropertyIr {
+                        name: "pkg.exports.PublicItem".to_owned(),
+                        py_type: "int".to_owned(),
+                        setter_type: None,
+                        readonly: true,
+                        docstring: None,
+                        setter_docstring: None,
+                    });
                 }
                 if name == "coexisting_aliases" {
-                    fixture.modules[2]
-                        .functions
-                        .push(crate::schema::FunctionIr {
-                            name: "pkg.exports.PublicItem".to_owned(),
-                            kind: crate::schema::FunctionKindIr::Function,
-                            params: Vec::new(),
-                            return_type: "Any".to_owned(),
-                            docstring: None,
-                        });
+                    fixture.modules[2].functions.push(FunctionIr {
+                        name: "pkg.exports.PublicItem".to_owned(),
+                        kind: FunctionKindIr::Function,
+                        params: Vec::new(),
+                        return_type: "Any".to_owned(),
+                        docstring: None,
+                    });
                 }
                 let cfg = Config {
                     generate_dependencies: false,
@@ -1133,7 +1143,7 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
                         env!("PYO3_BINDGEN_PYO3_VERSION"),
                     )).unwrap();
                     let mut command =
-                        Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+                        Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
                     command
                         .args(["run", "--offline", "--quiet"])
                         .current_dir(consumer.path())
@@ -1161,5 +1171,5 @@ fn selected_ir_consumers_run_without_initializing_generation_python() {
         }
     }
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
 }

@@ -1,8 +1,11 @@
 use super::*;
+use crate::annotation;
+use crate::annotation::CallableKey;
 use crate::emission::EmittedBindings;
+use crate::schema::{FunctionKindIr, MethodKindIr};
 use crate::syntax::common::function_definition::{MemberKind, MemberLocation, SignatureResult};
 use quote::{ToTokens, quote};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn config() -> Config {
     Config {
@@ -25,7 +28,7 @@ fn analysis_identity_includes_observations_excluded_from_legacy_hashes() {
         .clone();
     observations.return_annotation = AnnotationObservation::Unreadable;
     changed.annotation_facts.insert(
-        crate::annotation::CallableKey {
+        CallableKey {
             path: "analysis_fact_identity.f".into(),
             kind: CallableKind::Function,
         },
@@ -149,7 +152,7 @@ pub(super) fn assert_emitted_positions(emitted: &EmittedBindings) {
     let file = syn::parse2::<syn::File>(emitted.generated.tokens.clone()).unwrap();
     let mut actual = BTreeMap::new();
     walk(&file.items, "", &mut actual);
-    let mut observed = std::collections::BTreeSet::new();
+    let mut observed = BTreeSet::new();
     for module in &emitted.decisions.modules {
         for member in &module.signatures {
             let signature = &member.signature;
@@ -258,8 +261,8 @@ fn selected_decisions_keep_inferred_methods_and_omit_disabled_functions() {
     .unwrap();
     let mut unknown = schema.modules[0].classes[0].methods[0].clone();
     unknown.name = "compatibility.Base.inferred".into();
-    unknown.kind = crate::schema::FunctionKindIr::Method {
-        method_type: crate::schema::MethodKindIr::Unknown,
+    unknown.kind = FunctionKindIr::Method {
+        method_type: MethodKindIr::Unknown,
     };
     schema.modules[0].classes[0].methods.push(unknown);
     for functions in [true, false] {
@@ -330,7 +333,7 @@ class Example:
             .find(|member| member.bound_member.to_py() == name && member.signature.kind == kind)
             .unwrap()
     };
-    let method = MemberKind::Callable(crate::annotation::CallableKind::Method);
+    let method = MemberKind::Callable(annotation::CallableKind::Method);
     let constructor = find("decision_names.Example.__init__", method);
     assert_eq!(constructor.signature.ident, "new1");
     assert!(matches!(
@@ -359,7 +362,7 @@ class Example:
     assert_eq!(
         find(
             "decision_names.gen",
-            MemberKind::Callable(crate::annotation::CallableKind::Function)
+            MemberKind::Callable(annotation::CallableKind::Function)
         )
         .signature
         .ident,

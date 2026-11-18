@@ -5,8 +5,8 @@ use pyo3_bindgen_engine::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -436,7 +436,7 @@ fn run_consumer(
     fs::write(consumer.path().join("src/bindings.rs"), artifact.bytes())
         .expect("write generated bindings");
     fs::write(consumer.path().join("src/main.rs"), source).expect("write consumer main");
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(consumer.path())

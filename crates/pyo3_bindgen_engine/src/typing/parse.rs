@@ -1,14 +1,16 @@
 use super::Type;
 use crate::annotation::{ParseCause, ParseFacts};
-use crate::{PyBindgenError, Result};
+use crate::{PyBindgenError, Result, config, lexical};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::str::FromStr;
 
 // `Type::from_str` has a large match frame; keep this below the point where Rust's
 // smaller test/worker thread stacks overflow before the guard can report an error.
 const MAX_TYPE_PARSE_DEPTH: usize = 64;
 
 std::thread_local! {
-    static TYPE_PARSE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TYPE_PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(super) struct TypeParseDepthGuard;
@@ -86,7 +88,7 @@ impl Type {
     }
 }
 
-impl std::str::FromStr for Type {
+impl FromStr for Type {
     type Err = PyBindgenError;
     fn from_str(value: &str) -> Result<Self> {
         Self::parse_str(value, &mut ParseFacts::default())
@@ -557,7 +559,7 @@ impl Type {
             }
 
             // Forbidden types
-            forbidden if crate::config::FORBIDDEN_TYPE_NAMES.contains(&forbidden) => {
+            forbidden if config::FORBIDDEN_TYPE_NAMES.contains(&forbidden) => {
                 facts.record(ParseCause::ForbiddenName);
                 Self::PyAny
             }
@@ -635,7 +637,7 @@ fn is_known_prefixed_type(namespace: &str, spelling: &str) -> bool {
 
 fn validate_balanced_brackets(value: &str) -> Result<()> {
     let mut delimiters = Vec::new();
-    let mut characters = crate::lexical::unquoted_chars(value);
+    let mut characters = lexical::unquoted_chars(value);
     for (_, character) in characters.by_ref() {
         match character {
             '[' | '(' | '{' => delimiters.push(character),
@@ -675,8 +677,8 @@ fn validate_balanced_brackets(value: &str) -> Result<()> {
 /// unwrapped as the nonsensical type `X', module='m`.
 #[must_use]
 fn strip_exact_quoted_payload(value: &str) -> Option<&str> {
-    let width = crate::lexical::quote_width(value, 0)?;
-    let (end, closed) = crate::lexical::quoted_span(value, 0)?;
+    let width = lexical::quote_width(value, 0)?;
+    let (end, closed) = lexical::quoted_span(value, 0)?;
     (closed && end == value.len()).then(|| &value[width..end - width])
 }
 
@@ -720,7 +722,7 @@ fn strip_named_generic<'a>(value: &'a str, names: &[&str]) -> Option<&'a str> {
 #[must_use]
 fn has_top_level(s: &str, sep: char) -> bool {
     let mut depth: isize = 0;
-    for (_, c) in crate::lexical::unquoted_chars(s) {
+    for (_, c) in lexical::unquoted_chars(s) {
         match c {
             '[' | '(' | '{' => depth += 1,
             ']' | ')' | '}' => depth -= 1,
@@ -740,7 +742,7 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth: isize = 0;
     let mut start = 0;
-    for (index, c) in crate::lexical::unquoted_chars(s) {
+    for (index, c) in lexical::unquoted_chars(s) {
         match c {
             '[' | '(' | '{' => depth += 1,
             ']' | ')' | '}' => depth -= 1,
@@ -807,10 +809,11 @@ fn split_nonempty_top_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::str::FromStr;
 
     thread_local! {
-        pub(super) static UNION_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        pub(super) static UNION_PROBES: Cell<u64> = const { Cell::new(0) };
     }
 
     #[test]
@@ -853,7 +856,7 @@ mod tests {
             let scanned = count * (count - 1) / 2;
             UNION_PROBES.with(|probes| probes.set(0));
             assert_eq!(Type::union_from(members.clone()), Type::Union(members));
-            (scanned, UNION_PROBES.with(std::cell::Cell::get))
+            (scanned, UNION_PROBES.with(Cell::get))
         });
         assert_eq!(counts, [(8_128, 128), (32_640, 256)]);
 

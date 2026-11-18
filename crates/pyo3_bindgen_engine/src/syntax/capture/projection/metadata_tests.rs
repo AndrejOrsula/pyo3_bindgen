@@ -1,10 +1,13 @@
 use super::super::{Projection, project, project_metered, project_with_diagnostics};
 use super::*;
 use crate::annotation::{AsyncCallableFact, AsyncRole, ParseFacts};
+#[cfg(test)]
+use crate::async_metadata;
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
 use crate::schema::ModuleIr;
 use crate::syntax::IrSchemaAnnotations;
 use crate::{GenerationBudget, PyBindgenError};
+use std::slice;
 
 // Construct source-neutral acquired models at the Python-free projection boundary.
 // This permits exact budget and annotation-state cases without depending on Python's
@@ -14,7 +17,7 @@ fn acquired_module(ir: serde_json::Value, facts: &mut AnnotationFacts) -> Module
     Module::from_ir_in_schema(
         &Config::default(),
         &ir,
-        &IrSchemaAnnotations::new(std::slice::from_ref(&ir)),
+        &IrSchemaAnnotations::new(slice::from_ref(&ir)),
         facts,
     )
     .expect("construct acquired module and annotation observations")
@@ -129,7 +132,7 @@ fn only_warning_diagnostics_add_representation_losses() {
                 message: "private text".into(),
             };
             let projected = project_with_diagnostics(
-                std::slice::from_ref(&module),
+                slice::from_ref(&module),
                 &facts,
                 &Config::default(),
                 &[diagnostic],
@@ -228,7 +231,7 @@ fn async_metadata_budget_counts_shared_sites_once() {
     // Six acquired fact nodes plus four derived metadata nodes. The source and
     // emitted site coincide and must not be charged again during metadata projection.
     for limit in [9, 10] {
-        let projected = bounded_projection(std::slice::from_ref(&module), &facts, &[], limit);
+        let projected = bounded_projection(slice::from_ref(&module), &facts, &[], limit);
         if limit == 9 {
             assert_model_limit(projected.unwrap_err(), 9, 10);
         } else {
@@ -237,7 +240,7 @@ fn async_metadata_budget_counts_shared_sites_once() {
             let records = projected.async_callables.expect("retained async metadata");
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].path, "pkg.fetch");
-            assert_eq!(records[0].role, crate::async_metadata::AsyncRole::Callable);
+            assert_eq!(records[0].role, async_metadata::AsyncRole::Callable);
             assert_eq!(records[0].awaited_return, None);
             assert_eq!(projected.losses, []);
         }
@@ -247,9 +250,9 @@ fn async_metadata_budget_counts_shared_sites_once() {
 #[test]
 fn async_paths_accept_the_byte_limit_and_report_only_longer_paths() {
     for length in [
-        crate::async_metadata::MAX_PATH_BYTES - 1,
-        crate::async_metadata::MAX_PATH_BYTES,
-        crate::async_metadata::MAX_PATH_BYTES + 1,
+        async_metadata::MAX_PATH_BYTES - 1,
+        async_metadata::MAX_PATH_BYTES,
+        async_metadata::MAX_PATH_BYTES + 1,
     ] {
         let path = format!("pkg.{}", "f".repeat(length - "pkg.".len()));
         let mut facts = AnnotationFacts::default();
@@ -262,7 +265,7 @@ fn async_paths_accept_the_byte_limit_and_report_only_longer_paths() {
             projected.schema.modules[0].functions[0].return_type,
             "builtins.int"
         );
-        if length <= crate::async_metadata::MAX_PATH_BYTES {
+        if length <= async_metadata::MAX_PATH_BYTES {
             let records = projected
                 .async_callables
                 .expect("path within async metadata byte cap");

@@ -3,7 +3,11 @@
 mod owned_temp;
 
 #[cfg(feature = "stubs")]
+use assert_cmd::assert::Assert;
+#[cfg(feature = "stubs")]
 use assert_cmd::cargo::cargo_bin_cmd;
+#[cfg(feature = "stubs")]
+use jsonschema::draft202012;
 #[cfg(feature = "stubs")]
 use owned_temp::TempDir;
 #[cfg(feature = "stubs")]
@@ -67,7 +71,7 @@ class Box:
 }
 
 #[cfg(feature = "stubs")]
-fn replay(directory: &TempDir, extra: &[&str]) -> assert_cmd::assert::Assert {
+fn replay(directory: &TempDir, extra: &[&str]) -> Assert {
     command(directory)
         .args(["--ir", "schema.json"])
         .args(extra)
@@ -165,7 +169,7 @@ fn default_warns_and_opt_in_emits_correlated_signatures_and_analysis() {
     assert_eq!(analysis["options"]["type_families"]["overloads"], 1);
     let oracle: Value =
         serde_json::from_str(include_str!("../../../schemas/analysis.json")).unwrap();
-    jsonschema::draft202012::new(&oracle)
+    draft202012::new(&oracle)
         .unwrap()
         .validate(&analysis)
         .unwrap();

@@ -10,7 +10,17 @@ use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
-use crate::{PyBindgenError, PyBindgenResult, SchemaIr};
+use crate::async_metadata::{AsyncMetadata, AsyncMetadataError};
+use crate::enum_metadata::{EnumMetadata, EnumMetadataError};
+use crate::nested_metadata::{NestedMetadataError, NestedOwnerValidation};
+use crate::overload::{OverloadError, OverloadMetadata};
+use crate::stub_manifest::StubManifestError;
+use crate::{
+    PyBindgenError, PyBindgenResult, SchemaIr, async_metadata, enum_metadata, nested_metadata,
+    schema_identity, stub_manifest,
+};
+use std::fmt::Formatter;
+use std::{fmt, str};
 
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MODULE_DEPTH: usize = 256;
@@ -21,9 +31,9 @@ const MAX_MODULE_DEPTH: usize = 256;
 pub struct ExternalIrMetadata {
     association: SchemaAssociation,
     overloads: MetadataState<OverloadFacts>,
-    asynchronous: MetadataState<crate::async_metadata::AsyncMetadata>,
-    enum_values: MetadataState<crate::enum_metadata::EnumMetadata>,
-    nested_classes: MetadataState<crate::nested_metadata::NestedOwnerValidation>,
+    asynchronous: MetadataState<AsyncMetadata>,
+    enum_values: MetadataState<EnumMetadata>,
+    nested_classes: MetadataState<NestedOwnerValidation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +52,8 @@ enum MetadataState<T> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct OverloadFacts {
-    pub(crate) universal: Option<crate::overload::OverloadMetadata>,
-    pub(crate) stub: Option<crate::overload::OverloadMetadata>,
+    pub(crate) universal: Option<OverloadMetadata>,
+    pub(crate) stub: Option<OverloadMetadata>,
 }
 
 /// Stable names callers may select when deriving a metadata identity.
@@ -100,11 +110,11 @@ impl ExternalIrMetadata {
         recognized(&self.overloads)
     }
 
-    pub(crate) fn async_facts(&self) -> Option<&crate::async_metadata::AsyncMetadata> {
+    pub(crate) fn async_facts(&self) -> Option<&AsyncMetadata> {
         recognized(&self.asynchronous)
     }
 
-    pub(crate) fn enum_facts(&self) -> Option<&crate::enum_metadata::EnumMetadata> {
+    pub(crate) fn enum_facts(&self) -> Option<&EnumMetadata> {
         recognized(&self.enum_values)
     }
 
@@ -119,17 +129,11 @@ impl ExternalIrMetadata {
         add_nodes(&mut total, overload_state_nodes(&self.overloads)?)?;
         add_nodes(
             &mut total,
-            recognized_nodes(
-                &self.asynchronous,
-                super::async_metadata::AsyncMetadata::model_nodes,
-            ),
+            recognized_nodes(&self.asynchronous, AsyncMetadata::model_nodes),
         )?;
         add_nodes(
             &mut total,
-            recognized_nodes(
-                &self.enum_values,
-                super::enum_metadata::EnumMetadata::model_nodes,
-            ),
+            recognized_nodes(&self.enum_values, EnumMetadata::model_nodes),
         )?;
         add_nodes(
             &mut total,
@@ -142,14 +146,14 @@ impl ExternalIrMetadata {
         let MetadataState::Recognized(facts) = &self.overloads else {
             return Some(0);
         };
-        let stub = facts.stub.as_ref().map_or(
-            Some(0),
-            crate::overload::OverloadMetadata::max_recursion_depth,
-        )?;
-        let universal = facts.universal.as_ref().map_or(
-            Some(0),
-            crate::overload::OverloadMetadata::max_recursion_depth,
-        )?;
+        let stub = facts
+            .stub
+            .as_ref()
+            .map_or(Some(0), OverloadMetadata::max_recursion_depth)?;
+        let universal = facts
+            .universal
+            .as_ref()
+            .map_or(Some(0), OverloadMetadata::max_recursion_depth)?;
         Some(stub.max(universal))
     }
 
@@ -249,50 +253,35 @@ fn recognized<T>(state: &MetadataState<T>) -> Option<&T> {
     }
 }
 
-fn parse_async(
-    raw: Option<&[u8]>,
-    schema: &SchemaIr,
-) -> MetadataState<crate::async_metadata::AsyncMetadata> {
+fn parse_async(raw: Option<&[u8]>, schema: &SchemaIr) -> MetadataState<AsyncMetadata> {
     let Some(raw) = raw else {
         return MetadataState::Absent;
     };
-    match crate::async_metadata::parse_extension(raw, schema) {
+    match async_metadata::parse_extension(raw, schema) {
         Ok(metadata) => MetadataState::Recognized(metadata),
-        Err(crate::async_metadata::AsyncMetadataError::SchemaMismatch) => {
-            MetadataState::SchemaMismatch
-        }
+        Err(AsyncMetadataError::SchemaMismatch) => MetadataState::SchemaMismatch,
         Err(_) => MetadataState::Invalid,
     }
 }
 
-fn parse_enum_values(
-    raw: Option<&[u8]>,
-    schema: &SchemaIr,
-) -> MetadataState<crate::enum_metadata::EnumMetadata> {
+fn parse_enum_values(raw: Option<&[u8]>, schema: &SchemaIr) -> MetadataState<EnumMetadata> {
     let Some(raw) = raw else {
         return MetadataState::Absent;
     };
-    match crate::enum_metadata::parse(raw, schema) {
+    match enum_metadata::parse(raw, schema) {
         Ok(metadata) => MetadataState::Recognized(metadata),
-        Err(crate::enum_metadata::EnumMetadataError::SchemaMismatch) => {
-            MetadataState::SchemaMismatch
-        }
+        Err(EnumMetadataError::SchemaMismatch) => MetadataState::SchemaMismatch,
         Err(_) => MetadataState::Invalid,
     }
 }
 
-fn parse_nested(
-    raw: Option<&[u8]>,
-    schema: &SchemaIr,
-) -> MetadataState<crate::nested_metadata::NestedOwnerValidation> {
+fn parse_nested(raw: Option<&[u8]>, schema: &SchemaIr) -> MetadataState<NestedOwnerValidation> {
     let Some(raw) = raw else {
         return MetadataState::Absent;
     };
-    match crate::nested_metadata::parse_extension(raw, schema) {
+    match nested_metadata::parse_extension(raw, schema) {
         Ok(metadata) => MetadataState::Recognized(metadata),
-        Err(crate::nested_metadata::NestedMetadataError::SchemaMismatch) => {
-            MetadataState::SchemaMismatch
-        }
+        Err(NestedMetadataError::SchemaMismatch) => MetadataState::SchemaMismatch,
         Err(_) => MetadataState::Invalid,
     }
 }
@@ -331,40 +320,28 @@ fn parse_overloads(
     MetadataState::Recognized(OverloadFacts { universal, stub })
 }
 
-fn parse_universal_overloads(
-    raw: &[u8],
-    schema: &SchemaIr,
-) -> MetadataState<crate::overload::OverloadMetadata> {
-    let Ok(raw) = std::str::from_utf8(raw) else {
+fn parse_universal_overloads(raw: &[u8], schema: &SchemaIr) -> MetadataState<OverloadMetadata> {
+    let Ok(raw) = str::from_utf8(raw) else {
         return MetadataState::Invalid;
     };
-    match crate::overload::OverloadMetadata::parse_associated_manifest(raw, schema) {
+    match OverloadMetadata::parse_associated_manifest(raw, schema) {
         Ok(metadata) => MetadataState::Recognized(metadata),
-        Err(crate::overload::OverloadError::SchemaMismatch) => MetadataState::SchemaMismatch,
+        Err(OverloadError::SchemaMismatch) => MetadataState::SchemaMismatch,
         Err(_) => MetadataState::Invalid,
     }
 }
 
-fn parse_stub_overloads(
-    raw: &[u8],
-    schema: &SchemaIr,
-) -> MetadataState<crate::overload::OverloadMetadata> {
-    match crate::stub_manifest::read_stub_manifest(raw, schema) {
+fn parse_stub_overloads(raw: &[u8], schema: &SchemaIr) -> MetadataState<OverloadMetadata> {
+    match stub_manifest::read_stub_manifest(raw, schema) {
         Ok(facts) => MetadataState::Recognized(facts.overloads),
-        Err(crate::stub_manifest::StubManifestError::SchemaMismatch) => {
-            MetadataState::SchemaMismatch
+        Err(StubManifestError::SchemaMismatch) => MetadataState::SchemaMismatch,
+        Err(StubManifestError::Invalid | StubManifestError::SchemaTooDeep) => {
+            MetadataState::Invalid
         }
-        Err(
-            crate::stub_manifest::StubManifestError::Invalid
-            | crate::stub_manifest::StubManifestError::SchemaTooDeep,
-        ) => MetadataState::Invalid,
     }
 }
 
-fn overload_groups_agree(
-    stub: &crate::overload::OverloadMetadata,
-    universal: &crate::overload::OverloadMetadata,
-) -> bool {
+fn overload_groups_agree(stub: &OverloadMetadata, universal: &OverloadMetadata) -> bool {
     let universal_groups: BTreeMap<_, _> = universal
         .groups()
         .iter()
@@ -380,7 +357,7 @@ fn overload_groups_agree(
 fn schema_association(schema: &SchemaIr) -> PyBindgenResult<SchemaAssociation> {
     check_schema_graph(schema)?;
     let (bytes, sha256) =
-        crate::schema_identity::serialized_schema_identity(schema, "SchemaIr byte count overflow")
+        schema_identity::serialized_schema_identity(schema, "SchemaIr byte count overflow")
             .map_err(|error| {
                 input_error(format!("cannot serialize associated SchemaIr: {error}"))
             })?;
@@ -448,11 +425,11 @@ fn overload_state_nodes(state: &MetadataState<OverloadFacts>) -> Option<usize> {
     let stub = facts
         .stub
         .as_ref()
-        .map_or(Some(0), crate::overload::OverloadMetadata::model_nodes)?;
+        .map_or(Some(0), OverloadMetadata::model_nodes)?;
     let universal = facts
         .universal
         .as_ref()
-        .map_or(Some(0), crate::overload::OverloadMetadata::model_nodes)?;
+        .map_or(Some(0), OverloadMetadata::model_nodes)?;
     stub.checked_add(universal)
 }
 
@@ -481,7 +458,7 @@ impl<'de> Deserialize<'de> for BorrowedRawObject<'de> {
         impl<'de> Visitor<'de> for BorrowedRawObjectVisitor {
             type Value = BorrowedRawObject<'de>;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str("an external-IR envelope object")
             }
 
@@ -521,7 +498,7 @@ impl<'de> Deserialize<'de> for RawObject {
         struct RawObjectVisitor;
         impl<'de> Visitor<'de> for RawObjectVisitor {
             type Value = RawObject;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -542,7 +519,7 @@ impl<'de> Deserialize<'de> for RawObject {
 #[cfg(test)]
 mod aggregate_boundary_tests {
     use super::*;
-    use crate::{ClassIr, ModuleIr};
+    use crate::{ClassIr, ModuleIr, nested_metadata};
 
     fn empty_module(name: String) -> ModuleIr {
         ModuleIr {
@@ -661,11 +638,11 @@ mod aggregate_boundary_tests {
     fn aggregate_depth_matches_leaf_boundary_and_flat_graphs_have_no_extra_node_cap() {
         let boundary = module_chain(MAX_MODULE_DEPTH);
         assert!(ExternalIrMetadata::from_extensions_json(&boundary, b"{}").is_ok());
-        assert!(crate::nested_metadata::derive_owner_map(&boundary).is_ok());
+        assert!(nested_metadata::derive_owner_map(&boundary).is_ok());
 
         let too_deep = module_chain(MAX_MODULE_DEPTH + 1);
         assert!(ExternalIrMetadata::from_extensions_json(&too_deep, b"{}").is_err());
-        assert!(crate::nested_metadata::derive_owner_map(&too_deep).is_err());
+        assert!(nested_metadata::derive_owner_map(&too_deep).is_err());
 
         let mut flat = SchemaIr {
             modules: vec![empty_module("pkg".into())],

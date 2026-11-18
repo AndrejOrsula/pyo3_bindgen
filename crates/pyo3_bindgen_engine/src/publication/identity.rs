@@ -1,8 +1,12 @@
 //! Artifact path identity, snapshot validation, and platform file identities.
 
 use std::fs::File;
-use std::io;
+#[cfg(unix)]
+use std::fs::Metadata;
+#[cfg(windows)]
+use std::mem;
 use std::path::{Component, Path, PathBuf};
+use std::{env, fs, io};
 
 /// Kind of a planned filesystem artifact.
 #[doc(hidden)]
@@ -239,8 +243,8 @@ impl ArtifactPaths {
         analysis: Option<&Path>,
         semantic: Option<&Path>,
     ) -> Result<Self, String> {
-        let invocation_directory = std::env::current_dir()
-            .map_err(|err| format!("Failed to resolve artifact paths: {err}"))?;
+        let invocation_directory =
+            env::current_dir().map_err(|err| format!("Failed to resolve artifact paths: {err}"))?;
         let paths = Self {
             ir: ir
                 .map(|path| {
@@ -427,7 +431,7 @@ pub(super) fn validate_artifact_path_syntax(
 }
 
 fn validate_ir_artifact_file(path: &Path, allow_missing: bool) -> Result<(), String> {
-    match std::fs::metadata(path) {
+    match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(()),
         Ok(_) => Err(format!(
             "--ir path {} does not resolve to a regular file",
@@ -478,7 +482,7 @@ pub(super) fn open_ir_path_nonblocking(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
@@ -505,7 +509,7 @@ pub(super) fn current_file_identity(path: &Path) -> Result<Option<Vec<u8>>, Stri
 #[cfg(unix)]
 #[doc(hidden)]
 pub fn existing_file_identity(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::metadata(path) {
+    match fs::metadata(path) {
         Ok(metadata) => Ok(Some(unix_file_identity(&metadata))),
         Err(err)
             if matches!(
@@ -535,7 +539,7 @@ pub(crate) fn opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, 
 }
 
 #[cfg(unix)]
-pub(super) fn unix_file_identity(metadata: &std::fs::Metadata) -> Vec<u8> {
+pub(super) fn unix_file_identity(metadata: &Metadata) -> Vec<u8> {
     use std::os::unix::fs::MetadataExt;
 
     let mut identity = b"unix-file\0".to_vec();
@@ -592,7 +596,7 @@ pub(super) fn open_identity_reference(path: &Path) -> io::Result<File> {
     let flags = libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // O_PATH ignores O_RDONLY and needs only path-search access. Other Unix targets
     // use a readable reference where permitted, without changing destination policy.
-    std::fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags)
         .open(path)
@@ -750,7 +754,7 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
         // integer and `FILETIME` fields, for which the all-zero bit pattern is
         // valid. It is used as a writable output buffer and is not read until
         // the API below reports success.
-        std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>()
+        mem::zeroed::<BY_HANDLE_FILE_INFORMATION>()
     };
     if unsafe {
         // SAFETY: `handle` remains valid through the borrowed `File`, and
@@ -814,7 +818,7 @@ fn validate_write_artifact_path(path: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     validate_windows_artifact_path(path)?;
-    match std::fs::symlink_metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
             "artifact path {} must not be a symbolic link destination",
             path.display()
@@ -1151,7 +1155,7 @@ pub fn artifact_identity_path(path: &Path) -> Result<PathBuf, String> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
-        std::env::current_dir()
+        env::current_dir()
             .map_err(|err| format!("Failed to resolve artifact paths: {err}"))?
             .join(path)
     };
@@ -1167,7 +1171,7 @@ pub fn artifact_identity_path(path: &Path) -> Result<PathBuf, String> {
             }
             Component::Normal(name) => {
                 let candidate = normalized.join(name);
-                match std::fs::canonicalize(&candidate) {
+                match fs::canonicalize(&candidate) {
                     Ok(canonical) => normalized = canonical,
                     Err(err)
                         if matches!(

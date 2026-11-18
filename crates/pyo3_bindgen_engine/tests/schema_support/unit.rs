@@ -1,5 +1,6 @@
 //! Shared support loaded once by the engine's unit-test crate.
 use crate::{FunctionKindIr, MethodKindIr, ParameterKindIr};
+use std::panic;
 #[path = "callable.rs"]
 pub(crate) mod callable;
 #[path = "config.rs"]
@@ -16,7 +17,7 @@ fn schema_parity_covers_property_names() {
     });
     schema::assert_parity(&schema, &[serde_json::json!({"left": 1, "right": 2})], &[]);
     for incomplete in [serde_json::json!({"left": 1}), serde_json::json!({})] {
-        let failure = std::panic::catch_unwind(|| {
+        let failure = panic::catch_unwind(|| {
             schema::assert_parity(&schema, &[incomplete], &[]);
         });
         assert!(

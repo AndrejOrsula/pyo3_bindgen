@@ -3,9 +3,9 @@ use pyo3_bindgen_engine::{
     ClassIr, Codegen, Config, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, ParameterKindIr,
     SchemaIr,
 };
-use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -315,8 +315,7 @@ fn generated_builtin_types_survive_local_name_collisions_in_both_editions() {
         ))
         .unwrap();
         write_consumer(consumer.path(), edition, &live, &ir);
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["check", "--offline", "--quiet"])
             .current_dir(consumer.path())

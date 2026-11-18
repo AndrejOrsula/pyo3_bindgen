@@ -1,4 +1,9 @@
 use pyo3::types::PyAnyMethods;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::{env, fs, panic, thread};
 
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
@@ -160,7 +165,7 @@ fn parallel_live_parsing_scopes_target_stdlib_mutations() {
             .map(|_| ())
             .map_err(|error| error.to_string())
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let observed = loop {
         let poison_visible = pyo3::Python::attach(|py| {
             py.import(pyo3::intern!(py, "builtins"))
@@ -171,10 +176,10 @@ fn parallel_live_parsing_scopes_target_stdlib_mutations() {
         if poison_visible {
             break true;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break false;
         }
-        std::thread::yield_now();
+        thread::yield_now();
     };
     let victim = python_fixture::Worker::spawn(move || {
         pyo3_bindgen_engine::Codegen::default()
@@ -289,17 +294,17 @@ fn wrapped_and_async_property_getters_use_the_exposed_callable_semantics() {
 #[test]
 fn fixture_worker_is_joined_before_assertion_unwind_returns() {
     let _fixture = python_fixture::isolate();
-    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
-    let result = std::panic::catch_unwind(move || {
+    let result = panic::catch_unwind(move || {
         let _worker = python_fixture::Worker::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            worker_finished.store(true, std::sync::atomic::Ordering::Release);
+            thread::sleep(Duration::from_millis(20));
+            worker_finished.store(true, Ordering::Release);
         });
         panic!("injected parent assertion failure");
     });
     assert!(result.is_err());
-    assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+    assert!(finished.load(Ordering::Acquire));
 }
 
 #[test]
@@ -1605,9 +1610,9 @@ fn assert_generated_annotation_bindings_run(generated: &str) {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("property-safety")
         .expect("temporary crate directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).expect("temporary crate must be creatable");
+    fs::create_dir(crate_dir.join("src")).expect("temporary crate must be creatable");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -1624,7 +1629,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         ),
     )
     .expect("temporary manifest must be writable");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated}
@@ -1783,8 +1788,7 @@ mod tests {{
     )
     .expect("temporary Rust source must be writable");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["test", "--quiet", "--offline"])
         .current_dir(&crate_dir)

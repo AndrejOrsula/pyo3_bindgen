@@ -3,7 +3,10 @@ use pyo3_bindgen_engine::{
     ResourceKind, ResourceLimitExceeded, ResourcePhase, SchemaIr,
 };
 use std::path::PathBuf;
+use std::process::Command;
+use std::thread::Builder;
 use std::time::Duration;
+use std::{env, fs, process, thread};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -40,10 +43,10 @@ fn limit_error(budget: GenerationBudget) -> ResourceLimitExceeded {
 }
 
 fn temp_output(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    env::temp_dir().join(format!(
         "pyo3_bindgen_resource_{name}_{}_{}.rs",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("unnamed")
+        process::id(),
+        thread::current().name().unwrap_or("unnamed")
     ))
 }
 
@@ -122,9 +125,9 @@ fn wide_annotation_nodes_fail_before_lowering() {
 #[test]
 fn deep_raw_schema_rejection_is_stack_safe() {
     const CHILD: &str = "PYO3_BINDGEN_DEEP_RAW_SCHEMA_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    if env::var_os(CHILD).is_some() {
         // A small explicit stack makes this a bounded regression, not a large-memory test.
-        std::thread::Builder::new()
+        Builder::new()
             .stack_size(512 * 1024)
             .spawn(|| {
                 for mode in 0..4 {
@@ -186,8 +189,8 @@ fn deep_raw_schema_rejection_is_stack_safe() {
     }
     let mut scratch = bounded_consumer::OwnedTempDir::allocate("deep_raw_schema")
         .expect("deep schema child directory must be allocated");
-    let mut command = std::process::Command::new(
-        std::env::current_exe().expect("deep schema test executable path must be available"),
+    let mut command = Command::new(
+        env::current_exe().expect("deep schema test executable path must be available"),
     );
     command
         .args([
@@ -215,7 +218,7 @@ fn deep_raw_schema_rejection_is_stack_safe() {
 #[test]
 fn output_limit_is_typed_and_build_publishes_nothing() {
     let output = temp_output("no_publish");
-    let _ = std::fs::remove_file(&output);
+    let _ = fs::remove_file(&output);
     let error = Codegen::default()
         .with_budget(GenerationBudget {
             max_output_bytes: 1,
@@ -527,7 +530,7 @@ fn finite_peak_rss_budget_fails_end_to_end_with_typed_error() {
     const TEST_NAME: &str = "finite_peak_rss_budget_fails_end_to_end_with_typed_error";
     const CHILD_SUCCESS_MARKER: &str = "PYO3_BINDGEN_RSS_BUDGET_CHILD_SUCCESS";
 
-    if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         let mut input = schema();
         input.modules[0].functions = (0..5_000)
             .map(|index| FunctionIr {
@@ -557,13 +560,12 @@ fn finite_peak_rss_budget_fails_end_to_end_with_typed_error() {
         return;
     }
 
-    let output = std::process::Command::new(
-        std::env::current_exe().expect("RSS test executable path must be available"),
-    )
-    .args(["--exact", TEST_NAME, "--nocapture"])
-    .env(CHILD_ENV, CHILD_ROLE)
-    .output()
-    .expect("RSS budget child process must complete");
+    let output =
+        Command::new(env::current_exe().expect("RSS test executable path must be available"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, CHILD_ROLE)
+            .output()
+            .expect("RSS budget child process must complete");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let success_markers = stdout
         .split_whitespace()

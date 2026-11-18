@@ -13,6 +13,9 @@ use crate::emission::selected::SelectionAccounting;
 use crate::report::DomainDiagnostic;
 use crate::syntax::function::MethodType;
 use crate::{Config, Result};
+use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -137,7 +140,7 @@ pub(crate) struct ClassRenderInputs {
 #[cfg(test)]
 thread_local! {
     /// Test-only switch that renders every prepared class, as before memoization.
-    pub(crate) static CLASS_RENDER_MEMO: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(crate) static CLASS_RENDER_MEMO: Cell<bool> = const { Cell::new(true) };
 }
 
 #[derive(Clone, Copy)]
@@ -234,7 +237,7 @@ impl SelectedMembers {
         render: impl FnOnce() -> proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         #[cfg(test)]
-        if !CLASS_RENDER_MEMO.with(std::cell::Cell::get) {
+        if !CLASS_RENDER_MEMO.with(Cell::get) {
             return render();
         }
         if let Some((previous, tokens)) = self.class_renders.borrow().get(class) {
@@ -374,11 +377,11 @@ impl SelectedMembers {
             .map(|registry| registry.request_count());
         let mut member_diagnostics = Vec::new();
         let function = if member == function.name {
-            std::borrow::Cow::Borrowed(function)
+            Cow::Borrowed(function)
         } else {
             let mut function = function.clone();
             function.name = member.clone();
-            std::borrow::Cow::Owned(function)
+            Cow::Owned(function)
         };
         let annotation_path = scope.map_or(&member, |scope| &scope.source_member);
         let annotation_kind = function.annotation_kind();
@@ -515,11 +518,11 @@ impl SelectedMembers {
             .literal_union_registry()
             .map(|registry| registry.request_count());
         let property = if member == property.name {
-            std::borrow::Cow::Borrowed(property)
+            Cow::Borrowed(property)
         } else {
             let mut property = property.clone();
             property.name = member.clone();
-            std::borrow::Cow::Owned(property)
+            Cow::Owned(property)
         };
         let annotation_path = scope.map_or(&member, |scope| &scope.source_member);
         let property_annotations = super::property::PropertyAnnotationPolicy::from_facts(

@@ -6,6 +6,8 @@ use crate::analysis::{
     PrecisionAssessment, PrecisionFailure, PrecisionPolicy,
 };
 use crate::{GenerationReport, PyBindgenError, PyBindgenResult, TextArtifact};
+use std::fmt::{Display, Formatter};
+use std::{error, fmt};
 
 /// Advisory producer facts, separate from generation of the supplied graph.
 ///
@@ -207,13 +209,13 @@ impl SelectionOutputFailure {
     }
 }
 
-impl std::fmt::Display for SelectionOutputFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for SelectionOutputFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
 }
-impl std::error::Error for SelectionOutputFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for SelectionOutputFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         Some(&self.0)
     }
 }

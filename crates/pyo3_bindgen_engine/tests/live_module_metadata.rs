@@ -1,10 +1,12 @@
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-use pyo3::types::PyAnyMethods;
+use pyo3::types::{PyAnyMethods, PyList};
 use pyo3_bindgen_engine::{Codegen, Config};
+use std::process::Command;
+use std::{env, error, fs};
 
-fn generate(source: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn generate(source: &str, name: &str) -> Result<String, Box<dyn error::Error>> {
     let tokens = Codegen::new(Config::builder().generate_provenance(false).build())
         .module_from_str(source, name)?
         .generate()?;
@@ -32,7 +34,7 @@ Invalid.__module__ = BadOrigin()
         use pyo3::types::PyListMethods;
 
         let builtins = py.import(pyo3::intern!(py, "builtins"))?;
-        let calls = pyo3::types::PyList::empty(py);
+        let calls = PyList::empty(py);
         builtins.setattr("_pyo3_bindgen_metadata_str_calls", &calls)?;
         let result = generate(source, "live_module_metadata_bad_object");
         let str_was_called = calls.len() != 0;
@@ -134,9 +136,9 @@ plain_value = object()
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("live_module_metadata")
         .expect("consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src")).unwrap();
+    fs::create_dir(crate_dir.join("src")).unwrap();
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -153,7 +155,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         ),
     )
     .unwrap();
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             "{generated}
@@ -178,8 +180,7 @@ mod tests {{
     )
     .unwrap();
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--lib")

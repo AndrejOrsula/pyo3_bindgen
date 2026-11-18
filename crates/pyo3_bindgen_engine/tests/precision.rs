@@ -2,7 +2,8 @@
 use pyo3::Python;
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::analysis::{
-    AnalysisOutputOptions, PrecisionFailureKind, PrecisionPolicy, Reason,
+    AnalysisOutputOptions, PositionMapping, PrecisionFailureKind, PrecisionPolicy, Reason,
+    RustScope, TypePosition,
 };
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions, SchemaIr};
 use std::fmt::Write as _;
@@ -436,8 +437,8 @@ fn nested_reasons_and_multiple_container_causes_count_once_per_position() {
             .analysis()
             .positions()
             .iter()
-            .flat_map(pyo3_bindgen_engine::analysis::TypePosition::mappings)
-            .flat_map(pyo3_bindgen_engine::analysis::PositionMapping::components)
+            .flat_map(TypePosition::mappings)
+            .flat_map(PositionMapping::components)
             .any(|component| component.owned_reasons().len() == 2)
     );
 }
@@ -485,9 +486,9 @@ fn aliases_and_inherited_forwarders_do_not_inflate_policy_counts() {
                     .analysis()
                     .positions()
                     .iter()
-                    .flat_map(pyo3_bindgen_engine::analysis::TypePosition::mappings)
-                .flat_map(pyo3_bindgen_engine::analysis::PositionMapping::locations)
-                .any(|location| matches!(location.scope(), pyo3_bindgen_engine::analysis::RustScope::Inherent { class, delegate: Some(_) } if class == "Child"))
+                    .flat_map(TypePosition::mappings)
+                .flat_map(PositionMapping::locations)
+                .any(|location| matches!(location.scope(), RustScope::Inherent { class, delegate: Some(_) } if class == "Child"))
             );
         }
         let alias = generator

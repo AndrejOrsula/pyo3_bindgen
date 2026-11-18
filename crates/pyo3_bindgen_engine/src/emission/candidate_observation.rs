@@ -2,12 +2,13 @@
 //! No candidate is forced, altered, or exposed through an ordinary generation result.
 
 use super::EmittedBindings;
+use crate::selection::source::SourceSelection;
 use std::cell::RefCell;
 
 pub(crate) struct CandidateOutput {
     pub(crate) artifact: crate::RustArtifact,
     pub(crate) report: crate::GenerationReport,
-    pub(crate) selection: Option<crate::selection::source::SourceSelection>,
+    pub(crate) selection: Option<SourceSelection>,
 }
 
 pub(crate) struct CandidateObservation {

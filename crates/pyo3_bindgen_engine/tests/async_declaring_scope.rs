@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used)]
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::capture::CaptureOptions;
+use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, Config, ExternalIrMetadata, GenerationOptions};
 use serde_json::Value;
-use std::fs;
+use std::collections::BTreeSet;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -136,7 +139,7 @@ fn live_source(selected: bool) -> String {
         .with_generation_options(GenerationOptions::new().with_async_adapters(true));
     if selected {
         codegen = codegen
-            .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
+            .with_selection(SelectionOptions::new([
                 "async_alias_derived_7e21.Derived.fetch",
                 "async_alias_derived_7e21.Derived.static_fetch",
                 "async_alias_derived_7e21.Derived.class_fetch",
@@ -180,10 +183,10 @@ fn captured_replay_source() -> String {
                 .expect("captured async callable has a string path")
                 .to_owned()
         })
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     assert_eq!(
         paths,
-        std::collections::BTreeSet::from([
+        BTreeSet::from([
             format!("{BASE_NAME}.Base.class_fetch"),
             format!("{BASE_NAME}.Base.fetch"),
             format!("{BASE_NAME}.Base.static_fetch"),
@@ -230,9 +233,7 @@ fn live_analysis_sidecar() -> Value {
         .expect("register base module")
         .module_from_str(DERIVED, DERIVED_NAME)
         .expect("register derived module")
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .expect("generate async analysis");
     serde_json::from_slice(analyzed.sidecar().bytes()).expect("parse async analysis sidecar")
 }
@@ -309,7 +310,7 @@ fn assert_runtime_consumer(generated_sources: &[(&str, &str)]) {
     .expect("write consumer manifest");
     fs::write(root.join("src/lib.rs"), source).expect("write generated consumer source");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(&root)

@@ -2,6 +2,7 @@ use super::{BuildUpdate, Codegen, GenerationReport};
 use crate::emission::{EmissionPolicy, TokenStreamMetadata};
 use crate::report::OutputMetadata;
 use crate::{ArtifactUpdate, PyBindgenError, Result};
+use std::path::Path;
 
 #[derive(Clone, Copy)]
 enum OutputMode {
@@ -15,7 +16,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn build(self, output_path: impl AsRef<std::path::Path>) -> Result<()> {
+    pub fn build(self, output_path: impl AsRef<Path>) -> Result<()> {
         self.build_with_report(output_path)?;
         Ok(())
     }
@@ -26,10 +27,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn build_with_report(
-        self,
-        output_path: impl AsRef<std::path::Path>,
-    ) -> Result<GenerationReport> {
+    pub fn build_with_report(self, output_path: impl AsRef<Path>) -> Result<GenerationReport> {
         self.build_with_update(output_path.as_ref(), OutputMode::Always)
             .map(BuildUpdate::into_report)
     }
@@ -44,10 +42,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn build_if_changed(
-        self,
-        output_path: impl AsRef<std::path::Path>,
-    ) -> Result<ArtifactUpdate> {
+    pub fn build_if_changed(self, output_path: impl AsRef<Path>) -> Result<ArtifactUpdate> {
         self.build_if_changed_with_report(output_path)
             .map(|result| result.update())
     }
@@ -59,16 +54,12 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn build_if_changed_with_report(
         self,
-        output_path: impl AsRef<std::path::Path>,
+        output_path: impl AsRef<Path>,
     ) -> Result<BuildUpdate> {
         self.build_with_update(output_path.as_ref(), OutputMode::IfChanged)
     }
 
-    fn build_with_update(
-        self,
-        output_path: &std::path::Path,
-        mode: OutputMode,
-    ) -> Result<BuildUpdate> {
+    fn build_with_update(self, output_path: &Path, mode: OutputMode) -> Result<BuildUpdate> {
         let mut publication = crate::PublicationPlan::snapshot(
             crate::PublicationPolicy::codegen(),
             None,

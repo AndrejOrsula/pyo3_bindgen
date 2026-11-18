@@ -15,6 +15,7 @@ use super::identity::{self, ArtifactPath, ArtifactPathKind, ArtifactPaths};
 use super::lock_set::ArtifactLockSet;
 use super::outcome::{DeliveryKind, DeliveryState, OperationCode, OperationFailure};
 use super::writers::{synchronize_unchanged_output_artifact, write_output_artifact};
+use crate::artifact;
 use crate::artifact::{ArtifactStatus, ArtifactUpdate, RustArtifact, TextArtifact};
 use crate::report::GenerationReport;
 use std::fs::File;
@@ -286,7 +287,7 @@ impl PublicationSession {
         if let Err(error) = self.revalidate() {
             return rejected(OperationCode::ArtifactRevalidationFailed, error);
         }
-        let mut file = match crate::artifact::open_regular_file(path, false) {
+        let mut file = match artifact::open_regular_file(path, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let attempt = self.publish_text_output(artifact);
@@ -299,7 +300,7 @@ impl PublicationSession {
         if let Err(error) = self.revalidate_output_handle(&file, path) {
             return rejected(OperationCode::ArtifactRevalidationFailed, error);
         }
-        let current = match crate::artifact::file_matches(&mut file, artifact.bytes()) {
+        let current = match artifact::file_matches(&mut file, artifact.bytes()) {
             Ok(current) => current,
             Err(error) => return rejected(OperationCode::OutputCheckFailed, error.to_string()),
         };

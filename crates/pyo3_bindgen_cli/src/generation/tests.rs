@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(windows)]
+use std::iter;
+#[cfg(windows)]
+use std::ptr;
+use std::{env, fs, process};
 
 #[test]
 fn diagnostic_escaping_keeps_one_line_and_readable_text() {
@@ -40,17 +45,17 @@ fn rejected_argument_values_cannot_forge_diagnostic_lines() {
 }
 
 fn artifact_test_directory(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = env::temp_dir().join(format!(
         "pyo3_bindgen_{name}_{}_{}",
-        std::process::id(),
+        process::id(),
         LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
     // Publication reports the resolved path, so the expected paths derived from this directory
     // must be resolved too. On macOS `env::temp_dir()` sits under `/var`, a symlink to
     // `/private/var`, which otherwise makes every delivery-path assertion fail there alone.
-    std::fs::canonicalize(&directory).unwrap_or(directory)
+    fs::canonicalize(&directory).unwrap_or(directory)
 }
 
 fn expected_file_publication_exit_class() -> ExitClass {
@@ -135,8 +140,8 @@ fn unchanged_output_retains_typed_durability_and_report_failures() {
         ExitClass::from(&initial),
         expected_file_publication_exit_class()
     );
-    let bytes = std::fs::read(&output).unwrap();
-    let before = std::fs::metadata(&output).unwrap().modified().unwrap();
+    let bytes = fs::read(&output).unwrap();
+    let before = fs::metadata(&output).unwrap().modified().unwrap();
     for fault in [
         InjectedOutputWrite::NotPublished,
         InjectedOutputWrite::DirectorySyncFailed,
@@ -162,16 +167,13 @@ fn unchanged_output_retains_typed_durability_and_report_failures() {
             }
         );
         let diagnostic: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
         assert_eq!(
             diagnostic["outputs"].as_array().unwrap().len(),
             usize::from(!not_accepted)
         );
-        assert_eq!(std::fs::read(&output).unwrap(), bytes);
-        assert_eq!(
-            std::fs::metadata(&output).unwrap().modified().unwrap(),
-            before
-        );
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), before);
     }
     inject_report_write_failure_once();
     let outcome = crate::run_cli_detailed(external_ir_conditional_cli_args(&output, &report));
@@ -188,7 +190,7 @@ fn unchanged_output_retains_typed_durability_and_report_failures() {
             OperationCode::OutputDurabilityFailed
         }
     );
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -234,10 +236,10 @@ fn invalid_check_command_delivers_distinct_safe_failure_report() {
         })
     ));
     let report: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
     assert_eq!(report["outputs"], serde_json::json!([]));
     assert_eq!(report["diagnostics"][0]["code"], "invalid_arguments");
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -276,7 +278,7 @@ fn successful_command_has_complete_typed_delivery_state() {
     ));
     assert!(output.exists());
     assert!(report.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -285,7 +287,7 @@ fn malformed_input_has_typed_parse_failure_and_report_receipt() {
     let ir = directory.join("bad.json");
     let output = directory.join("bindings.rs");
     let report = directory.join("report.json");
-    std::fs::write(&ir, "{not-json").unwrap();
+    fs::write(&ir, "{not-json").unwrap();
     let args = CliArgs::try_parse_from(vec![
         "pyo3_bindgen".to_owned(),
         "--ir".to_owned(),
@@ -315,7 +317,7 @@ fn malformed_input_has_typed_parse_failure_and_report_receipt() {
         })
     ));
     assert!(!output.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -331,7 +333,7 @@ fn colliding_artifacts_have_typed_unsafe_path_failure() {
         OperationCode::UnsafeArtifactPath
     );
     assert!(!collision.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -359,7 +361,7 @@ fn lock_contention_has_typed_lock_failure() {
     );
     assert!(!output.exists());
     assert!(!report.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -373,7 +375,7 @@ fn warning_policy_has_typed_failure_and_no_output_publication() {
     bare.as_object_mut()
         .unwrap()
         .insert("bare_unknown".to_owned(), serde_json::Value::Bool(true));
-    std::fs::write(&ir, serde_json::to_vec(&bare).unwrap()).unwrap();
+    fs::write(&ir, serde_json::to_vec(&bare).unwrap()).unwrap();
     let args = CliArgs::try_parse_from(vec![
         "pyo3_bindgen".to_owned(),
         "--ir".to_owned(),
@@ -402,7 +404,7 @@ fn warning_policy_has_typed_failure_and_no_output_publication() {
     ));
     assert!(!output.exists());
     assert!(report.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -438,7 +440,7 @@ fn output_failure_with_recovered_report_is_an_ordinary_typed_failure() {
     ));
     assert!(!output.exists());
     let report: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["outputs"], serde_json::json!([]));
     assert!(
         report["diagnostics"]
@@ -447,7 +449,7 @@ fn output_failure_with_recovered_report_is_an_ordinary_typed_failure() {
             .iter()
             .any(|diagnostic| diagnostic["code"] == "output_write_failed")
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -472,8 +474,8 @@ fn output_success_then_report_failure_is_typed_partial_success() {
     let DeliveryState::Published(receipt) = &outcome.state().output else {
         panic!("published output identity must survive report failure")
     };
-    let output_bytes = std::fs::read(&output).unwrap();
-    let expected_output_path = std::fs::canonicalize(&output).unwrap();
+    let output_bytes = fs::read(&output).unwrap();
+    let expected_output_path = fs::canonicalize(&output).unwrap();
     assert_eq!(receipt.kind, DeliveryKind::OutputFile);
     assert_eq!(
         receipt.path.as_deref(),
@@ -497,7 +499,7 @@ fn output_success_then_report_failure_is_typed_partial_success() {
         }
     ));
     assert!(!report.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -530,7 +532,7 @@ fn visible_output_with_directory_sync_failure_is_typed_partial_success() {
         })
     ));
     let report: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["outputs"].as_array().unwrap().len(), 1);
     assert!(
         report["diagnostics"]
@@ -539,7 +541,7 @@ fn visible_output_with_directory_sync_failure_is_typed_partial_success() {
             .iter()
             .any(|diagnostic| diagnostic["code"] == "output_durability_failed")
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -592,7 +594,7 @@ fn visible_report_with_directory_sync_failure_is_typed_partial_success() {
     ));
     assert!(output.exists());
     assert!(report.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -609,7 +611,7 @@ fn visible_output_with_platform_unsupported_is_typed_partial_success() {
         outcome.failure().unwrap().primary.code,
         OperationCode::OutputDurabilityFailed
     );
-    let output_bytes = std::fs::read(&output).unwrap();
+    let output_bytes = fs::read(&output).unwrap();
     let DeliveryState::Published(receipt) = &outcome.state().output else {
         panic!("published output identity must survive unsupported durability")
     };
@@ -620,7 +622,7 @@ fn visible_output_with_platform_unsupported_is_typed_partial_success() {
     assert_eq!(receipt.durability, DeliveryDurability::PlatformUnsupported);
     assert!(report.exists());
     let report_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
     assert!(
         report_json["diagnostics"]
             .as_array()
@@ -628,7 +630,7 @@ fn visible_output_with_platform_unsupported_is_typed_partial_success() {
             .iter()
             .any(|diagnostic| diagnostic["code"] == "output_durability_failed")
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -658,13 +660,13 @@ fn visible_report_with_platform_unsupported_is_typed_partial_success() {
     assert_eq!(receipt.path.as_deref(), Some(report.as_path()));
     assert_eq!(receipt.durability, DeliveryDurability::PlatformUnsupported);
     assert!(report.exists());
-    let report_bytes = std::fs::read(&report).unwrap();
+    let report_bytes = fs::read(&report).unwrap();
     assert_eq!(receipt.hash, pyo3_bindgen::stable_hash(&report_bytes));
     assert_eq!(receipt.bytes, report_bytes.len());
     let report_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
     assert_eq!(report_json["outputs"][0]["kind"], "stdout");
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -701,15 +703,15 @@ fn check_mode_report_only_platform_unsupported_is_typed_partial_success() {
     assert_eq!(receipt.durability, DeliveryDurability::PlatformUnsupported);
     assert!(output.exists());
     assert!(report.exists());
-    let report_bytes = std::fs::read(&report).unwrap();
+    let report_bytes = fs::read(&report).unwrap();
     assert_eq!(receipt.hash, pyo3_bindgen::stable_hash(&report_bytes));
     assert_eq!(receipt.bytes, report_bytes.len());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[cfg(not(windows))]
 fn replace_existing_test_file(staged: &Path, destination: &Path) {
-    std::fs::rename(staged, destination).unwrap();
+    fs::rename(staged, destination).unwrap();
 }
 
 #[cfg(windows)]
@@ -720,7 +722,7 @@ fn replace_existing_test_file(staged: &Path, destination: &Path) {
     let wide_path = |path: &Path| {
         path.as_os_str()
             .encode_wide()
-            .chain(std::iter::once(0))
+            .chain(iter::once(0))
             .collect::<Vec<_>>()
     };
     let staged = wide_path(staged);
@@ -731,10 +733,10 @@ fn replace_existing_test_file(staged: &Path, destination: &Path) {
             ReplaceFileW(
                 destination.as_ptr(),
                 staged.as_ptr(),
-                std::ptr::null(),
+                ptr::null(),
                 0,
-                std::ptr::null(),
-                std::ptr::null(),
+                ptr::null(),
+                ptr::null(),
             )
         },
         0,
@@ -749,8 +751,8 @@ fn ir_open_rejects_atomic_replacement_after_path_revalidation_and_writes_report(
     let ir_path = directory.join("schema.json");
     let replacement = directory.join("replacement.json");
     let report_path = directory.join("report.json");
-    std::fs::write(&ir_path, "original").unwrap();
-    std::fs::write(&replacement, "replacement").unwrap();
+    fs::write(&ir_path, "original").unwrap();
+    fs::write(&replacement, "replacement").unwrap();
     let mut publication = Request::new(Some(ir_path), None, Some(report_path.clone()), false)
         .start()
         .unwrap();
@@ -775,7 +777,7 @@ fn ir_open_rejects_atomic_replacement_after_path_revalidation_and_writes_report(
         OperationCode::ArtifactRevalidationFailed
     );
     let report: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert!(
         report["diagnostics"]
             .as_array()
@@ -784,7 +786,7 @@ fn ir_open_rejects_atomic_replacement_after_path_revalidation_and_writes_report(
             .any(|diagnostic| diagnostic["code"] == "artifact_revalidation_failed"),
         "unexpected report: {report}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -967,10 +969,10 @@ fn post_open_ir_revalidation_failure_writes_requested_report() {
     let deep = target.join("deep");
     let link = request.join("link");
     let report = directory.join("report.json");
-    std::fs::create_dir_all(&request).unwrap();
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(target.join("file"), "not a directory").unwrap();
-    std::fs::write(target.join("schema.json"), "{}").unwrap();
+    fs::create_dir_all(&request).unwrap();
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(target.join("file"), "not a directory").unwrap();
+    fs::write(target.join("schema.json"), "{}").unwrap();
     symlink(&deep, &link).unwrap();
 
     let requested_ir = link.join("..").join("schema.json");
@@ -988,7 +990,7 @@ fn post_open_ir_revalidation_failure_writes_requested_report() {
     // Model the path changing after the raw file was opened but before the
     // whole artifact set is revalidated. Canonical identity remains unchanged,
     // while actual OS traversal through a regular file now fails with ENOTDIR.
-    std::fs::remove_file(&link).unwrap();
+    fs::remove_file(&link).unwrap();
     symlink(target.join("file"), &link).unwrap();
     let error = revalidate_ir_artifacts_for_read(&publication)
         .expect_err("post-open raw-path failure must abort the IR read");
@@ -997,11 +999,11 @@ fn post_open_ir_revalidation_failure_writes_requested_report() {
         "unexpected error: {error}"
     );
     let report =
-        std::fs::read_to_string(&report).expect("the requested IR failure report must be written");
+        fs::read_to_string(&report).expect("the requested IR failure report must be written");
     assert!(
         report.contains("\"code\": \"artifact_revalidation_failed\"")
             && report.contains("Failed to read IR file"),
         "unexpected failure report: {report}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }

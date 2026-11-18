@@ -1,7 +1,9 @@
 //! Exhaustive wire fixtures and schema traversal, shared by wire parity tests.
 //! External references are resolved from checked-in resources, never the network.
+use jsonschema::draft202012;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic;
 
 struct Coverage {
     nodes: BTreeSet<String>,
@@ -47,7 +49,7 @@ fn validator(schema: &Value) -> jsonschema::Validator {
         .expect("checked schema and complete fixture")
         .prepare()
         .expect("checked schema and complete fixture");
-    jsonschema::draft202012::options()
+    draft202012::options()
         .with_registry(&registry)
         .build(schema)
         .expect("schema compiles offline")
@@ -312,7 +314,7 @@ pub fn assert_property_drift(
     let mut changed = schema.clone();
     changed.pointer_mut(object_path).expect("schema object")["properties"]["parity_probe"] =
         json!({"type": "boolean"});
-    let result = std::panic::catch_unwind(|| assert_parity(&changed, documents, optional));
+    let result = panic::catch_unwind(|| assert_parity(&changed, documents, optional));
     assert!(result.is_err(), "added schema property must fail parity");
 }
 

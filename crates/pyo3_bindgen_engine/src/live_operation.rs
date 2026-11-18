@@ -16,22 +16,37 @@
 //! cleanup errors propagate (cleanup errors take precedence or are aggregated), and `Drop` is
 //! retained only as the best-effort partial-setup or panic/unwind fallback.
 
-use crate::annotation::DefinitionOwner;
+use crate::annotation::{AnnotationFacts, DefinitionOwner};
+use crate::capture::{CapturePackage, CaptureRuntime};
+#[cfg(test)]
+use crate::enum_metadata;
+use crate::live_enum_values::LiveEnumValuesResult;
 use crate::planning::{ImportPrefixes, Path};
 use crate::report::{
     DiagnosticCode, DiscoveryOutcome, DiscoverySubject, DomainDiagnostic, PythonMetadata,
 };
-use crate::syntax::{Ident, Module};
-use crate::{Config, PyBindgenError, Result};
+use crate::resource::BudgetTracker;
+use crate::runtime_sentinels::StdlibModule;
+#[cfg(test)]
+use crate::selection::acquisition::{BlockedKind, DescendantScope};
+use crate::syntax::{Ident, Module, capture};
+use crate::{
+    Config, PyBindgenError, Result, annotation, io_utils, normalized, report, runtime_sentinels,
+};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyList, PyString};
 use rustc_hash::FxHashMap as HashMap;
+use std::ffi::CString;
+use std::marker::PhantomData;
+use std::process;
+use std::rc::Rc;
 
 // PyO3's process-global caches are valid for exactly one interpreter. Keep a private
 // token on the first attached `sys` module and reject an interpreter whose `sys` lacks it.
 // `PyOnceLock` waits for a concurrent first binding with the interpreter released, so the
 // Python calls below cannot deadlock against another attached thread.
-static LIVE_INTERPRETER_IDENTITY: pyo3::sync::PyOnceLock<String> = pyo3::sync::PyOnceLock::new();
+static LIVE_INTERPRETER_IDENTITY: PyOnceLock<String> = PyOnceLock::new();
 const LIVE_INTERPRETER_TOKEN: &str = "__pyo3_bindgen_interpreter_token__";
 
 fn verify_interpreter(py: Python<'_>) -> Result<()> {
@@ -45,7 +60,7 @@ fn verify_interpreter_sys(sys: &Bound<'_, PyModule>) -> Result<()> {
     let py = sys.py();
     let mut bound_here = false;
     let expected = LIVE_INTERPRETER_IDENTITY.get_or_try_init(py, || -> PyResult<String> {
-        let token = format!("{}:{:p}", std::process::id(), &LIVE_INTERPRETER_IDENTITY);
+        let token = format!("{}:{:p}", process::id(), &LIVE_INTERPRETER_IDENTITY);
         sys.setattr(pyo3::intern!(py, LIVE_INTERPRETER_TOKEN), token.as_str())?;
         bound_here = true;
         Ok(token)
@@ -76,7 +91,7 @@ fn execute_embedded_source<'py>(
     python_c_string(source, "source")?;
     python_c_string(module_name, "module name")?;
     python_c_string(file_name, "module filename")?;
-    let source_hash = crate::report::stable_hash(source.as_bytes());
+    let source_hash = report::stable_hash(source.as_bytes());
     let modules = py
         .import(pyo3::intern!(py, "sys"))?
         .getattr(pyo3::intern!(py, "modules"))?
@@ -201,7 +216,7 @@ fn dependency_outcome(
 pub(crate) struct LiveSession<'py> {
     py: Python<'py>,
     policy: LivePolicy,
-    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl<'py> LiveSession<'py> {
@@ -209,7 +224,7 @@ impl<'py> LiveSession<'py> {
         Self {
             py,
             policy,
-            _thread_bound: std::marker::PhantomData,
+            _thread_bound: PhantomData,
         }
     }
 
@@ -231,23 +246,23 @@ impl<'py> LiveSession<'py> {
         prepare: impl FnOnce(&Self) -> Result<()>,
         operation: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
-        crate::io_utils::with_suppressed_python_output(
+        io_utils::with_suppressed_python_output(
             self.py,
             self.policy.suppress_stdout,
             self.policy.suppress_stderr,
             || {
                 prepare(self)?;
-                crate::runtime_sentinels::with_restored(self.py, || operation(self))
+                runtime_sentinels::with_restored(self.py, || operation(self))
             },
         )
     }
 
     fn prime_runtime(&self) -> Result<()> {
-        crate::runtime_sentinels::prime(self.py).map_err(Into::into)
+        runtime_sentinels::prime(self.py).map_err(Into::into)
     }
 
     fn require_primed(&self) -> Result<()> {
-        if crate::runtime_sentinels::is_primed(self.py) {
+        if runtime_sentinels::is_primed(self.py) {
             Ok(())
         } else {
             Err(PyBindgenError::CodegenError(
@@ -265,9 +280,9 @@ impl<'py> LiveSession<'py> {
         &self,
         config: &Config,
         path: &Path,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<Module> {
         let module = self.import_module_value(path)?;
@@ -289,7 +304,7 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         source_code: &str,
         module_path: &Path,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
     ) -> Result<Module> {
         let canonical_name = module_path.to_py();
         let file_name = format!("{canonical_name}/__init__.py");
@@ -307,9 +322,9 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         source_code: &str,
         module_path: &Path,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<Module> {
         let canonical_name = module_path.to_py();
@@ -333,7 +348,7 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         module: &Bound<'py, PyModule>,
         expected_path: Option<&Path>,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
     ) -> Result<Module> {
         let actual_path = Path::from_live_module(&module.name()?.to_string())?;
         if let Some(expected_path) = expected_path {
@@ -350,9 +365,9 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         module: &Bound<'py, PyModule>,
         expected_path: Option<&Path>,
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<Module> {
         let actual_path = Path::from_live_module(&module.name()?.to_string())?;
@@ -488,11 +503,11 @@ impl<'py> LiveSession<'py> {
         &self,
         config: &Config,
         existing_modules: &[Module],
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
     ) -> Result<LiveDependencyOutput> {
         let options = crate::GenerationOptions::new();
         let mut observations = Vec::new();
-        let mut remaining_members = crate::enum_metadata::MAX_MEMBERS;
+        let mut remaining_members = enum_metadata::MAX_MEMBERS;
         self.discover_dependencies_with_enum_values(
             config,
             existing_modules,
@@ -507,9 +522,9 @@ impl<'py> LiveSession<'py> {
         &self,
         config: &Config,
         existing_modules: &[Module],
-        facts: &mut crate::annotation::AnnotationFacts,
+        facts: &mut AnnotationFacts,
         options: &crate::GenerationOptions,
-        enum_observations: &mut Vec<(String, crate::live_enum_values::LiveEnumValuesResult)>,
+        enum_observations: &mut Vec<(String, LiveEnumValuesResult)>,
         remaining_members: &mut usize,
     ) -> Result<LiveDependencyOutput> {
         fn collect_origins(modules: &[Module], origins: &mut Vec<String>) {
@@ -563,8 +578,8 @@ impl<'py> LiveSession<'py> {
                     record_selection_boundary(
                         facts,
                         &origin_path,
-                        crate::selection::acquisition::BlockedKind::Unacquired,
-                        crate::selection::acquisition::DescendantScope::Subtree,
+                        BlockedKind::Unacquired,
+                        DescendantScope::Subtree,
                     );
                     diagnostics.push(dependency_outcome(origin, DiscoveryOutcome::Failed, detail));
                     continue;
@@ -575,11 +590,11 @@ impl<'py> LiveSession<'py> {
                         facts,
                         &origin_path,
                         if detail.contains("excluded by configuration policy") {
-                            crate::selection::acquisition::BlockedKind::Disabled
+                            BlockedKind::Disabled
                         } else {
-                            crate::selection::acquisition::BlockedKind::Unacquired
+                            BlockedKind::Unacquired
                         },
-                        crate::selection::acquisition::DescendantScope::Subtree,
+                        DescendantScope::Subtree,
                     );
                     diagnostics.push(dependency_outcome(
                         origin,
@@ -599,8 +614,8 @@ impl<'py> LiveSession<'py> {
                         record_selection_boundary(
                             facts,
                             &Path::from_py(&module_name),
-                            crate::selection::acquisition::BlockedKind::Unacquired,
-                            crate::selection::acquisition::DescendantScope::Subtree,
+                            BlockedKind::Unacquired,
+                            DescendantScope::Subtree,
                         );
                         diagnostics.push(dependency_outcome(
                             origin,
@@ -616,8 +631,8 @@ impl<'py> LiveSession<'py> {
                             record_selection_boundary(
                                 facts,
                                 &origin_path,
-                                crate::selection::acquisition::BlockedKind::Unacquired,
-                                crate::selection::acquisition::DescendantScope::Subtree,
+                                BlockedKind::Unacquired,
+                                DescendantScope::Subtree,
                             );
                             diagnostics.push(dependency_outcome(
                                 origin,
@@ -654,8 +669,8 @@ impl<'py> LiveSession<'py> {
                             record_selection_boundary(
                                 facts,
                                 &origin_path,
-                                crate::selection::acquisition::BlockedKind::Unacquired,
-                                crate::selection::acquisition::DescendantScope::Subtree,
+                                BlockedKind::Unacquired,
+                                DescendantScope::Subtree,
                             );
                             diagnostics.push(dependency_outcome(
                                 origin,
@@ -677,8 +692,8 @@ impl<'py> LiveSession<'py> {
                     record_selection_boundary(
                         facts,
                         &Path::from_py(&module_name),
-                        crate::selection::acquisition::BlockedKind::Unacquired,
-                        crate::selection::acquisition::DescendantScope::Subtree,
+                        BlockedKind::Unacquired,
+                        DescendantScope::Subtree,
                     );
                     let detail =
                         format!("Could not parse dependency module '{module_name}': {error}");
@@ -703,13 +718,10 @@ impl<'py> LiveSession<'py> {
     pub(crate) fn capture_environment(
         &self,
         distributions: &[String],
-        budget: &crate::resource::BudgetTracker,
-    ) -> Result<(
-        crate::capture::CaptureRuntime,
-        Vec<crate::capture::CapturePackage>,
-    )> {
+        budget: &BudgetTracker,
+    ) -> Result<(CaptureRuntime, Vec<CapturePackage>)> {
         let version = self.py.version_info();
-        let runtime = crate::capture::CaptureRuntime {
+        let runtime = CaptureRuntime {
             implementation: if cfg!(PyPy) {
                 "pypy"
             } else if cfg!(GraalPy) {
@@ -739,12 +751,12 @@ impl<'py> LiveSession<'py> {
         };
         let mut packages = Vec::new();
         for distribution in distributions {
-            crate::syntax::capture::checkpoint(budget)?;
+            capture::checkpoint(budget)?;
             let version = lookup
                 .as_ref()
                 .and_then(|lookup| lookup.call1((distribution,)).ok())
                 .and_then(|value| {
-                    let value = value.cast::<pyo3::types::PyString>().ok()?.to_str().ok()?;
+                    let value = value.cast::<PyString>().ok()?.to_str().ok()?;
                     (!value.is_empty()
                         && value.len() <= 4096
                         && value
@@ -752,12 +764,12 @@ impl<'py> LiveSession<'py> {
                             .all(|byte| byte.is_ascii_alphanumeric() || b".!+-_".contains(&byte)))
                     .then(|| value.to_owned())
                 });
-            packages.push(crate::capture::CapturePackage {
+            packages.push(CapturePackage {
                 distribution: distribution.clone(),
                 version,
             });
         }
-        crate::syntax::capture::checkpoint(budget)?;
+        capture::checkpoint(budget)?;
         Ok((runtime, packages))
     }
 
@@ -767,9 +779,9 @@ impl<'py> LiveSession<'py> {
         config: &Config,
         modules: &[Module],
     ) -> Result<LiveGenerationContext> {
-        let parent_paths = crate::normalized::required_live_parent_paths(modules);
+        let parent_paths = normalized::required_live_parent_paths(modules);
         let parent_modules = self.make_parent_modules(&parent_paths)?;
-        let paths = crate::normalized::required_import_paths(modules, config);
+        let paths = normalized::required_import_paths(modules, config);
         let entries = paths.iter().map(|path| {
             let mut package = path.root().expect("a required import path is never empty");
             for index in (1..path.len()).rev() {
@@ -792,7 +804,7 @@ pub(crate) fn observe_capture_definition(
     value: &Bound<'_, PyAny>,
     path: &Path,
     owner: DefinitionOwner,
-    facts: &mut crate::annotation::AnnotationFacts,
+    facts: &mut AnnotationFacts,
 ) {
     use crate::annotation::{CaptureKey, CaptureMember, CaptureObservation};
     let nested_classes = facts.nested_classes_enabled();
@@ -813,10 +825,10 @@ pub(crate) fn observe_capture_definition(
 
 #[cfg(test)]
 fn record_selection_boundary(
-    facts: &mut crate::annotation::AnnotationFacts,
+    facts: &mut AnnotationFacts,
     path: &Path,
-    kind: crate::selection::acquisition::BlockedKind,
-    descendants: crate::selection::acquisition::DescendantScope,
+    kind: BlockedKind,
+    descendants: DescendantScope,
 ) {
     if path.is_empty() {
         return;
@@ -831,13 +843,13 @@ fn capture_qualified_ownership(
     path: &Path,
     owner: DefinitionOwner,
     nested_classes: bool,
-) -> crate::annotation::QualifiedOwnership {
+) -> annotation::QualifiedOwnership {
     use crate::annotation::QualifiedOwnership;
     value
         .getattr(pyo3::intern!(value.py(), "__qualname__"))
         .ok()
         .and_then(|name| {
-            let name = name.cast::<pyo3::types::PyString>().ok()?;
+            let name = name.cast::<PyString>().ok()?;
             let name = name.to_str().ok()?;
             if name.is_empty() || name.len() > 4096 {
                 return None;
@@ -869,8 +881,8 @@ pub(crate) fn observe_capture_callable(
     value: &Bound<'_, PyAny>,
     path: &Path,
     owner: DefinitionOwner,
-    member: crate::annotation::CaptureMember,
-    facts: &mut crate::annotation::AnnotationFacts,
+    member: annotation::CaptureMember,
+    facts: &mut AnnotationFacts,
 ) -> Result<()> {
     observe_capture_callable_with_overloads(value, path, owner, member, None, facts)
 }
@@ -879,9 +891,9 @@ pub(crate) fn observe_capture_callable_with_overloads(
     value: &Bound<'_, PyAny>,
     path: &Path,
     owner: DefinitionOwner,
-    member: crate::annotation::CaptureMember,
-    overloads: Option<crate::annotation::OverloadObservation>,
-    facts: &mut crate::annotation::AnnotationFacts,
+    member: annotation::CaptureMember,
+    overloads: Option<annotation::OverloadObservation>,
+    facts: &mut AnnotationFacts,
 ) -> Result<()> {
     use crate::annotation::{CaptureKey, CaptureObservation, OverloadObservation};
     if facts.capture().is_none() {
@@ -890,15 +902,12 @@ pub(crate) fn observe_capture_callable_with_overloads(
     let observation = if let Some(observation) = overloads {
         observation
     } else {
-        let inspection = crate::runtime_sentinels::optional_attr(
-            value.py(),
-            crate::runtime_sentinels::StdlibModule::Typing,
-            "get_overloads",
-        )?;
+        let inspection =
+            runtime_sentinels::optional_attr(value.py(), StdlibModule::Typing, "get_overloads")?;
         match inspection {
             None => OverloadObservation::Unavailable,
             Some(inspection) => match inspection.call1((value,)) {
-                Ok(overloads) => overloads.cast_exact::<pyo3::types::PyList>().map_or(
+                Ok(overloads) => overloads.cast_exact::<PyList>().map_or(
                     OverloadObservation::Unreadable,
                     |overloads| {
                         if overloads.is_empty() {
@@ -928,8 +937,8 @@ pub(crate) fn observe_capture_callable_with_overloads(
     Ok(())
 }
 
-fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<std::ffi::CString> {
-    std::ffi::CString::new(value).map_err(|error| {
+fn python_c_string(value: impl Into<Vec<u8>>, description: &str) -> Result<CString> {
+    CString::new(value).map_err(|error| {
         PyBindgenError::CodegenError(format!(
             "Python {description} contains a NUL byte at offset {}",
             error.nul_position()
@@ -972,7 +981,7 @@ pub(crate) fn with_generation_session<T>(
         verify_interpreter(py)?;
         let session = LiveSession::new(py, policy);
         let value = session.finish(LiveSession::prime_runtime, operation)?;
-        Ok((value, crate::report::python_metadata(py)))
+        Ok((value, report::python_metadata(py)))
     })
 }
 
@@ -1004,6 +1013,9 @@ pub(crate) fn with_preloaded<'py, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annotation::AnnotationFacts;
+    use crate::runtime_sentinels::TestAttributeRestore;
+    use crate::{annotation, io_utils, report, runtime_sentinels};
 
     #[test]
     fn interpreter_identity_rejects_another_sys_before_cache_use() {
@@ -1047,7 +1059,7 @@ mod tests {
             let source = "runs = globals().get('runs', 0) + 1";
             let module = execute_embedded_source(py, source, name, file)?;
             assert_eq!(module.getattr("__file__")?.extract::<String>()?, file);
-            assert_eq!(module.getattr(EMBEDDED_MODULE_MARKER)?.extract::<String>()?, crate::report::stable_hash(source.as_bytes()));
+            assert_eq!(module.getattr(EMBEDDED_MODULE_MARKER)?.extract::<String>()?, report::stable_hash(source.as_bytes()));
             let reused = execute_embedded_source(py, source, name, file)?;
             assert!(module.is(&reused));
             assert_eq!(module.getattr("runs")?.extract::<u8>()?, 1);
@@ -1091,7 +1103,7 @@ mod tests {
                 pyo3::ffi::c_str!("capture_disabled"),
             )?;
             let value = fixture.getattr("value")?;
-            let mut facts = crate::annotation::AnnotationFacts::default();
+            let mut facts = AnnotationFacts::default();
             let path = Path::from_py("capture_disabled.value");
             observe_capture_definition(
                 &value,
@@ -1103,7 +1115,7 @@ mod tests {
                 &value,
                 &path,
                 DefinitionOwner::ClassDefinition,
-                crate::annotation::CaptureMember::Callable,
+                annotation::CaptureMember::Callable,
                 &mut facts,
             )?;
             assert_eq!(fixture.getattr("reads")?.len()?, 0);
@@ -1120,18 +1132,16 @@ mod tests {
         #[cfg(not(any(PyPy, GraalPy)))]
         Python::initialize();
         Python::attach(|py| {
-            let _permit = crate::io_utils::acquire_python_runtime(py)
+            let _permit = io_utils::acquire_python_runtime(py)
                 .expect("capture failure test must acquire the runtime permit");
             prime(py).expect("capture failure test must prime runtime sentinels");
             let inspect = py.import("inspect").expect("inspect module must import");
             let typing = py.import("typing").expect("typing module must import");
-            let _signature_restore =
-                crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature")
-                    .expect("inspect.signature restoration guard must be created");
-            let _overloads_restore =
-                crate::runtime_sentinels::TestAttributeRestore::new(py, &typing, "get_overloads")
-                    .expect("typing.get_overloads restoration guard must be created");
-            let mut facts = crate::annotation::AnnotationFacts::default();
+            let _signature_restore = TestAttributeRestore::new(py, &inspect, "signature")
+                .expect("inspect.signature restoration guard must be created");
+            let _overloads_restore = TestAttributeRestore::new(py, &typing, "get_overloads")
+                .expect("typing.get_overloads restoration guard must be created");
+            let mut facts = AnnotationFacts::default();
             facts.enable_capture();
             let result: Result<()> = with_session(
                 LivePolicy::from_config(&Config::default()),
@@ -1200,12 +1210,11 @@ mod tests {
         use crate::annotation::{CaptureKey, CaptureMember, OverloadObservation};
         Python::initialize();
         Python::attach(|py| {
-            let _permit = crate::io_utils::acquire_python_runtime(py)
+            let _permit = io_utils::acquire_python_runtime(py)
                 .expect("overload capture test must acquire the runtime permit");
             let typing = py.import("typing").expect("typing module must import");
-            let _overloads_restore =
-                crate::runtime_sentinels::TestAttributeRestore::new(py, &typing, "get_overloads")
-                    .expect("typing.get_overloads restoration guard must be created");
+            let _overloads_restore = TestAttributeRestore::new(py, &typing, "get_overloads")
+                .expect("typing.get_overloads restoration guard must be created");
             with_session(LivePolicy::from_config(&Config::default()), |session| {
             let fixture = PyModule::from_code(
                 session.py,
@@ -1213,7 +1222,7 @@ mod tests {
                 pyo3::ffi::c_str!("capture_replaced_api.py"),
                 pyo3::ffi::c_str!("capture_replaced_api"),
             )?;
-            let mut facts = crate::annotation::AnnotationFacts::default();
+            let mut facts = AnnotationFacts::default();
             facts.enable_capture();
             observe_capture_callable(
                 &fixture.getattr("plain")?,
@@ -1242,7 +1251,7 @@ mod tests {
         // primed the process-global snapshot, the preloaded contract is already satisfied and
         // this order-independent unit test has nothing further to reject.
         Python::attach(|py| {
-            if !crate::runtime_sentinels::is_primed(py) {
+            if !runtime_sentinels::is_primed(py) {
                 let error = with_preloaded(
                     &PyModule::new(py, "unprimed_target")
                         .expect("unprimed target fixture module must be created"),

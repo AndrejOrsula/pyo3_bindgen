@@ -1,5 +1,8 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const MAX_NAMES: usize = 100_000;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -7,7 +10,7 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 #[test]
 fn name_plan_output_io_failure_is_not_usage_rejection() {
-    let mut raw = std::process::Command::new("sh");
+    let mut raw = Command::new("sh");
     raw.args([
         "-c",
         "exec \"$1\" name-plan > /dev/full",
@@ -17,12 +20,12 @@ fn name_plan_output_io_failure_is_not_usage_rejection() {
     let mut command = assert_cmd::Command::from_std(raw);
     command
         .write_stdin(r#"{"python_names":["Example"]}"#)
-        .timeout(std::time::Duration::from_secs(10));
+        .timeout(Duration::from_secs(10));
     command.assert().code(3).stderr(predicate::str::contains(
         "ERROR[output_publication_uncertain]",
     ));
 
-    let mut help = std::process::Command::new("sh");
+    let mut help = Command::new("sh");
     help.args([
         "-c",
         "exec \"$1\" name-plan --help > /dev/full",
@@ -110,19 +113,19 @@ fn assert_empty_variants(request: Vec<u8>) {
 #[test]
 fn name_plan_help_does_not_read_stdin_or_start_python() {
     for flag in ["--help", "-h"] {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_pyo3_bindgen"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pyo3_bindgen"))
             .args(["name-plan", flag])
             .env("PYTHONHOME", "/definitely/missing/python")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("name-plan help subprocess should start");
         let held_stdin = child
             .stdin
             .take()
             .expect("name-plan help subprocess should have piped stdin");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if child
                 .try_wait()
@@ -131,13 +134,13 @@ fn name_plan_help_does_not_read_stdin_or_start_python() {
             {
                 break;
             }
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 let kill = child.kill();
                 let wait = child.wait();
                 drop(held_stdin);
                 panic!("name-plan {flag} waited for stdin (kill: {kill:?}, wait: {wait:?})");
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
         drop(held_stdin);
 

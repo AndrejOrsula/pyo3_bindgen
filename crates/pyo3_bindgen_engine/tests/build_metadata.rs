@@ -2,20 +2,20 @@
 mod build_support;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[test]
 fn build_script_resolves_manifest_directory_at_execution_time() {
-    let build_script =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
-            .expect("engine build script should exist");
+    let build_script = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"))
+        .expect("engine build script should exist");
 
     assert!(
         build_script.contains("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR"),
         "shared target directories must invalidate build output when the checkout changes"
     );
     assert!(
-        build_script.contains(r#"std::env::var_os("CARGO_MANIFEST_DIR")"#),
+        build_script.contains(r#"env::var_os("CARGO_MANIFEST_DIR")"#),
         "the build script must resolve its checkout when it executes"
     );
     assert!(
@@ -234,9 +234,8 @@ pyo3 = "=0.29.2" # pinned
 #[test]
 fn compiled_pyo3_version_matches_resolved_manifest() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let expected = build_support::resolve_pyo3_version(&manifest_path, |path| {
-        std::fs::read_to_string(path).ok()
-    });
+    let expected =
+        build_support::resolve_pyo3_version(&manifest_path, |path| fs::read_to_string(path).ok());
 
     assert_eq!(
         Some(env!("PYO3_BINDGEN_PYO3_VERSION")),

@@ -6,12 +6,16 @@ use crate::generated_bindings::GeneratedBindings;
 use crate::normalized::{Normalized, NormalizedPlan};
 use crate::planning::ImportPrefixes;
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
-use crate::syntax::{GenerationState, GenerationStats};
+use crate::selection::emission;
+use crate::syntax::class::BuilderNames;
+use crate::syntax::{GenerationState, GenerationStats, class};
+#[cfg(test)]
+use std::cell::Cell;
 
 #[cfg(test)]
 thread_local! {
     /// Selected fixpoint emission rounds on this thread.
-    pub(crate) static SELECTED_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SELECTED_ROUNDS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Plan and emit the single immutable normalized graph.
@@ -33,7 +37,7 @@ pub(crate) fn emit(
     )
     .and_then(|plan| {
         if let Some(request) = policy.selection() {
-            return crate::selection::emission::emit_candidate(&plan, request, policy, budget)
+            return emission::emit_candidate(&plan, request, policy, budget)
                 .map(|(emitted, selection)| (emitted, Some(selection)));
         }
         emit_plan(&plan, policy).map(|emitted| (emitted, None))
@@ -137,7 +141,7 @@ fn emit_plan_with_selection(
             policy.generation_options(),
         )
         .with_builder_names(policy.generation_options().call_builders().then(|| {
-            crate::syntax::class::BuilderNames::build(
+            BuilderNames::build(
                 cfg,
                 plan.all_classes(),
                 plan.import_mode(),
@@ -165,10 +169,9 @@ fn emit_plan_with_selection(
     // Deduplicated object-model support is generation-global and remains in exactly the same
     // position as before: before the top-level module tokens.
     let tokens = if plan.emit_root_support() {
-        let mut tokens =
-            crate::syntax::class::generate_root_trait(policy.generation_options().nested_classes());
+        let mut tokens = class::generate_root_trait(policy.generation_options().nested_classes());
         if plan.emit_collection_wrapper() {
-            tokens.extend(crate::syntax::class::generate_collection_wrapper());
+            tokens.extend(class::generate_collection_wrapper());
         }
         tokens.extend(module_tokens);
         tokens

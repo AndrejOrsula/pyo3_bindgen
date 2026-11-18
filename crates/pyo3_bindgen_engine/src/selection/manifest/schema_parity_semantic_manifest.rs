@@ -12,6 +12,8 @@ use crate::selection::precision::{
     SelectionPositionKind, SelectionPrecision,
 };
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::panic;
 
 const SCHEMA: &str = include_str!("../../../../../schemas/semantic_manifest.json");
 // Completed envelopes require producer/precision despite the shared DTO's Options.
@@ -491,7 +493,7 @@ fn semantic_manifest_required_entry_drift_is_detected() {
         .unwrap()
         .remove(0);
     let documents = documents();
-    let failure = std::panic::catch_unwind(|| {
+    let failure = panic::catch_unwind(|| {
         schema_support::assert_parity(&schema, &documents, OPTIONAL);
     });
     assert!(

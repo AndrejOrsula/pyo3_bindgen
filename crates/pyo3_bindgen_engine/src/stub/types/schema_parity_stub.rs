@@ -5,6 +5,7 @@ use crate::schema_parity_support::schema as schema_support;
 use serde_json::Value;
 
 use crate::schema_parity_support::callable as callable_fixture;
+use jsonschema::draft202012;
 
 fn signature() -> StubOverloadSignature {
     StubOverloadSignature {
@@ -99,7 +100,7 @@ fn unknown_method_kind_is_outside_stub_wire_contract() {
         }))
         .unwrap();
     assert!(
-        !jsonschema::draft202012::new(
+        !draft202012::new(
             &serde_json::json!({"$defs": schema["$defs"], "$ref": "#/$defs/overload"})
         )
         .unwrap()

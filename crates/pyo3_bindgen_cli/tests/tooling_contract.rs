@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
+use std::env;
 use yaml_rust2::{Yaml, YamlLoader};
 
 #[cfg(unix)]
@@ -725,7 +726,7 @@ fn test_events(mode: &[&str], input: &str) -> (bool, String, String) {
     use std::io::Write as _;
     use std::process::Stdio;
 
-    let python = std::env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
+    let python = env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
     let mut child = Command::new(python)
         .arg("-I")
         .arg(workspace_root().join("scripts/test-events.py"))

@@ -5,15 +5,25 @@ use super::{
     CallableObjectProjection, Function, FunctionType, MethodType, Parameter, ParameterKind,
 };
 use crate::annotation::{
-    AnnotationFacts, AnnotationObservation, CallableKey, CallableKind, CallableObservations,
-    DefinitionOwner, ParameterBinding, ParameterObservation, UninspectedReason,
+    AnnotationFacts, AnnotationObservation, AsyncCallableFact, AsyncRole, CallableKey,
+    CallableKind, CallableObservations, CaptureMember, DefinitionOwner, OverloadObservation,
+    ParameterBinding, ParameterObservation, UninspectedReason,
+};
+use crate::live_overloads::LiveOverloads;
+use crate::overload::{
+    CallableOwner, OverloadEmissionGroup, OverloadEmissionSignature, OverloadSignature,
+    ResolvedOverloadGroup,
 };
 use crate::report::DomainDiagnostic;
+use crate::runtime_sentinels::StdlibModule;
+use crate::schema::{FunctionKindIr, ParameterIr, ParameterKindIr};
 use crate::syntax::{Ident, Path};
 use crate::typing::Type;
-use crate::{Config, Result};
+use crate::{Config, Result, lexical, live_operation, live_overloads, report, runtime_sentinels};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFunction, PyType};
+use std::result;
 
 #[must_use]
 pub(crate) fn literal_spelling_has_local_shadow(
@@ -23,7 +33,7 @@ pub(crate) fn literal_spelling_has_local_shadow(
     let mut chars = spelling.char_indices().peekable();
     let mut previous_non_whitespace = None;
     while let Some((index, character)) = chars.next() {
-        if let Some(end) = crate::lexical::quoted_span_end(spelling, index) {
+        if let Some(end) = lexical::quoted_span_end(spelling, index) {
             while chars.next_if(|(next_index, _)| *next_index < end).is_some() {}
             previous_non_whitespace = Some(character);
             continue;
@@ -60,7 +70,7 @@ pub(crate) fn literal_spelling_has_local_shadow(
 impl TryFrom<u8> for ParameterKind {
     type Error = crate::PyBindgenError;
 
-    fn try_from(kind: u8) -> std::result::Result<Self, Self::Error> {
+    fn try_from(kind: u8) -> result::Result<Self, Self::Error> {
         match kind {
             0 => Ok(Self::PositionalOnly),
             1 => Ok(Self::PositionalOrKeyword),
@@ -108,26 +118,16 @@ impl Function {
             } => Some("staticmethod"),
             _ => None,
         };
-        let classmethod_type = crate::runtime_sentinels::optional_attr(
-            py,
-            crate::runtime_sentinels::StdlibModule::Builtins,
-            "classmethod",
-        )?
-        .ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "snapshotted builtins has no classmethod type",
-            )
-        })?;
-        let staticmethod_type = crate::runtime_sentinels::optional_attr(
-            py,
-            crate::runtime_sentinels::StdlibModule::Builtins,
-            "staticmethod",
-        )?
-        .ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err(
-                "snapshotted builtins has no staticmethod type",
-            )
-        })?;
+        let classmethod_type =
+            runtime_sentinels::optional_attr(py, StdlibModule::Builtins, "classmethod")?
+                .ok_or_else(|| {
+                    PyRuntimeError::new_err("snapshotted builtins has no classmethod type")
+                })?;
+        let staticmethod_type =
+            runtime_sentinels::optional_attr(py, StdlibModule::Builtins, "staticmethod")?
+                .ok_or_else(|| {
+                    PyRuntimeError::new_err("snapshotted builtins has no staticmethod type")
+                })?;
         let declaration_type = declaration.get_type();
         if declaration_type.is(&classmethod_type) || declaration_type.is(&staticmethod_type) {
             if expected_descriptor.is_none_or(|expected| {
@@ -309,7 +309,7 @@ impl Function {
             }
         };
 
-        let inspect = crate::runtime_sentinels::inspect_module(py)?;
+        let inspect = runtime_sentinels::inspect_module(py)?;
         let signature_chain = Self::signature_annotation_chain(
             &inspect,
             function,
@@ -524,10 +524,10 @@ impl Function {
                                     )
                                 }
                             });
-                        facts.record_async_callable(crate::annotation::AsyncCallableFact {
+                        facts.record_async_callable(AsyncCallableFact {
                             source_path,
                             source_module,
-                            role: crate::annotation::AsyncRole::Callable,
+                            role: AsyncRole::Callable,
                             awaited_type,
                             observation,
                             source_spelling: spelling,
@@ -630,23 +630,17 @@ impl Function {
             && facts.overload_normalization()
             && facts.capture().is_some())
         .then(|| {
-            crate::runtime_sentinels::optional_attr(
-                py,
-                crate::runtime_sentinels::StdlibModule::Typing,
-                "get_overloads",
-            )
-            .map(|attribute| attribute.is_some())
+            runtime_sentinels::optional_attr(py, StdlibModule::Typing, "get_overloads")
+                .map(|attribute| attribute.is_some())
         })
         .transpose()?;
         let observed_overloads = (overload_inspection == OverloadInspection::Collect
             && facts.overload_normalization())
-        .then(|| crate::live_overloads::inspect(py, function));
-        if let Some(crate::live_overloads::LiveOverloads::Present(declarations)) =
-            observed_overloads.as_ref()
-        {
+        .then(|| live_overloads::inspect(py, function));
+        if let Some(LiveOverloads::Present(declarations)) = observed_overloads.as_ref() {
             let kind = match &parsed.typ {
-                FunctionType::Function => Some(crate::schema::FunctionKindIr::Function),
-                FunctionType::Closure => Some(crate::schema::FunctionKindIr::Closure),
+                FunctionType::Function => Some(FunctionKindIr::Function),
+                FunctionType::Closure => Some(FunctionKindIr::Closure),
                 FunctionType::Method { typ, .. } => {
                     use crate::schema::MethodKindIr;
                     let method_type = match typ {
@@ -658,23 +652,20 @@ impl Function {
                         MethodType::Unknown => MethodKindIr::Unknown,
                     };
                     (method_type != MethodKindIr::Unknown)
-                        .then_some(crate::schema::FunctionKindIr::Method { method_type })
+                        .then_some(FunctionKindIr::Method { method_type })
                 }
             };
             let owner = match &parsed.typ {
-                FunctionType::Method { class_path, .. } => {
-                    crate::overload::CallableOwner::Class(class_path.to_py())
-                }
+                FunctionType::Method { class_path, .. } => CallableOwner::Class(class_path.to_py()),
                 FunctionType::Function | FunctionType::Closure => {
                     let owner = parsed.name.parent().unwrap_or_default().to_py();
-                    crate::overload::CallableOwner::Module(owner)
+                    CallableOwner::Module(owner)
                 }
             };
             let callable_kind = parsed.annotation_kind();
             let method_kind = kind.as_ref().and_then(|kind| match kind {
-                crate::schema::FunctionKindIr::Method { method_type } => Some(*method_type),
-                crate::schema::FunctionKindIr::Function
-                | crate::schema::FunctionKindIr::Closure => None,
+                FunctionKindIr::Method { method_type } => Some(*method_type),
+                FunctionKindIr::Function | FunctionKindIr::Closure => None,
             });
             let mut signatures = Vec::with_capacity(declarations.len());
             let mut source_signatures = Vec::with_capacity(declarations.len());
@@ -684,7 +675,7 @@ impl Function {
                 let Some((declaration_callable, annotation_source)) =
                     Self::unwrap_overload_declaration(py, declaration, &parsed.typ, function)?
                 else {
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "overload_unconsumed",
                         parsed.name.to_py(),
@@ -718,7 +709,7 @@ impl Function {
                         ))
                     })?;
                 if !observations.signature_readable {
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "overload_unconsumed",
                         parsed.name.to_py(),
@@ -760,24 +751,16 @@ impl Function {
                             parsed_annotation,
                             &parameter.annotation,
                         );
-                        crate::schema::ParameterIr {
+                        ParameterIr {
                             name: parameter.python_name.clone(),
                             kind: match parameter.kind {
-                                ParameterKind::PositionalOnly => {
-                                    crate::schema::ParameterKindIr::PositionalOnly
-                                }
+                                ParameterKind::PositionalOnly => ParameterKindIr::PositionalOnly,
                                 ParameterKind::PositionalOrKeyword => {
-                                    crate::schema::ParameterKindIr::PositionalOrKeyword
+                                    ParameterKindIr::PositionalOrKeyword
                                 }
-                                ParameterKind::VarPositional => {
-                                    crate::schema::ParameterKindIr::VarPositional
-                                }
-                                ParameterKind::KeywordOnly => {
-                                    crate::schema::ParameterKindIr::KeywordOnly
-                                }
-                                ParameterKind::VarKeyword => {
-                                    crate::schema::ParameterKindIr::VarKeyword
-                                }
+                                ParameterKind::VarPositional => ParameterKindIr::VarPositional,
+                                ParameterKind::KeywordOnly => ParameterKindIr::KeywordOnly,
+                                ParameterKind::VarKeyword => ParameterKindIr::VarKeyword,
                             },
                             annotation: if let Some(annotation) = annotation {
                                 annotation
@@ -793,7 +776,7 @@ impl Function {
                     &signature.return_annotation,
                     &observations.return_annotation,
                 );
-                source_signatures.push(crate::overload::OverloadSignature {
+                source_signatures.push(OverloadSignature {
                     parameters,
                     return_type: if let Some(return_type) = return_type {
                         return_type
@@ -802,7 +785,7 @@ impl Function {
                         String::new()
                     },
                 });
-                signatures.push(crate::overload::OverloadEmissionSignature {
+                signatures.push(OverloadEmissionSignature {
                     ordinal: index + 1,
                     source: None,
                     function: signature,
@@ -819,7 +802,7 @@ impl Function {
                         observations,
                     );
                 }
-                facts.record_selection_overload_group(crate::overload::ResolvedOverloadGroup {
+                facts.record_selection_overload_group(ResolvedOverloadGroup {
                     path: parsed.name.to_py(),
                     owner,
                     kind: kind.clone(),
@@ -829,14 +812,14 @@ impl Function {
             }
             if signatures.len() == declarations.len() {
                 if let Some(kind) = kind {
-                    facts.record_overload_emission_group(crate::overload::OverloadEmissionGroup {
+                    facts.record_overload_emission_group(OverloadEmissionGroup {
                         path: parsed.name.to_py(),
                         owner: match &parsed.typ {
                             FunctionType::Method { class_path, .. } => {
-                                crate::overload::CallableOwner::Class(class_path.to_py())
+                                CallableOwner::Class(class_path.to_py())
                             }
                             FunctionType::Function | FunctionType::Closure => {
-                                crate::overload::CallableOwner::Module(
+                                CallableOwner::Module(
                                     parsed.name.parent().unwrap_or_default().to_py(),
                                 )
                             }
@@ -849,23 +832,15 @@ impl Function {
         }
         if overload_inspection == OverloadInspection::Collect {
             let capture_overloads = observed_overloads.as_ref().map(|observed| match observed {
-                crate::live_overloads::LiveOverloads::Unreadable => {
-                    crate::annotation::OverloadObservation::Unreadable
-                }
+                LiveOverloads::Unreadable => OverloadObservation::Unreadable,
                 _ if capture_has_stdlib_overload_api == Some(false) => {
-                    crate::annotation::OverloadObservation::Unavailable
+                    OverloadObservation::Unavailable
                 }
-                crate::live_overloads::LiveOverloads::Unavailable => {
-                    crate::annotation::OverloadObservation::Unavailable
-                }
-                crate::live_overloads::LiveOverloads::Empty => {
-                    crate::annotation::OverloadObservation::Empty
-                }
-                crate::live_overloads::LiveOverloads::Present(_) => {
-                    crate::annotation::OverloadObservation::Present
-                }
+                LiveOverloads::Unavailable => OverloadObservation::Unavailable,
+                LiveOverloads::Empty => OverloadObservation::Empty,
+                LiveOverloads::Present(_) => OverloadObservation::Present,
             });
-            crate::live_operation::observe_capture_callable_with_overloads(
+            live_operation::observe_capture_callable_with_overloads(
                 function,
                 &parsed.name,
                 match &parsed.typ {
@@ -874,7 +849,7 @@ impl Function {
                         DefinitionOwner::ClassDefinition
                     }
                 },
-                crate::annotation::CaptureMember::Callable,
+                CaptureMember::Callable,
                 capture_overloads,
                 facts,
             )?;

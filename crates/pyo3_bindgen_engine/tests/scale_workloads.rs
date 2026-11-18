@@ -9,7 +9,10 @@ use pyo3_bindgen_engine::{
     ClassIr, Codegen, GeneratedArtifact, GenerationBudget, GenerationReport, GenerationWork,
     PyBindgenError, ResourceKind, ResourcePhase, SchemaIr,
 };
+use std::env;
 use std::fmt::{self, Debug, Display};
+#[cfg(unix)]
+use std::mem::MaybeUninit;
 use std::process::Command;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -493,9 +496,8 @@ fn isolated_scale_child_rejects_invalid_invocation_without_work() {
             "unknown scale case",
         ),
     ] {
-        let mut command = Command::new(
-            std::env::current_exe().expect("scale test executable path must be available"),
-        );
+        let mut command =
+            Command::new(env::current_exe().expect("scale test executable path must be available"));
         command
             .args([
                 "--ignored",
@@ -557,7 +559,7 @@ fn isolated_scale_child_rejects_invalid_invocation_without_work() {
 
 #[cfg(unix)]
 fn peak_rss_bytes() -> u64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let mut usage = MaybeUninit::<libc::rusage>::uninit();
     assert_eq!(
         // SAFETY: `usage` points to writable storage for the `rusage` result, and
         // `RUSAGE_SELF` requests information about the current process.
@@ -604,13 +606,13 @@ fn peak_rss_bytes() -> u64 {
 #[test]
 #[ignore = "internal child; invoked by isolated_scale_resource_matrix"]
 fn isolated_scale_child() {
-    let role = std::env::var(CHILD_ROLE_ENV)
+    let role = env::var(CHILD_ROLE_ENV)
         .unwrap_or_else(|_| panic!("internal child requires {CHILD_ROLE_ENV}={CHILD_ROLE}"));
     assert_eq!(
         role, CHILD_ROLE,
         "internal child received an unexpected {CHILD_ROLE_ENV} value"
     );
-    let case_name = std::env::var(CHILD_ENV)
+    let case_name = env::var(CHILD_ENV)
         .unwrap_or_else(|_| panic!("internal child requires {CHILD_ENV}=<scale case>"));
     let case = parse_scale_case(&case_name);
     println!("{CHILD_WORK_MARKER}");
@@ -641,9 +643,8 @@ fn isolated_scale_child() {
 fn isolated_scale_resource_matrix() {
     const CHILD_TEST: &str = "isolated_scale_child";
     for case in ScaleCase::ALL {
-        let mut command = Command::new(
-            std::env::current_exe().expect("scale test executable path must be available"),
-        );
+        let mut command =
+            Command::new(env::current_exe().expect("scale test executable path must be available"));
         command
             .args(["--ignored", "--exact", CHILD_TEST, "--nocapture"])
             .env(CHILD_ROLE_ENV, CHILD_ROLE)

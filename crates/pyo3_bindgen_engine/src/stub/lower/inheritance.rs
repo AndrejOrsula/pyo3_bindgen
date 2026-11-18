@@ -3,7 +3,8 @@
 use super::super::{StubDiagnostic, StubDiagnostics, StubFailure, StubOverload, StubTargetProfile};
 use super::ClassFacts;
 use super::annotations::is_identifier_continue;
-use crate::{FunctionIr, FunctionKindIr, MethodKindIr, SchemaIr};
+use crate::hierarchy::{C3Error, C3Limits};
+use crate::{FunctionIr, FunctionKindIr, MethodKindIr, SchemaIr, hierarchy};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn materialize_inherited_special_methods(
@@ -191,17 +192,17 @@ fn resolve_inheritance(
     max_bytes: usize,
     diagnostics: &mut StubDiagnostics,
 ) -> Result<Option<BTreeMap<String, Vec<String>>>, StubFailure> {
-    match crate::hierarchy::c3_linearizations(
+    match hierarchy::c3_linearizations(
         direct_bases,
-        Some(crate::hierarchy::C3Limits {
+        Some(C3Limits {
             max_work: max_bytes,
             max_retained_bytes: max_bytes,
         }),
     ) {
         Ok(mros) => Ok(Some(mros)),
         Err(
-            error @ (crate::hierarchy::C3Error::WorkLimitExceeded { .. }
-            | crate::hierarchy::C3Error::RetainedBytesLimitExceeded { .. }),
+            error
+            @ (C3Error::WorkLimitExceeded { .. } | C3Error::RetainedBytesLimitExceeded { .. }),
         ) => Err(StubFailure::Limit(format!(
             "inherited class hierarchy exceeded its configured bound: {error:?}"
         ))),

@@ -20,6 +20,7 @@ pub(super) mod fixtures;
 mod model;
 mod projection;
 
+use crate::emission::EmissionPolicy;
 pub(crate) use model::{
     AcquisitionCompleteness, BuilderParameter, BuilderSurface, EnumAliasSurface, EnumSurface,
     EnumVariantSurface, ExportSurface, PropertySurface, PythonCallable, PythonParameter,
@@ -46,7 +47,7 @@ impl SemanticManifest {
         config: &Config,
         graph: &NormalizedGraph,
         enum_sources: &[EnumSourceFacts],
-        policy: &crate::emission::EmissionPolicy,
+        policy: &EmissionPolicy,
         budget: &BudgetTracker,
     ) -> crate::Result<Self> {
         projection::from_selected(

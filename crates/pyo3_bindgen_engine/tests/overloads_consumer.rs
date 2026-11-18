@@ -7,8 +7,8 @@ use quote::ToTokens;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -568,8 +568,7 @@ fn external_overloads_compile_and_execute_through_generated_bindings() {
             ),
         )
         .expect("write the external-overloads consumer manifest");
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())

@@ -2,8 +2,8 @@
 #![cfg(feature = "stubs")]
 
 use pyo3_bindgen_engine::{Codegen, StubFailure, StubOptions, StubTargetProfile};
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -146,7 +146,7 @@ fn generated_attribute_accessors_work_with_a_runtime_class() -> PyResult<()> {
             ),
         )
         .unwrap();
-        let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
         command
             .args([
                 "test",

@@ -1,8 +1,8 @@
 //! Strict, Python-free reader for `pyo3_bindgen.async` metadata.
 
-use crate::{ClassIr, SchemaIr};
-use serde::Serialize;
+use crate::{ClassIr, SchemaIr, raw_json_number, schema_identity};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Serialize, de};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -74,7 +74,7 @@ pub(crate) fn parse_extension(
         return Err(AsyncMetadataError::TooManyBytes);
     }
     check_json_depth(raw)?;
-    let normalized = crate::raw_json_number::normalize_integral_numbers(raw);
+    let normalized = raw_json_number::normalize_integral_numbers(raw);
     let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
     let root = JsonSeed {
         depth: 0,
@@ -305,7 +305,7 @@ fn parent_path(path: &str) -> Option<&str> {
 }
 
 fn schema_identity(schema: &SchemaIr) -> Result<(u64, String), AsyncMetadataError> {
-    crate::schema_identity::serialized_schema_identity(schema, "schema length overflow")
+    schema_identity::serialized_schema_identity(schema, "schema length overflow")
         .map_err(|_| AsyncMetadataError::InvalidSchema)
 }
 
@@ -336,7 +336,7 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
 
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
         if self.depth > MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("async JSON depth limit"));
+            return Err(de::Error::custom("async JSON depth limit"));
         }
         deserializer.deserialize_any(JsonVisitor {
             depth: self.depth,
@@ -357,23 +357,23 @@ impl<'de> Visitor<'de> for JsonVisitor {
         formatter.write_str("bounded duplicate-free JSON")
     }
 
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Json, E> {
+    fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
         Ok(Json::Null)
     }
 
-    fn visit_none<E: serde::de::Error>(self) -> Result<Json, E> {
+    fn visit_none<E: de::Error>(self) -> Result<Json, E> {
         Ok(Json::Null)
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Json, E> {
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Json, E> {
         Ok(Json::Bool)
     }
 
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Json, E> {
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Json, E> {
         Ok(Json::Unsigned(value))
     }
 
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Json, E> {
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Json, E> {
         if value < 0 {
             Err(E::custom("negative async metadata integer"))
         } else {
@@ -381,18 +381,18 @@ impl<'de> Visitor<'de> for JsonVisitor {
         }
     }
 
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Json, E> {
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Json, E> {
         Err(E::custom("non-integer async metadata number"))
     }
 
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Json, E> {
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Json, E> {
         if value.len() > MAX_PATH_BYTES {
             return Err(E::custom("async string byte limit"));
         }
         Ok(Json::String(value.to_owned()))
     }
 
-    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Json, E> {
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Json, E> {
         if value.len() > MAX_PATH_BYTES {
             return Err(E::custom("async string byte limit"));
         }
@@ -407,7 +407,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
             callable_array: false,
         })? {
             if values.len() == limit {
-                return Err(serde::de::Error::custom(if self.callable_array {
+                return Err(de::Error::custom(if self.callable_array {
                     "async record limit"
                 } else {
                     "async array limit"
@@ -422,14 +422,14 @@ impl<'de> Visitor<'de> for JsonVisitor {
         let mut values = BTreeMap::new();
         while let Some(key) = map.next_key_seed(JsonKeySeed)? {
             if values.len() == 32 {
-                return Err(serde::de::Error::custom("async object field limit"));
+                return Err(de::Error::custom("async object field limit"));
             }
             let value = map.next_value_seed(JsonSeed {
                 depth: self.depth + 1,
                 callable_array: key == "callables",
             })?;
             if values.insert(key, value).is_some() {
-                return Err(serde::de::Error::custom("duplicate async metadata key"));
+                return Err(de::Error::custom("duplicate async metadata key"));
             }
         }
         Ok(Json::Object(values))
@@ -450,14 +450,14 @@ impl<'de> DeserializeSeed<'de> for JsonKeySeed {
                 formatter.write_str("bounded async metadata object key")
             }
 
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
                 if value.len() > MAX_PATH_BYTES {
                     return Err(E::custom("async key byte limit"));
                 }
                 Ok(value.to_owned())
             }
 
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> {
+            fn visit_string<E: de::Error>(self, value: String) -> Result<String, E> {
                 if value.len() > MAX_PATH_BYTES {
                     return Err(E::custom("async key byte limit"));
                 }

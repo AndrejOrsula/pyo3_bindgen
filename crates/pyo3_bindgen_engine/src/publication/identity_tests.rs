@@ -4,26 +4,31 @@ use super::identity::*;
 use super::locking::*;
 #[cfg(windows)]
 use std::io;
+#[cfg(windows)]
+use std::iter;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::ptr;
 use std::sync::atomic::Ordering;
+use std::{env, fs, process};
 
 fn artifact_test_directory(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = env::temp_dir().join(format!(
         "pyo3_bindgen_{name}_{}_{}",
-        std::process::id(),
+        process::id(),
         LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
     // Publication reports the resolved path, so the expected paths derived from this directory
     // must be resolved too. On macOS `env::temp_dir()` sits under `/var`, a symlink to
     // `/private/var`, which otherwise makes every delivery-path assertion fail there alone.
-    std::fs::canonicalize(&directory).unwrap_or(directory)
+    fs::canonicalize(&directory).unwrap_or(directory)
 }
 
 #[cfg(not(windows))]
 fn replace_existing_test_file(staged: &Path, destination: &Path) {
-    std::fs::rename(staged, destination).unwrap();
+    fs::rename(staged, destination).unwrap();
 }
 
 #[cfg(windows)]
@@ -34,7 +39,7 @@ fn replace_existing_test_file(staged: &Path, destination: &Path) {
     let wide_path = |path: &Path| {
         path.as_os_str()
             .encode_wide()
-            .chain(std::iter::once(0))
+            .chain(iter::once(0))
             .collect::<Vec<_>>()
     };
     let staged = wide_path(staged);
@@ -45,10 +50,10 @@ fn replace_existing_test_file(staged: &Path, destination: &Path) {
             ReplaceFileW(
                 destination.as_ptr(),
                 staged.as_ptr(),
-                std::ptr::null(),
+                ptr::null(),
                 0,
-                std::ptr::null(),
-                std::ptr::null(),
+                ptr::null(),
+                ptr::null(),
             )
         },
         0,
@@ -62,12 +67,12 @@ fn ir_snapshot_rejects_atomic_same_path_file_replacement() {
     let directory = artifact_test_directory("ir_atomic_replacement");
     let ir_path = directory.join("schema.json");
     let replacement = directory.join("replacement.json");
-    std::fs::write(&ir_path, "original").unwrap();
-    std::fs::write(&replacement, "replacement").unwrap();
+    fs::write(&ir_path, "original").unwrap();
+    fs::write(&replacement, "replacement").unwrap();
     let snapshot = ArtifactPath::snapshot(ArtifactPathKind::Ir, &ir_path, &directory).unwrap();
 
     replace_existing_test_file(&replacement, &ir_path);
-    assert_eq!(std::fs::read_to_string(&ir_path).unwrap(), "replacement");
+    assert_eq!(fs::read_to_string(&ir_path).unwrap(), "replacement");
 
     let error = snapshot
         .revalidate()
@@ -76,7 +81,7 @@ fn ir_snapshot_rejects_atomic_same_path_file_replacement() {
         error.contains("changed identity during generation"),
         "unexpected error: {error}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -86,7 +91,7 @@ fn ir_snapshot_rejects_file_created_after_missing_snapshot() {
     let snapshot = ArtifactPath::snapshot(ArtifactPathKind::Ir, &ir_path, &directory).unwrap();
     assert!(!snapshot.was_present_at_snapshot());
 
-    std::fs::write(&ir_path, "{}").unwrap();
+    fs::write(&ir_path, "{}").unwrap();
     let error = snapshot
         .revalidate()
         .expect_err("an IR missing at snapshot must not be accepted if it appears later");
@@ -94,7 +99,7 @@ fn ir_snapshot_rejects_file_created_after_missing_snapshot() {
         error.contains("changed identity during generation"),
         "unexpected error: {error}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -225,7 +230,7 @@ fn windows_artifact_path_rejects_non_filesystem_namespaces() {
 #[test]
 fn ir_snapshot_rejects_non_filesystem_namespace_before_lookup() {
     let requested = Path::new(r"\\.\NUL");
-    let invocation_directory = std::env::current_dir().unwrap();
+    let invocation_directory = env::current_dir().unwrap();
     let error = ArtifactPath::snapshot(ArtifactPathKind::Ir, requested, &invocation_directory)
         .expect_err("the device namespace must be rejected");
 
@@ -405,13 +410,13 @@ fn windows_file_identity_preserves_the_full_128_bit_file_id() {
 fn windows_full_path_lexically_collapses_parent_components() {
     let directory = artifact_test_directory("windows_full_path_parent");
     let nested = directory.join("nested");
-    std::fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&nested).unwrap();
 
     let normalized =
         windows_lexically_normalized_absolute_path(&nested.join("..").join("bindings.rs")).unwrap();
     assert_eq!(normalized, directory.join("bindings.rs"));
 
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[cfg(windows)]
@@ -422,11 +427,11 @@ fn windows_artifact_identity_folds_parent_before_following_reparse_points() {
     let directory = artifact_test_directory("windows_reparse_parent_identity");
     let work = directory.join("work");
     let deep = directory.join("target").join("deep");
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::create_dir_all(&deep).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&deep).unwrap();
     let link = work.join("link");
     if let Err(error) = symlink_dir(&deep, &link) {
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
         if error.kind() == io::ErrorKind::PermissionDenied {
             return;
         }
@@ -440,7 +445,7 @@ fn windows_artifact_identity_folds_parent_before_following_reparse_points() {
         "ordinary Win32 `..` must be consumed before the reparse point is traversed"
     );
 
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -455,10 +460,10 @@ fn ir_snapshot_rejects_directories_and_revalidation_rechecks_file_type() {
         "unexpected error: {directory_error}"
     );
 
-    std::fs::write(&ir_path, "{}").unwrap();
+    fs::write(&ir_path, "{}").unwrap();
     let snapshot = ArtifactPath::snapshot(ArtifactPathKind::Ir, &ir_path, &directory).unwrap();
-    std::fs::remove_file(&ir_path).unwrap();
-    std::fs::create_dir(&ir_path).unwrap();
+    fs::remove_file(&ir_path).unwrap();
+    fs::create_dir(&ir_path).unwrap();
 
     let revalidation_error = snapshot
         .revalidate()
@@ -467,7 +472,7 @@ fn ir_snapshot_rejects_directories_and_revalidation_rechecks_file_type() {
         revalidation_error.contains("does not resolve to a regular file"),
         "unexpected error: {revalidation_error}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[cfg(unix)]
@@ -481,7 +486,7 @@ fn ir_snapshot_allows_file_symlinks_but_rejects_fifos_without_opening() {
     let target = directory.join("schema.json");
     let alias = directory.join("schema-alias.json");
     let fifo = directory.join("schema.fifo");
-    std::fs::write(&target, "{}").unwrap();
+    fs::write(&target, "{}").unwrap();
     symlink(&target, &alias).unwrap();
 
     let snapshot = ArtifactPath::snapshot(ArtifactPathKind::Ir, &alias, &directory).unwrap();
@@ -497,7 +502,7 @@ fn ir_snapshot_allows_file_symlinks_but_rejects_fifos_without_opening() {
         error.contains("does not resolve to a regular file"),
         "unexpected error: {error}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[cfg(unix)]
@@ -510,17 +515,17 @@ fn ir_revalidation_rejects_invalid_raw_traversal_with_unchanged_canonical_identi
     let target = directory.join("target");
     let deep = target.join("deep");
     let link = request.join("link");
-    std::fs::create_dir_all(&request).unwrap();
-    std::fs::create_dir_all(&deep).unwrap();
-    std::fs::write(target.join("file"), "not a directory").unwrap();
-    std::fs::write(target.join("schema.json"), "{}").unwrap();
+    fs::create_dir_all(&request).unwrap();
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(target.join("file"), "not a directory").unwrap();
+    fs::write(target.join("schema.json"), "{}").unwrap();
     symlink(&deep, &link).unwrap();
 
     let requested_ir = link.join("..").join("schema.json");
     let snapshot = ArtifactPath::snapshot(ArtifactPathKind::Ir, &requested_ir, &directory).unwrap();
     let original_identity = snapshot.resolved().to_owned();
 
-    std::fs::remove_file(&link).unwrap();
+    fs::remove_file(&link).unwrap();
     symlink(target.join("file"), &link).unwrap();
     assert_eq!(
         artifact_identity_path(&requested_ir).unwrap(),
@@ -535,7 +540,7 @@ fn ir_revalidation_rejects_invalid_raw_traversal_with_unchanged_canonical_identi
         error.contains("Failed to inspect --ir path"),
         "unexpected error: {error}"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -549,16 +554,16 @@ fn artifact_lock_filename_is_portable() {
 #[cfg(any(unix, windows))]
 #[test]
 fn artifact_lock_keys_share_existing_file_identity_across_hardlinks() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = env::temp_dir().join(format!(
         "pyo3_bindgen_hardlink_lock_test_{}_{}",
-        std::process::id(),
+        process::id(),
         LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    std::fs::create_dir_all(&directory).unwrap();
+    fs::create_dir_all(&directory).unwrap();
     let first = directory.join("first.rs");
     let second = directory.join("second.rs");
-    std::fs::write(&first, "same inode").unwrap();
-    std::fs::hard_link(&first, &second).unwrap();
+    fs::write(&first, "same inode").unwrap();
+    fs::hard_link(&first, &second).unwrap();
     let first = ArtifactPath::snapshot(ArtifactPathKind::Output, &first, &directory).unwrap();
     let second = ArtifactPath::snapshot(ArtifactPathKind::Output, &second, &directory).unwrap();
 
@@ -570,7 +575,7 @@ fn artifact_lock_keys_share_existing_file_identity_across_hardlinks() {
             .any(|first| second_keys.iter().any(|second| first == second)),
         "hardlink aliases must share at least one cross-process lock key"
     );
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -594,23 +599,20 @@ fn unix_artifact_identity_conservatively_folds_case_and_unicode_normalization() 
 fn artifact_lock_refuses_symlink_files() {
     use std::os::unix::fs::symlink;
 
-    let directory = std::env::temp_dir().join(format!(
+    let directory = env::temp_dir().join(format!(
         "pyo3_bindgen_lock_symlink_test_{}_{}",
-        std::process::id(),
+        process::id(),
         LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    std::fs::create_dir_all(&directory).unwrap();
+    fs::create_dir_all(&directory).unwrap();
     let target = directory.join("target");
     let lock = directory.join("lock");
-    std::fs::write(&target, "must stay unchanged").unwrap();
+    fs::write(&target, "must stay unchanged").unwrap();
     symlink(&target, &lock).unwrap();
 
     assert!(open_artifact_lock(&lock).is_err());
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "must stay unchanged",
-    );
-    let _ = std::fs::remove_dir_all(directory);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "must stay unchanged",);
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[cfg(windows)]
@@ -618,17 +620,17 @@ fn artifact_lock_refuses_symlink_files() {
 fn artifact_lock_refuses_windows_reparse_points() {
     use std::os::windows::fs::symlink_file;
 
-    let directory = std::env::temp_dir().join(format!(
+    let directory = env::temp_dir().join(format!(
         "pyo3_bindgen_lock_symlink_test_{}_{}",
-        std::process::id(),
+        process::id(),
         LOCK_OWNER_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    std::fs::create_dir_all(&directory).unwrap();
+    fs::create_dir_all(&directory).unwrap();
     let target = directory.join("target");
     let lock = directory.join("lock");
-    std::fs::write(&target, "must stay unchanged").unwrap();
+    fs::write(&target, "must stay unchanged").unwrap();
     if let Err(error) = symlink_file(&target, &lock) {
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
         if error.kind() == io::ErrorKind::PermissionDenied {
             return;
         }
@@ -636,9 +638,6 @@ fn artifact_lock_refuses_windows_reparse_points() {
     }
 
     assert!(open_artifact_lock(&lock).is_err());
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "must stay unchanged",
-    );
-    let _ = std::fs::remove_dir_all(directory);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "must stay unchanged",);
+    let _ = fs::remove_dir_all(directory);
 }

@@ -2,9 +2,13 @@
 
 use super::{ReferencedTypes, SelectionOptions};
 use crate::resource::meter_trace;
-use crate::{Codegen, Config, GenerationBudget, GenerationOptions, SchemaIr};
+use crate::syntax::{class, selected};
+use crate::{Codegen, Config, GenerationBudget, GenerationOptions, SchemaIr, emission};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::Path;
+use std::{env, fs};
 
 const CHAIN: &str = include_str!("../../tests/fixtures/selection/chain.json");
 const RETENTION: &str = include_str!("../../tests/fixtures/selection/retention.json");
@@ -228,15 +232,15 @@ fn transcript(case: &Case, sweep: Sweep) -> String {
 fn chain_fixpoint_renders_each_retained_class_once() {
     let case = cases().swap_remove(0);
     assert_eq!(case.name, "chain-Include-plain");
-    crate::emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
-    crate::syntax::class::CLASS_RENDERS.with(|renders| renders.set(0));
+    emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
+    class::CLASS_RENDERS.with(|renders| renders.set(0));
     let (outcome, _) = run(&case, GenerationBudget::default());
     assert!(outcome.starts_with("ok\n"), "{outcome}");
     for class in ["Base", "C1", "C2", "C3"] {
         assert!(outcome.contains(&format!("pub struct {class} ")), "{class}");
     }
-    let rounds = crate::emission::SELECTED_ROUNDS.with(std::cell::Cell::get);
-    let renders = crate::syntax::class::CLASS_RENDERS.with(std::cell::Cell::get);
+    let rounds = emission::SELECTED_ROUNDS.with(Cell::get);
+    let renders = class::CLASS_RENDERS.with(Cell::get);
     assert_eq!(
         (rounds, renders),
         (4, 4),
@@ -252,7 +256,7 @@ fn literal_union_helper_survives_later_selection_round() {
         .into_iter()
         .find(|case| case.name == "literal-helpers")
         .unwrap();
-    crate::emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
+    emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
     let (outcome, _) = run(&case, GenerationBudget::default());
     assert!(outcome.starts_with("ok\n"), "{outcome}");
     assert!(outcome.contains("pub struct Kind "), "{outcome}");
@@ -263,7 +267,7 @@ fn literal_union_helper_survives_later_selection_round() {
     );
     assert!(outcome.contains("FromPyObject"), "{outcome}");
     assert!(outcome.contains("IntoPyObject"), "{outcome}");
-    let rounds = crate::emission::SELECTED_ROUNDS.with(std::cell::Cell::get);
+    let rounds = emission::SELECTED_ROUNDS.with(Cell::get);
     assert!(
         rounds >= 2,
         "fixture must exercise multiple rounds; got {rounds}"
@@ -286,10 +290,10 @@ fn literal_union_refresh_keeps_cache_hit_metering() {
         ..enabled
     };
     let charges = |case: &Case| {
-        crate::emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
+        emission::SELECTED_ROUNDS.with(|rounds| rounds.set(0));
         let (outcome, trace) = run(case, GenerationBudget::default());
         assert!(outcome.starts_with("ok\n"), "{outcome}");
-        let rounds = crate::emission::SELECTED_ROUNDS.with(std::cell::Cell::get);
+        let rounds = emission::SELECTED_ROUNDS.with(Cell::get);
         assert!(rounds >= 3, "fixture must run three rounds; got {rounds}");
         trace
             .iter()
@@ -313,14 +317,14 @@ fn class_render_reuse_preserves_outcomes_and_budget_interactions() {
     };
     let mut reused = 0;
     for case in cases() {
-        crate::syntax::class::CLASS_RENDERS.with(|renders| renders.set(0));
+        class::CLASS_RENDERS.with(|renders| renders.set(0));
         let memoized = transcript(&case, sweep);
-        let memoized_renders = crate::syntax::class::CLASS_RENDERS.with(std::cell::Cell::get);
-        crate::syntax::selected::CLASS_RENDER_MEMO.with(|memo| memo.set(false));
-        crate::syntax::class::CLASS_RENDERS.with(|renders| renders.set(0));
+        let memoized_renders = class::CLASS_RENDERS.with(Cell::get);
+        selected::CLASS_RENDER_MEMO.with(|memo| memo.set(false));
+        class::CLASS_RENDERS.with(|renders| renders.set(0));
         let rendered = transcript(&case, sweep);
-        let all_renders = crate::syntax::class::CLASS_RENDERS.with(std::cell::Cell::get);
-        crate::syntax::selected::CLASS_RENDER_MEMO.with(|memo| memo.set(true));
+        let all_renders = class::CLASS_RENDERS.with(Cell::get);
+        selected::CLASS_RENDER_MEMO.with(|memo| memo.set(true));
         assert!(
             memoized.contains("\nbudget.check ModelNodes Emission "),
             "{}",
@@ -338,15 +342,15 @@ fn class_render_reuse_preserves_outcomes_and_budget_interactions() {
 #[test]
 #[ignore = "records evidence transcripts into PYO3_BINDGEN_SEL4_TRACE_DIR"]
 fn selected_budget_transcripts_can_be_recorded() {
-    let directory = std::env::var_os("PYO3_BINDGEN_SEL4_TRACE_DIR")
+    let directory = env::var_os("PYO3_BINDGEN_SEL4_TRACE_DIR")
         .expect("PYO3_BINDGEN_SEL4_TRACE_DIR names the transcript directory");
     for case in cases() {
         let sweep = Sweep {
             exhaustive: case.name.starts_with("chain-"),
             ..RECORDED
         };
-        std::fs::write(
-            std::path::Path::new(&directory).join(format!("{}.txt", case.name)),
+        fs::write(
+            Path::new(&directory).join(format!("{}.txt", case.name)),
             transcript(&case, sweep),
         )
         .unwrap();

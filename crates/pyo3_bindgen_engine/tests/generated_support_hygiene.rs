@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
-use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -197,8 +197,7 @@ fn closed_flag_mirrors_survive_local_primitive_collisions_in_both_editions() {
         ))
         .unwrap();
         write_flag_collision_consumer(consumer.path(), edition, &bindings);
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["test", "--offline", "--message-format=json"])
             .args(["--", "--nocapture"])
@@ -282,8 +281,7 @@ fn typed_numpy_scalar_survives_local_primitive_collision() {
             ),
         )
         .unwrap();
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["check", "--offline", "--message-format=json"])
             .current_dir(consumer.path())
@@ -324,8 +322,7 @@ fn optional_support_helpers_survive_user_item_collisions_in_both_editions() {
         ))
         .unwrap();
         write_consumer(consumer.path(), edition, &bindings);
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["check", "--offline", "--message-format=json"])
             .current_dir(consumer.path())

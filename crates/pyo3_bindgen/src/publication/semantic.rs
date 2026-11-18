@@ -8,7 +8,7 @@ use super::{
 use crate::selection::SelectionOutput;
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A command request extended with a required semantic-file destination.
 #[derive(Debug)]
@@ -256,11 +256,7 @@ impl SemanticSession {
     }
     /// Copy the frozen semantic manifest path.
     pub fn semantic_path(&self) -> Option<PathBuf> {
-        self.base
-            .inner
-            .targets()
-            .semantic()
-            .map(std::path::Path::to_owned)
+        self.base.inner.targets().semantic().map(Path::to_owned)
     }
     /// Revalidate all captured artifact identities.
     ///
@@ -289,11 +285,7 @@ impl SemanticSession {
 
     /// Copy the frozen analysis sidecar path.
     pub fn analysis_path(&self) -> Option<PathBuf> {
-        self.base
-            .inner
-            .targets()
-            .analysis()
-            .map(std::path::Path::to_owned)
+        self.base.inner.targets().analysis().map(Path::to_owned)
     }
 
     fn begin(

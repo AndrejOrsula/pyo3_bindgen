@@ -1,6 +1,8 @@
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fmt::{Display, Formatter, Write};
 use std::hash::Hasher;
 use std::path::Path;
 
@@ -367,8 +369,8 @@ impl From<DiagnosticCode> for String {
     }
 }
 
-impl std::fmt::Display for DiagnosticCode {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for DiagnosticCode {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
@@ -542,7 +544,7 @@ impl OutputMetadata {
     pub(crate) fn from_display(
         kind: impl Into<String>,
         path: Option<String>,
-        value: &impl std::fmt::Display,
+        value: &impl Display,
     ) -> Self {
         let (hash, bytes) = stable_hash_display(value);
         Self {
@@ -714,15 +716,15 @@ pub fn stable_hash(input: impl AsRef<[u8]>) -> String {
 /// reads none of them regardless -- it writes tokens straight through. The equivalence is
 /// pinned against a silent upstream rendering change by
 /// `token_stream_output_hash_matches_materialized_rendering` in `tests/bindgen.rs`.
-fn stable_hash_display(value: &impl std::fmt::Display) -> (String, usize) {
+fn stable_hash_display(value: &impl Display) -> (String, usize) {
     /// A `fmt::Write` sink that hashes and counts, but never stores.
     struct Sink {
         hasher: StableFnv1a64,
         len: usize,
     }
 
-    impl std::fmt::Write for Sink {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+    impl Write for Sink {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
             self.hasher.write(s.as_bytes());
             self.len += s.len();
             Ok(())
@@ -736,7 +738,7 @@ fn stable_hash_display(value: &impl std::fmt::Display) -> (String, usize) {
     // `Sink::write_str` is infallible, so the only way this can fail is a `Display` impl
     // that returns `Err` on its own -- in which case the caller would have observed a
     // panic from `to_string()` instead. Nothing in this crate's hashed values does so.
-    let _ = std::fmt::Write::write_fmt(&mut sink, format_args!("{value}"));
+    let _ = Write::write_fmt(&mut sink, format_args!("{value}"));
     (format!("fnv1a64:{:016x}", sink.hasher.finish()), sink.len)
 }
 

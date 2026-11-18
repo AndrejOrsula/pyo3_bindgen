@@ -1,6 +1,6 @@
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -130,7 +130,7 @@ fn generated_bindings_execute_with_the_inherited_property() -> PyResult<()> {{
     )
     .expect("inheritance consumer manifest should be written");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet", "--", "--nocapture"])
         .current_dir(consumer.path())

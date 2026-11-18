@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyo3_bindgen_engine::{StubFailure, StubLimits, StubOptions, StubTargetProfile};
 use serde_json::Value;
+use std::io::ErrorKind;
+use std::{env, process};
 
 static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -17,13 +19,11 @@ impl OwnedTempDir {
     fn new() -> Self {
         for _ in 0..1000 {
             let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pyo3-bindgen-stub-metadata-{}-{id}",
-                std::process::id()
-            ));
+            let path =
+                env::temp_dir().join(format!("pyo3-bindgen-stub-metadata-{}-{id}", process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("could not create test directory: {error}"),
             }
         }

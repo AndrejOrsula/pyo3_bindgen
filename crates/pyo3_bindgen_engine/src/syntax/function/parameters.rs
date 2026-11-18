@@ -2,8 +2,10 @@
 //! allocation.
 
 use super::{Function, FunctionType, MethodType, Parameter, ParameterKind, param_binding_suffix};
+use crate::report;
 use crate::report::DomainDiagnostic;
-use crate::syntax::{Ident, ImportModeView, Path};
+use crate::syntax::naming::{NameAllocator, SymbolKind};
+use crate::syntax::{Ident, ImportModeView, Path, naming};
 use crate::typing::Type;
 
 impl Function {
@@ -121,7 +123,7 @@ impl Function {
                     ]
                     .contains(&parameters[0].kind)
                 {
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "function_self_parameter_renamed",
                         name.to_py(),
@@ -155,7 +157,7 @@ impl Function {
         {
             if parameters.is_empty() {
                 let class_path = class_path.clone();
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "method_static_fallback",
                     name.to_py(),
@@ -198,7 +200,7 @@ impl Function {
             .iter()
             .any(|param| param.name.as_rs() == "r#self")
         {
-            crate::report::warn(
+            report::warn(
                 diagnostics,
                 "method_self_parameters_replaced",
                 name.to_py(),
@@ -254,14 +256,13 @@ impl Function {
             // Append to the `r#`-STRIPPED suffix, never to `as_rs()`: `r#self` + `_`
             // would yield `r#self_`, a raw spelling of a non-keyword, which is a
             // different identifier again and merely relocates the collision.
-            while !canonical_bindings.insert(crate::syntax::naming::canonical_rust_name(&format!(
-                "p_{candidate}"
-            ))) {
+            while !canonical_bindings.insert(naming::canonical_rust_name(&format!("p_{candidate}")))
+            {
                 candidate.push('_');
                 renamed = true;
             }
             if renamed {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "function_parameter_binding_collision",
                     name.to_py(),
@@ -285,7 +286,7 @@ impl Function {
     /// Builder planning and real emission share this exact routine.
     pub(crate) fn allocate_names(
         &self,
-        name_allocator: &mut crate::syntax::naming::NameAllocator,
+        name_allocator: &mut NameAllocator,
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportModeView<'_>,
     ) -> Option<(syn::Ident, syn::Ident)> {
@@ -295,7 +296,7 @@ impl Function {
     #[must_use]
     pub(crate) fn allocate_names_with_override(
         &self,
-        name_allocator: &mut crate::syntax::naming::NameAllocator,
+        name_allocator: &mut NameAllocator,
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportModeView<'_>,
         rust_name_override: Option<&syn::Ident>,
@@ -306,14 +307,12 @@ impl Function {
         }
         let function_ident: syn::Ident = {
             let name = self.name.name();
-            if let Some(ident) =
-                crate::syntax::naming::rust_ident(name, crate::syntax::naming::SymbolKind::Function)
-            {
+            if let Some(ident) = naming::rust_ident(name, SymbolKind::Function) {
                 if matches!(self.typ, FunctionType::Function | FunctionType::Closure)
                     && name_allocator.is_generated(name)
                 {
                     let aliased_ident = name_allocator.allocate(&format!("py_{}", name.as_py()));
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "function_generated_name_renamed",
                         self.name.to_py(),
@@ -324,12 +323,12 @@ impl Function {
                     );
                     aliased_ident
                 } else if matches!(self.typ, FunctionType::Method { .. })
-                    && (crate::syntax::naming::conflicts_with_inherent_class_method(name)
+                    && (naming::conflicts_with_inherent_class_method(name)
                         || (import_mode.uses_dedup_model()
-                            && crate::syntax::naming::conflicts_with_root_trait_method(name)))
+                            && naming::conflicts_with_root_trait_method(name)))
                 {
                     let aliased_ident = name_allocator.allocate(&format!("py_{}", name.as_py()));
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "method_inherent_name_renamed",
                         self.name.to_py(),
@@ -341,7 +340,7 @@ impl Function {
                     aliased_ident
                 } else {
                     if TryInto::<syn::Ident>::try_into(name).is_err() {
-                        crate::report::warn(
+                        report::warn(
                             diagnostics,
                             "function_invalid_ident_renamed",
                             self.name.to_py(),
@@ -358,7 +357,7 @@ impl Function {
                     ident
                 }
             } else {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "function_invalid_ident_skipped",
                     self.name.to_py(),

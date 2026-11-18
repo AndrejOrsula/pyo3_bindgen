@@ -3,6 +3,7 @@ use crate::enum_metadata::{
     EnumFamily, EnumMember, EnumStorage, EnumValue, EnumValueEntry, MetadataSupport,
 };
 use serde_json::json;
+use std::slice;
 
 fn project_fixture(
     ir: &ModuleIr,
@@ -14,7 +15,7 @@ fn project_fixture(
     let module = Module::from_ir_in_schema(
         &cfg,
         ir,
-        &IrSchemaAnnotations::new(std::slice::from_ref(ir)),
+        &IrSchemaAnnotations::new(slice::from_ref(ir)),
         &mut facts,
     )?;
     let budget = BudgetTracker::new(crate::GenerationBudget {
@@ -81,7 +82,7 @@ fn retained_definitions_and_references_enforce_projection_node_limits() {
             .expect("complete IR fits the exact projection budget");
         assert_eq!(
             projected.schema.modules.as_slice(),
-            std::slice::from_ref(&ir),
+            slice::from_ref(&ir),
             "{case}"
         );
         assert_eq!(projected.losses, [], "{case}");

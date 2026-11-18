@@ -1,10 +1,15 @@
 #![allow(clippy::unwrap_used)]
-use pyo3::types::PyAnyMethods;
+use pyo3::types::{PyAnyMethods, PyModule};
 use pyo3_bindgen_engine::{
     BindingSource, Codegen, Config, LiveModules, ModuleIr, PyBindgenResult, SchemaIr,
 };
 use std::cell::Cell;
+use std::ffi::CString;
+use std::io;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex};
+use tracing::subscriber;
 
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
@@ -74,14 +79,14 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
 #[test]
 fn generic_source_acquire_span_records_stable_adapter_kind_not_rust_type_name() {
     #[derive(Clone)]
-    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct Captured(Arc<Mutex<Vec<u8>>>);
 
-    impl std::io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(bytes);
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -95,7 +100,7 @@ fn generic_source_acquire_span_records_stable_adapter_kind_not_rust_type_name() 
     }
 
     let _fixture = python_fixture::isolate();
-    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bytes = Arc::new(Mutex::new(Vec::new()));
     let writer = Captured(bytes.clone());
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
@@ -104,7 +109,7 @@ fn generic_source_acquire_span_records_stable_adapter_kind_not_rust_type_name() 
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    subscriber::with_default(subscriber, || {
         Codegen::default()
             .source(TypeNameSentinelAdapter(SchemaIr {
                 modules: vec![empty_module("adapter_kind_trace")],
@@ -311,7 +316,7 @@ fn malformed_live_module_name_is_an_error_instead_of_a_panic() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
-            let module = pyo3::types::PyModule::new(py, "malformed_name").unwrap();
+            let module = PyModule::new(py, "malformed_name").unwrap();
             module.setattr("__name__", py.None()).unwrap();
             Codegen::default().module(&module)
         })
@@ -355,7 +360,7 @@ fn missing_parent_package_is_a_generation_error_instead_of_a_panic() {
     pyo3::Python::initialize();
     let codegen = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
-        let module = pyo3::types::PyModule::new(py, "pyo3_bindgen_missing_parent.child").unwrap();
+        let module = PyModule::new(py, "pyo3_bindgen_missing_parent.child").unwrap();
         Codegen::default().module(&module).unwrap()
     });
 
@@ -377,7 +382,7 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
-            let source = std::ffi::CString::new(indoc::indoc! {"
+            let source = CString::new(indoc::indoc! {"
                 import types
                 class BrokenModule(types.ModuleType):
                     def __dir__(self):
@@ -385,7 +390,7 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
                 broken = BrokenModule('broken_dir')
             "})
             .unwrap();
-            let factory = pyo3::types::PyModule::from_code(
+            let factory = PyModule::from_code(
                 py,
                 source.as_c_str(),
                 pyo3::ffi::c_str!("broken_dir_factory.py"),
@@ -395,7 +400,7 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
             let module = factory
                 .getattr("broken")
                 .unwrap()
-                .cast_into::<pyo3::types::PyModule>()
+                .cast_into::<PyModule>()
                 .unwrap();
             Codegen::default().module(&module)
         })
@@ -417,7 +422,7 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
-            let source = std::ffi::CString::new(indoc::indoc! {r#"
+            let source = CString::new(indoc::indoc! {r#"
                 import types
                 class BrokenModule(types.ModuleType):
                     def __dir__(self):
@@ -425,7 +430,7 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
                 broken = BrokenModule('empty_dir_name')
             "#})
             .unwrap();
-            let factory = pyo3::types::PyModule::from_code(
+            let factory = PyModule::from_code(
                 py,
                 source.as_c_str(),
                 pyo3::ffi::c_str!("empty_dir_name_factory.py"),
@@ -435,7 +440,7 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
             let module = factory
                 .getattr("broken")
                 .unwrap()
-                .cast_into::<pyo3::types::PyModule>()
+                .cast_into::<PyModule>()
                 .unwrap();
             Codegen::default().module(&module)
         })

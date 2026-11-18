@@ -33,19 +33,27 @@ mod lowering;
 mod lowering_tests;
 mod metadata;
 
+use crate::annotation::AsyncRole;
+use crate::async_metadata::AsyncCallable;
 pub(crate) use crate::capture::{
     CaptureDiscovery as DiscoveryStatus, CaptureLoss as Loss, CaptureLossReason as LossReason,
     CaptureObservation as AcquisitionObservation, CapturePosition as Position,
 };
+use crate::enum_metadata::{EnumFamily, EnumValueEntry, MetadataSupport};
+use crate::external_ir::ExternalIrState;
+use crate::live_enum_values::LiveEnumValuesResult;
+use crate::nested_metadata::NestedOwners;
+use crate::overload::{OverloadGroup, OverloadMetadata};
+use crate::{async_metadata, normalized, schema_validation};
 
 #[derive(Debug)]
 pub(crate) struct Projection {
     pub(crate) schema: SchemaIr,
     pub(crate) losses: Vec<Loss>,
     pub(crate) discovery: DiscoveryStatus,
-    pub(crate) overloads: Option<Vec<crate::overload::OverloadGroup>>,
-    pub(crate) async_callables: Option<Vec<crate::async_metadata::AsyncCallable>>,
-    pub(crate) nested_owners: Option<crate::nested_metadata::NestedOwners>,
+    pub(crate) overloads: Option<Vec<OverloadGroup>>,
+    pub(crate) async_callables: Option<Vec<AsyncCallable>>,
+    pub(crate) nested_owners: Option<NestedOwners>,
 }
 
 type AcquisitionKey = (String, Option<String>, Option<String>);
@@ -60,10 +68,10 @@ enum AsyncRecordFact {
     Conflicting,
 }
 
-fn async_position(role: crate::annotation::AsyncRole) -> Position {
+fn async_position(role: AsyncRole) -> Position {
     match role {
-        crate::annotation::AsyncRole::Callable => Position::Return,
-        crate::annotation::AsyncRole::Getter => Position::Getter,
+        AsyncRole::Callable => Position::Return,
+        AsyncRole::Getter => Position::Getter,
     }
 }
 
@@ -98,13 +106,13 @@ struct Projector<'a> {
     metadata_nodes: usize,
     visits: usize,
     represented_overloads: BTreeSet<String>,
-    async_metadata_sites: BTreeSet<(String, crate::async_metadata::AsyncRole)>,
-    emitted_async_sites: BTreeMap<(String, crate::annotation::AsyncRole), BTreeSet<String>>,
-    enum_value_entries: &'a BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-    enum_value_observations: &'a BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    async_metadata_sites: BTreeSet<(String, async_metadata::AsyncRole)>,
+    emitted_async_sites: BTreeMap<(String, AsyncRole), BTreeSet<String>>,
+    enum_value_entries: &'a BTreeMap<String, EnumValueEntry>,
+    enum_value_observations: &'a BTreeMap<String, LiveEnumValuesResult>,
     enum_alias_identity: bool,
     enum_alias_paths: BTreeMap<(String, String), Option<String>>,
-    nested_owners: Option<&'a crate::nested_metadata::NestedOwners>,
+    nested_owners: Option<&'a NestedOwners>,
     nested_class_scopes: Option<BTreeSet<String>>,
 }
 
@@ -140,10 +148,10 @@ pub(crate) fn check_input(
         .collect::<Vec<_>>();
     let mut visits = 0usize;
     while let Some((module, depth)) = pending.pop() {
-        if depth > crate::schema_validation::MAX_SUBMODULE_DEPTH {
+        if depth > schema_validation::MAX_SUBMODULE_DEPTH {
             return Err(crate::PyBindgenError::CodegenError(format!(
                 "capture submodule nesting exceeds the supported depth ({})",
-                crate::schema_validation::MAX_SUBMODULE_DEPTH,
+                schema_validation::MAX_SUBMODULE_DEPTH,
             )));
         }
         observations = observations.saturating_add(module.diagnostics.len());
@@ -155,7 +163,7 @@ pub(crate) fn check_input(
     }
     budget.check_structure(
         ResourcePhase::Normalization,
-        crate::normalized::structural_resources(modules),
+        normalized::structural_resources(modules),
     )?;
     budget.check_whole_resource(
         ResourceKind::ModelNodes,
@@ -211,8 +219,8 @@ pub(crate) fn project_metered(
     budget: &BudgetTracker,
     typed_numpy: bool,
     include_overloads: bool,
-    enum_value_entries: &'_ BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-    enum_value_observations: &'_ BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    enum_value_entries: &'_ BTreeMap<String, EnumValueEntry>,
+    enum_value_observations: &'_ BTreeMap<String, LiveEnumValuesResult>,
     flag_enum_values: bool,
     open_enum_values: bool,
     enum_alias_identity: bool,
@@ -240,13 +248,12 @@ pub(crate) fn project_metered(
 pub(crate) struct ProjectionSettings<'a> {
     pub(crate) typed_numpy: bool,
     pub(crate) include_overloads: bool,
-    pub(crate) enum_value_entries: &'a BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-    pub(crate) enum_value_observations:
-        &'a BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    pub(crate) enum_value_entries: &'a BTreeMap<String, EnumValueEntry>,
+    pub(crate) enum_value_observations: &'a BTreeMap<String, LiveEnumValuesResult>,
     pub(crate) flag_enum_values: bool,
     pub(crate) open_enum_values: bool,
     pub(crate) enum_alias_identity: bool,
-    pub(crate) nested_owners: Option<&'a crate::nested_metadata::NestedOwners>,
+    pub(crate) nested_owners: Option<&'a NestedOwners>,
 }
 
 pub(crate) fn project_metered_with_nested(
@@ -398,18 +405,12 @@ pub(crate) fn project_metered_with_nested(
             let enum_path = py_enum.name.to_py();
             let is_supported_flag = enum_value_entries.get(&enum_path).is_some_and(|entry| {
                 entry.path == enum_path
-                    && entry.support == crate::enum_metadata::MetadataSupport::Supported
-                    && matches!(
-                        &entry.family,
-                        crate::enum_metadata::EnumFamily::FlagBits { .. }
-                    )
+                    && entry.support == MetadataSupport::Supported
+                    && matches!(&entry.family, EnumFamily::FlagBits { .. })
                     && enum_value_observations
                         .get(&enum_path)
                         .is_some_and(|outcome| {
-                            matches!(
-                                outcome,
-                                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. }
-                            )
+                            matches!(outcome, LiveEnumValuesResult::Recognized { .. })
                         })
                     && flag_enum_values
             });
@@ -475,15 +476,15 @@ pub(crate) fn project_metered_with_nested(
             projector.tick()?;
             if let Some(entry) = enum_value_entries.get(&item.name).filter(|entry| {
                 entry.path == item.name
-                    && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                    && entry.support == MetadataSupport::Supported
                     && match &entry.family {
-                        crate::enum_metadata::EnumFamily::FlagBits { .. } => {
+                        EnumFamily::FlagBits { .. } => {
                             item.is_flag && !item.is_open && !item.string_backed
                         }
-                        crate::enum_metadata::EnumFamily::OpenInteger => {
+                        EnumFamily::OpenInteger => {
                             item.is_open && !item.is_flag && !item.string_backed
                         }
-                        crate::enum_metadata::EnumFamily::OpenString => {
+                        EnumFamily::OpenString => {
                             item.is_open && !item.is_flag && item.string_backed
                         }
                     }
@@ -501,7 +502,7 @@ pub(crate) fn project_metered_with_nested(
     // A collection of individually plausible declarations is not yet valid IR.
     budget.check_structure(
         ResourcePhase::Validation,
-        crate::external_ir::ExternalIrState::schema_resources(&schema),
+        ExternalIrState::schema_resources(&schema),
     )?;
     checkpoint(budget)?;
     // Rich enum semantics are valid only with matching supported side facts and an explicit
@@ -511,7 +512,7 @@ pub(crate) fn project_metered_with_nested(
         .with_open_enum_values(open_enum_values)
         .with_enum_alias_identity(enum_alias_identity)
         .with_nested_classes(nested_owners.is_some());
-    crate::schema_validation::validate_schema_with_enum_values(
+    schema_validation::validate_schema_with_enum_values(
         &schema,
         &validation_cfg,
         &validation_options,
@@ -585,7 +586,7 @@ pub(crate) fn project_metered_with_nested(
                     if !group.capture_representable {
                         return None;
                     }
-                    Some(crate::overload::OverloadGroup {
+                    Some(OverloadGroup {
                         path: group.path.clone(),
                         kind: group.kind.clone()?,
                         signatures: group.signatures.clone(),
@@ -622,7 +623,7 @@ pub(crate) fn project_metered_with_nested(
                 }
                 serde_json::to_string(&wire).ok()
             })
-            .and_then(|encoded| crate::overload::OverloadMetadata::parse_json_array(&encoded).ok());
+            .and_then(|encoded| OverloadMetadata::parse_json_array(&encoded).ok());
         let overloads = if let Some(metadata) = metadata {
             let model_nodes = metadata.model_nodes().ok_or_else(|| {
                 crate::PyBindgenError::CodegenError(
@@ -744,15 +745,15 @@ fn capture_standard_looking_namespace_cannot_silently_reinterpret_native_types()
 #[cfg(test)]
 mod async_projection_tests {
     use super::*;
+    use crate::annotation::{AsyncCallableFact, AsyncRole, ParseFacts};
+    use crate::async_metadata::AsyncCallable;
+    use crate::planning::Path;
 
-    fn fact(
-        path: &str,
-        observation: AnnotationObservation,
-    ) -> crate::annotation::AsyncCallableFact {
-        crate::annotation::AsyncCallableFact {
+    fn fact(path: &str, observation: AnnotationObservation) -> AsyncCallableFact {
+        AsyncCallableFact {
             source_path: path.to_owned(),
             source_module: "pkg".to_owned(),
-            role: crate::annotation::AsyncRole::Callable,
+            role: AsyncRole::Callable,
             awaited_type: Type::Unknown,
             observation,
             source_spelling: None,
@@ -762,7 +763,7 @@ mod async_projection_tests {
     fn project_facts(
         facts: &AnnotationFacts,
         budget: &BudgetTracker,
-    ) -> Result<(Vec<crate::async_metadata::AsyncCallable>, Vec<Loss>, usize)> {
+    ) -> Result<(Vec<AsyncCallable>, Vec<Loss>, usize)> {
         let enum_value_entries = BTreeMap::new();
         let enum_value_observations = BTreeMap::new();
         let mut projector = Projector {
@@ -803,10 +804,7 @@ mod async_projection_tests {
         facts.set_async_normalization(true);
         facts.record_owners(
             "pkg.Derived",
-            &[(
-                "fetch".to_owned(),
-                crate::planning::Path::from_py("pkg.Base"),
-            )],
+            &[("fetch".to_owned(), Path::from_py("pkg.Base"))],
         );
         facts.record_async_callable(fact("pkg.Base.fetch", AnnotationObservation::Absent));
         facts.record_async_callable(fact("pkg.Derived.fetch", observation));
@@ -827,7 +825,7 @@ mod async_projection_tests {
             "builtins.int",
             &Type::PyInt,
             false,
-            crate::annotation::ParseFacts::default(),
+            ParseFacts::default(),
             false,
         );
         let conflicting = inherited_facts(declared);

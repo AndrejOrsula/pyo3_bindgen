@@ -1,6 +1,10 @@
 use clap::Parser;
-use pyo3_bindgen::GenerationOptions;
+use clap::builder::TypedValueParser;
+use clap::error::ErrorKind;
 use pyo3_bindgen::selection::{ReferencedTypes, SelectionOptions};
+use pyo3_bindgen::{GenerationOptions, analysis};
+use std::ffi::OsStr;
+use std::path::PathBuf;
 
 pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
 
@@ -129,10 +133,10 @@ enum ReferencedTypeArg {
 pub(crate) struct AnalysisArgs {
     #[arg(long, requires = "root", value_parser = crate::args::FilePath)]
     /// Write the semantic manifest to this file; may accompany analysis output
-    pub(crate) semantic_manifest: Option<std::path::PathBuf>,
+    pub(crate) semantic_manifest: Option<PathBuf>,
     #[arg(long, value_parser = crate::args::FilePath)]
     /// Write the version-1 analysis sidecar to this file; stdout remains Rust only
-    pub(crate) analysis: Option<std::path::PathBuf>,
+    pub(crate) analysis: Option<PathBuf>,
     #[arg(long, requires = "analysis")]
     /// Inclusive sidecar byte limit, including its newline [default: 67108864]
     pub(crate) max_analysis_bytes: Option<usize>,
@@ -157,7 +161,7 @@ impl AnalysisArgs {
     pub(crate) fn policy(
         &self,
         literal_unions: bool,
-    ) -> Result<Option<pyo3_bindgen::analysis::PrecisionPolicy>, crate::CliOperationFailure> {
+    ) -> Result<Option<analysis::PrecisionPolicy>, crate::CliOperationFailure> {
         use crate::{CliOperationCode, CliOperationFailure};
         use pyo3_bindgen::analysis::{PrecisionPolicy, Reason};
         let invalid =
@@ -214,16 +218,16 @@ pub struct Args {
     pub module_names: Vec<String>,
     #[arg(long, conflicts_with = "module_names", value_parser = crate::args::FilePath)]
     /// Path to a JSON `SchemaIr` file to drive generation instead of live introspection
-    pub ir: Option<std::path::PathBuf>,
+    pub ir: Option<PathBuf>,
     #[arg(short, long, conflicts_with = "output_dir", value_parser = crate::args::FilePath)]
     /// Name of the output file to which to write the bindings [default: STDOUT]
-    pub output: Option<std::path::PathBuf>,
+    pub output: Option<PathBuf>,
     #[arg(long, conflicts_with = "output", value_parser = crate::args::FilePath)]
     /// Directory in which to write bindings.rs
-    pub output_dir: Option<std::path::PathBuf>,
+    pub output_dir: Option<PathBuf>,
     #[arg(long, value_parser = crate::args::FilePath)]
     /// Name of the JSON report file to write
-    pub report: Option<std::path::PathBuf>,
+    pub report: Option<PathBuf>,
     #[arg(long)]
     /// Fail if generated output differs from the existing output file
     pub check: bool,
@@ -280,29 +284,29 @@ pub struct Args {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FilePath;
 
-impl clap::builder::TypedValueParser for FilePath {
-    type Value = std::path::PathBuf;
+impl TypedValueParser for FilePath {
+    type Value = PathBuf;
 
     fn parse_ref(
         &self,
         cmd: &clap::Command,
         arg: Option<&clap::Arg>,
-        value: &std::ffi::OsStr,
+        value: &OsStr,
     ) -> Result<Self::Value, clap::Error> {
-        if value == std::ffi::OsStr::new("-") {
+        if value == OsStr::new("-") {
             let name = arg.map_or_else(|| "a path argument".to_owned(), ToString::to_string);
             return Err(clap::Error::raw(
-                clap::error::ErrorKind::InvalidValue,
+                ErrorKind::InvalidValue,
                 format!("the path '-' is not supported for {name}; name a file instead\n"),
             )
             .with_cmd(cmd));
         }
-        Ok(std::path::PathBuf::from(value))
+        Ok(PathBuf::from(value))
     }
 }
 
 impl Args {
-    pub(crate) fn output_target(&self) -> Result<Option<std::path::PathBuf>, String> {
+    pub(crate) fn output_target(&self) -> Result<Option<PathBuf>, String> {
         match (&self.output, &self.output_dir) {
             (Some(output), None) => Ok(Some(output.clone())),
             (None, Some(output_dir)) => Ok(Some(output_dir.join("bindings.rs"))),

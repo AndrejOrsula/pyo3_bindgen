@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used)]
+use jsonschema::draft202012;
 use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::{
     Codegen, Config, GenerationBudget, GenerationOptions, PyBindgenError, ResourceKind, SchemaIr,
 };
 use std::fmt::Write as _;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -106,7 +107,7 @@ fn disabled_builders_preserve_default_artifacts_and_identities() {
         enabled.analyzed().analysis().positions(),
         ordinary.analysis().positions()
     );
-    let validator = jsonschema::draft202012::new(
+    let validator = draft202012::new(
         &serde_json::from_str::<serde_json::Value>(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../schemas/analysis.json"
@@ -411,8 +412,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
             ),
         )
         .unwrap();
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args([
                 "run",
@@ -439,7 +439,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
         );
         for (name, _, expected) in negative {
             let mut command =
-                Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+                Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
             command
                 .args(["check", "--offline", "--locked", "--quiet", "--bin", name])
                 .current_dir(consumer.path())

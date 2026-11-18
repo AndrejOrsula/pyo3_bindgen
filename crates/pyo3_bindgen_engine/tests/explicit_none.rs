@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used)]
+use jsonschema::draft202012;
 use pyo3_bindgen_engine::analysis::{AnalysisOutputOptions, PositionKind, Reason};
 use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -119,8 +120,7 @@ fn explicit_none_analysis_uses_independent_schema_and_identity() {
         "/../../schemas/analysis.json"
     )))
     .expect("checked-in analysis schema must be valid JSON");
-    let validator =
-        jsonschema::draft202012::new(&schema).expect("checked-in analysis schema must compile");
+    let validator = draft202012::new(&schema).expect("checked-in analysis schema must compile");
     assert!(
         validator.is_valid(&document),
         "invalid analysis: {document}"
@@ -292,8 +292,7 @@ fn main() -> PyResult<()> {
             ),
         )
         .expect("write explicit None consumer manifest for the selected edition");
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())

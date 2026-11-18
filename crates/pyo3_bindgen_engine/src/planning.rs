@@ -5,6 +5,7 @@
 //! remain in their existing phase modules; this owner contains only the shared domain state
 //! and the local lookup/planning invariants.
 
+use crate::typing::literal_union::{HelperRegistry, Plan};
 use itertools::Itertools;
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
@@ -16,6 +17,7 @@ use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+use std::{fmt, iter};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct Ident {
@@ -254,7 +256,7 @@ impl Deref for Ident {
 }
 
 impl Display for Ident {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_py())
     }
 }
@@ -297,7 +299,7 @@ impl Path {
         debug_assert!(!value.contains("::"), "Invalid Python path: {value}");
         Self {
             leading_colon: false,
-            segments: std::iter::repeat_n(
+            segments: iter::repeat_n(
                 Ident::from_rs("super"),
                 value.chars().take_while(|&c| c == '.').count(),
             )
@@ -342,14 +344,14 @@ impl Path {
     }
 
     pub(crate) fn into_rs(self) -> String {
-        std::iter::repeat_n(String::new(), usize::from(self.leading_colon))
+        iter::repeat_n(String::new(), usize::from(self.leading_colon))
             .chain(self.segments.into_iter().map(Ident::into_rs))
             .collect_vec()
             .join("::")
     }
 
     pub(crate) fn to_rs(&self) -> String {
-        std::iter::repeat_n("", usize::from(self.leading_colon))
+        iter::repeat_n("", usize::from(self.leading_colon))
             .chain(self.segments.iter().map(Ident::as_rs))
             .join("::")
     }
@@ -465,14 +467,14 @@ impl Path {
             .count();
 
         let mut relative_segments = if common_prefix_length < self.segments.len() {
-            std::iter::repeat_n(
+            iter::repeat_n(
                 Ident::from_rs("super"),
                 self.segments.len() - common_prefix_length,
             )
             .chain(target.segments.iter().skip(common_prefix_length).cloned())
             .collect_vec()
         } else if qualification == PathQualification::FullyUnambiguous {
-            std::iter::once(Ident::from_rs("self"))
+            iter::once(Ident::from_rs("self"))
                 .chain(target.segments.iter().skip(common_prefix_length).cloned())
                 .collect_vec()
         } else {
@@ -564,7 +566,7 @@ impl DerefMut for Path {
 }
 
 impl Display for Path {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         for (index, ident) in self.segments.iter().enumerate() {
             if index > 0 {
                 f.write_str(".")?;
@@ -794,7 +796,7 @@ pub(crate) struct LocalTypes {
     enum_alias_identity: bool,
     #[cfg(feature = "numpy")]
     typed_numpy: bool,
-    literal_union_helpers: Option<Rc<crate::typing::literal_union::HelperRegistry>>,
+    literal_union_helpers: Option<Rc<HelperRegistry>>,
     nested_type_map_cache: NestedTypeMapCache,
     nested_current_type: Option<Path>,
     #[cfg(test)]
@@ -897,16 +899,13 @@ impl LocalTypes {
 
     pub(crate) fn with_literal_union_helpers(
         mut self,
-        registry: Option<Rc<crate::typing::literal_union::HelperRegistry>>,
+        registry: Option<Rc<HelperRegistry>>,
     ) -> Self {
         self.literal_union_helpers = registry;
         self
     }
 
-    pub(crate) fn literal_union_helper(
-        &self,
-        plan: crate::typing::literal_union::Plan,
-    ) -> Option<syn::Path> {
+    pub(crate) fn literal_union_helper(&self, plan: Plan) -> Option<syn::Path> {
         self.literal_union_helpers.as_ref().map(|registry| {
             let mut path = Path::default();
             for _ in 0..self.nested_module_depth {
@@ -918,9 +917,7 @@ impl LocalTypes {
     }
 
     /// The module-scoped helper registry, shared by every clone of this namespace.
-    pub(crate) fn literal_union_registry(
-        &self,
-    ) -> Option<&Rc<crate::typing::literal_union::HelperRegistry>> {
+    pub(crate) fn literal_union_registry(&self) -> Option<&Rc<HelperRegistry>> {
         self.literal_union_helpers.as_ref()
     }
 
@@ -928,9 +925,7 @@ impl LocalTypes {
         self.literal_union_helpers.is_some()
     }
 
-    pub(crate) fn literal_union_helpers(
-        &self,
-    ) -> Vec<(syn::Ident, crate::typing::literal_union::Plan)> {
+    pub(crate) fn literal_union_helpers(&self) -> Vec<(syn::Ident, Plan)> {
         self.literal_union_helpers
             .as_ref()
             .map_or_else(Vec::new, |registry| registry.helpers())

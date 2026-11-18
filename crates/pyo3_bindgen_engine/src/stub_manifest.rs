@@ -2,9 +2,10 @@
 //!
 //! The reader exposes only validated, Python-free facts for the engine API.
 
-use crate::SchemaIr;
+use crate::overload::OverloadMetadata;
+use crate::{SchemaIr, schema_identity};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de};
 use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -48,7 +49,7 @@ pub struct StubManifestFacts {
     complete: bool,
     diagnostic_count: usize,
     schema_sha256: String,
-    pub(crate) overloads: crate::overload::OverloadMetadata,
+    pub(crate) overloads: OverloadMetadata,
 }
 
 impl StubManifestFacts {
@@ -141,7 +142,7 @@ pub fn read_stub_manifest(
         return Err(StubManifestError::SchemaMismatch);
     }
 
-    let overloads = crate::overload::OverloadMetadata::parse_json_array(manifest.overloads.get())
+    let overloads = OverloadMetadata::parse_json_array(manifest.overloads.get())
         .map_err(|_| StubManifestError::Invalid)?;
     validate_overloads(&overloads, schema)?;
 
@@ -165,7 +166,7 @@ pub fn read_stub_manifest(
 }
 
 fn validate_overloads(
-    overloads: &crate::overload::OverloadMetadata,
+    overloads: &OverloadMetadata,
     schema: &SchemaIr,
 ) -> Result<(), StubManifestError> {
     overloads
@@ -190,7 +191,7 @@ pub(crate) fn check_module_depth(schema: &SchemaIr) -> Result<(), StubManifestEr
 }
 
 fn schema_identity(schema: &SchemaIr) -> Result<(u64, String), StubManifestError> {
-    crate::schema_identity::serialized_schema_identity(schema, "schema byte length overflow")
+    schema_identity::serialized_schema_identity(schema, "schema byte length overflow")
         .map_err(|_| StubManifestError::Invalid)
 }
 
@@ -264,7 +265,7 @@ where
                 loop {
                     if values.len() == LIMIT {
                         if sequence.next_element::<IgnoredAny>()?.is_some() {
-                            return Err(serde::de::Error::custom("array record limit exceeded"));
+                            return Err(de::Error::custom("array record limit exceeded"));
                         }
                         break;
                     }
@@ -372,7 +373,7 @@ where
         unsigned_value(raw.get())
             .filter(|value| *value > 0)
             .map(Unsigned)
-            .ok_or_else(|| serde::de::Error::custom("expected a positive integer or null"))
+            .ok_or_else(|| de::Error::custom("expected a positive integer or null"))
     })
     .transpose()
 }
@@ -387,7 +388,7 @@ impl<'de> Deserialize<'de> for Unsigned {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
         unsigned_value(raw.get())
             .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("expected an unsigned integer"))
+            .ok_or_else(|| de::Error::custom("expected an unsigned integer"))
     }
 }
 
@@ -515,7 +516,7 @@ impl<'de> DeserializeSeed<'de> for UniqueSeed {
         D: Deserializer<'de>,
     {
         if self.depth > MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("JSON nesting limit exceeded"));
+            return Err(de::Error::custom("JSON nesting limit exceeded"));
         }
         deserializer.deserialize_any(UniqueVisitor { depth: self.depth })
     }
@@ -559,7 +560,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
         A: SeqAccess<'de>,
     {
         if self.depth >= MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("JSON nesting limit exceeded"));
+            return Err(de::Error::custom("JSON nesting limit exceeded"));
         }
         while sequence
             .next_element_seed(UniqueSeed {
@@ -575,12 +576,12 @@ impl<'de> Visitor<'de> for UniqueVisitor {
         A: MapAccess<'de>,
     {
         if self.depth >= MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("JSON nesting limit exceeded"));
+            return Err(de::Error::custom("JSON nesting limit exceeded"));
         }
         let mut keys = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
             if !keys.insert(key) {
-                return Err(serde::de::Error::custom("duplicate object key"));
+                return Err(de::Error::custom("duplicate object key"));
             }
             map.next_value_seed(UniqueSeed {
                 depth: self.depth + 1,
@@ -595,6 +596,7 @@ mod tests {
     use super::*;
     use crate::{FunctionKindIr, ModuleIr};
     use sha2::{Digest, Sha256};
+    use std::iter;
 
     fn empty_schema() -> SchemaIr {
         SchemaIr {
@@ -778,7 +780,7 @@ mod tests {
         let base = document(&schema, serde_json::json!([]));
         let base = String::from_utf8(base).unwrap();
         let record = r#"{"code":"unsupported","message":"","path":null,"line":null,"column":null}"#;
-        let records = std::iter::repeat_n(record, MAX_DIAGNOSTICS + 1)
+        let records = iter::repeat_n(record, MAX_DIAGNOSTICS + 1)
             .collect::<Vec<_>>()
             .join(",");
         let too_many = base
@@ -797,7 +799,7 @@ mod tests {
         let record = format!(
             "{{\"code\":\"x\",\"message\":\"{message}\",\"path\":null,\"line\":null,\"column\":null}}"
         );
-        let records = std::iter::repeat_n(record.as_str(), record_count)
+        let records = iter::repeat_n(record.as_str(), record_count)
             .collect::<Vec<_>>()
             .join(",");
         let too_many_text_bytes = base

@@ -5,18 +5,34 @@ use rustc_hash::FxHashMap as HashMap;
 
 pub use crate::generated_bindings::GeneratedBindings;
 
+use crate::annotation::AnnotationFacts;
+use crate::capture::CaptureOptions;
 #[cfg(test)]
 use crate::emission::{EmissionPolicy, TokenStreamMetadata};
+use crate::enum_metadata::EnumValueEntry;
+use crate::external_ir::ExternalIrState;
+use crate::live_enum_values::LiveEnumValuesResult;
+use crate::nested_metadata::NestedOwners;
 #[cfg(test)]
 use crate::normalized::{AcquisitionFacts, NormalizationInput};
 #[cfg(test)]
 use crate::resource::BudgetTracker;
 #[cfg(test)]
 use crate::schema::SchemaIr;
+use crate::selection::Request;
+use crate::source::ExternalIrSourceContext;
+#[cfg(feature = "stubs")]
+use crate::stub::StubOverload;
 #[cfg(test)]
 use crate::syntax::Path;
 #[cfg(test)]
 use pyo3::prelude::*;
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt::{Display, Formatter};
+use std::sync::Arc;
+use std::{error, fmt};
 
 mod capture;
 mod generation;
@@ -62,7 +78,7 @@ pub struct GenerationOptions {
 pub(crate) struct GenerationIdentity {
     call_builders: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    type_families: std::collections::BTreeMap<&'static str, u32>,
+    type_families: BTreeMap<&'static str, u32>,
 }
 
 /// Engine for automatic generation of Rust FFI bindings to Python modules.
@@ -104,12 +120,12 @@ pub(crate) struct GenerationIdentity {
 pub struct Codegen {
     cfg: Config,
     generation_options: GenerationOptions,
-    selection_request: Option<std::sync::Arc<crate::selection::Request>>,
-    capture_options: Option<crate::capture::CaptureOptions>,
+    selection_request: Option<Arc<Request>>,
+    capture_options: Option<CaptureOptions>,
     budget: GenerationBudget,
     modules: Vec<Module>,
     /// Source observations remain separate from the serialized/equality/hash model.
-    annotation_facts: crate::annotation::AnnotationFacts,
+    annotation_facts: AnnotationFacts,
     /// Python source code included by [`Self::module_from_str()`] in the generated Rust bindings.
     embedded_source_code: HashMap<String, String>,
     /// A generation run has exactly one source adapter. Mixing live Python objects
@@ -127,23 +143,22 @@ pub struct Codegen {
     late_open_enum_values: bool,
     late_nested_classes: bool,
     /// Validated canonical nested class owner paths for the current source graph.
-    nested_owners: crate::nested_metadata::NestedOwners,
+    nested_owners: NestedOwners,
     /// Raw external-IR state retained until terminal generation.
-    external_ir_state: Option<crate::external_ir::ExternalIrState>,
+    external_ir_state: Option<ExternalIrState>,
     /// Validated extension facts attached before external source registration.
     external_ir_metadata: Option<crate::ExternalIrMetadata>,
     /// Opted-in live enum value facts, kept outside the legacy model/hash graph.
-    enum_value_entries: std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-    enum_value_observations:
-        std::collections::BTreeMap<String, crate::live_enum_values::LiveEnumValuesResult>,
+    enum_value_entries: BTreeMap<String, EnumValueEntry>,
+    enum_value_observations: BTreeMap<String, LiveEnumValuesResult>,
     /// Requested live enum members examined across all source modules, including unsupported
     /// groups, so a later group can be rejected before its member values are read.
     enum_value_members_acquired: usize,
     /// Correlated signatures retained by the static stub producer, outside legacy `SchemaIr`.
     #[cfg(feature = "stubs")]
-    stub_overloads: Option<Vec<crate::stub::StubOverload>>,
+    stub_overloads: Option<Vec<StubOverload>>,
     /// Exact bounded transport facts when an adapter can prove them.
-    external_ir_source_context: Option<crate::source::ExternalIrSourceContext>,
+    external_ir_source_context: Option<ExternalIrSourceContext>,
     /// Discovery diagnostics are collected outside the parsed module tree so speculative
     /// live candidates can carry the same per-origin facts into their selected report.
     dependency_diagnostics: Vec<DomainDiagnostic>,
@@ -221,14 +236,14 @@ impl GeneratedArtifactFailure {
     }
 }
 
-impl std::fmt::Display for GeneratedArtifactFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for GeneratedArtifactFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         self.error.fmt(formatter)
     }
 }
 
-impl std::error::Error for GeneratedArtifactFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for GeneratedArtifactFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         Some(&self.error)
     }
 }
@@ -265,7 +280,7 @@ mod capture_tests;
 #[cfg(test)]
 thread_local! {
     /// Semantic manifests built on this thread; proves which terminals build one.
-    static SEMANTIC_MANIFEST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEMANTIC_MANIFEST_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -275,12 +290,21 @@ mod semantic_terminal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::{PositionKind, Reason};
     use crate::annotation::{
-        AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
-        ClassAnnotationIssue, PropertyTypeOrigin, UninspectedReason,
+        AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
+        ClassAnnotationIssue, ParseCause, ParseFacts, PropertyTypeOrigin, UninspectedReason,
     };
+    use crate::live_operation::LivePolicy;
+    use crate::syntax::Import;
+    use crate::syntax::function::ParameterKind;
+    use crate::{live_operation, normalized};
+    use std::ffi::CString;
     use std::fmt::Write as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::Command;
+    use std::{env, io, panic};
+    use tracing::subscriber;
 
     fn annotation_fixture_config() -> Config {
         Config {
@@ -298,7 +322,7 @@ mod tests {
             literal_union_spelling: None,
             literal_union_fallback: None,
             outcome: AnnotationOutcome::Parsed,
-            parse_facts: crate::annotation::ParseFacts::default(),
+            parse_facts: ParseFacts::default(),
         }
     }
 
@@ -319,7 +343,7 @@ mod tests {
             .module_from_str(&source, "annotation_candidates")
             .unwrap();
         let normalize = |annotations| {
-            crate::normalized::normalize(
+            normalized::normalize(
                 NormalizationInput {
                     acquisition: AcquisitionFacts::live(vec!["test".to_owned()])
                         .with_annotations(annotations),
@@ -332,7 +356,7 @@ mod tests {
             )
             .unwrap()
         };
-        let baseline = normalize(crate::annotation::AnnotationFacts::default());
+        let baseline = normalize(AnnotationFacts::default());
         let observed = normalize(codegen.annotation_facts.clone());
         let primary = observed.graph();
         assert_eq!(observed.model(), "deduplicated");
@@ -351,11 +375,11 @@ mod tests {
             traverse_submodules: true,
             ..annotation_fixture_config()
         };
-        crate::live_operation::with_session(crate::live_operation::LivePolicy::from_config(&config), |_| {
+        live_operation::with_session(LivePolicy::from_config(&config), |_| {
             Python::attach(|py| {
                 let fixture = PyModule::from_code(
                     py,
-                    &std::ffi::CString::new(indoc::indoc! {r#"
+                    &CString::new(indoc::indoc! {r#"
                         import contextlib
                         import pathlib
                         import sys
@@ -418,9 +442,9 @@ mod tests {
                     let emitted = codegen.clone().generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None).unwrap();
                     decision_tests::assert_emitted_positions(&emitted);
                     let analyzed = codegen.clone().generate_artifact_with_analysis().unwrap();
-                    let protocol = analyzed.analysis().positions().iter().find(|position| position.identity().symbol() == "annotation_recovery.protocol.Protocol" && position.identity().kind() == &crate::analysis::PositionKind::TypeAlias).expect("recovered protocol must retain its canonical source identity");
+                    let protocol = analyzed.analysis().positions().iter().find(|position| position.identity().symbol() == "annotation_recovery.protocol.Protocol" && position.identity().kind() == &PositionKind::TypeAlias).expect("recovered protocol must retain its canonical source identity");
                     assert_eq!(protocol.mappings()[0].bound_symbol(), "annotation_recovery.protocol");
-                    assert_eq!(protocol.mappings()[0].components()[0].owned_reasons(), &[crate::analysis::Reason::NonRuntimeProtocol]);
+                    assert_eq!(protocol.mappings()[0].components()[0].owned_reasons(), &[Reason::NonRuntimeProtocol]);
 
                     fixture.getattr("replace_definition").unwrap().call0().unwrap();
                     let codegen = codegen.module_name("annotation_recovery.shadowed").unwrap();
@@ -430,7 +454,7 @@ mod tests {
                     assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.Widget.method", CallableKind::Method).parameters[1].annotation, text_annotation("str"));
                 }));
                 context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                if let Err(panic) = result { std::panic::resume_unwind(panic); }
+                if let Err(panic) = result { panic::resume_unwind(panic); }
                 Ok(())
             })
         }).unwrap();
@@ -688,8 +712,8 @@ mod tests {
                 literal_union_fallback: None,
                 outcome: AnnotationOutcome::Parsed,
                 parse_facts: {
-                    let mut facts = crate::annotation::ParseFacts::default();
-                    facts.record(crate::annotation::ParseCause::ExplicitAny);
+                    let mut facts = ParseFacts::default();
+                    facts.record(ParseCause::ExplicitAny);
                     facts
                 },
             },
@@ -809,10 +833,7 @@ mod tests {
             .callable("annotation_bindings.wildcard", CallableKind::Function);
         assert_eq!(wildcard.parameters.len(), 1);
         assert_eq!(wildcard.parameters[0].python_name, "self");
-        assert_eq!(
-            wildcard.parameters[0].kind,
-            crate::syntax::function::ParameterKind::VarPositional
-        );
+        assert_eq!(wildcard.parameters[0].kind, ParameterKind::VarPositional);
         assert_eq!(
             wildcard.parameters[0].annotation,
             AnnotationObservation::Uninspected(UninspectedReason::Variadic)
@@ -863,7 +884,7 @@ mod tests {
                 literal_union_spelling: None,
                 literal_union_fallback: None,
                 outcome: AnnotationOutcome::NotLowered,
-                parse_facts: crate::annotation::ParseFacts::default(),
+                parse_facts: ParseFacts::default(),
             },
         );
         let alias = finished
@@ -878,7 +899,7 @@ mod tests {
                 literal_union_spelling: None,
                 literal_union_fallback: None,
                 outcome: AnnotationOutcome::Parsed,
-                parse_facts: crate::annotation::ParseFacts::default(),
+                parse_facts: ParseFacts::default(),
             },
         );
         let constructor = finished
@@ -886,14 +907,14 @@ mod tests {
             .callable("compatibility.Base.__init__", CallableKind::Method);
         assert_eq!(constructor.parameters[0].python_name, "self");
         assert_eq!(constructor.bindings[0].original, Some(1));
-        pure_owned::<crate::annotation::AnnotationFacts>();
+        pure_owned::<AnnotationFacts>();
     }
 
     #[test]
     fn callable_annotation_origins_do_not_probe_variadics_async_results_or_repr() {
         let config = annotation_fixture_config();
-        crate::live_operation::with_session(
-            crate::live_operation::LivePolicy::from_config(&config),
+        live_operation::with_session(
+            LivePolicy::from_config(&config),
             |_| {
                 let codegen = Codegen::new(config).module_from_str(
                     indoc::indoc! {r#"
@@ -968,13 +989,13 @@ mod tests {
     #[test]
     fn callable_annotation_origins_discard_partial_failed_module_acquisition() {
         let config = annotation_fixture_config();
-        crate::live_operation::with_session(
-            crate::live_operation::LivePolicy::from_config(&config),
+        live_operation::with_session(
+            LivePolicy::from_config(&config),
             |_| {
                 Python::attach(|py| {
                     let fixture = PyModule::from_code(
                         py,
-                        &std::ffi::CString::new(indoc::indoc! {r#"
+                        &CString::new(indoc::indoc! {r#"
                         import types
                         class Broken(types.ModuleType):
                             def __getattribute__(self, name):
@@ -992,8 +1013,8 @@ mod tests {
                         .getattr("bad")?
                         .cast_into::<PyModule>()
                         .map_err(PyErr::from)?;
-                    let mut facts = crate::annotation::AnnotationFacts::default();
-                    let error = crate::live_operation::LiveSession::inspect_module(
+                    let mut facts = AnnotationFacts::default();
+                    let error = live_operation::LiveSession::inspect_module(
                         &config,
                         &bad,
                         None,
@@ -1005,14 +1026,14 @@ mod tests {
                             .to_string()
                             .contains("module documentation unavailable")
                     );
-                    assert_eq!(facts, crate::annotation::AnnotationFacts::default());
+                    assert_eq!(facts, AnnotationFacts::default());
                     let good = PyModule::from_code(
                         py,
                         pyo3::ffi::c_str!("def kept(value: int) -> int: return value"),
                         pyo3::ffi::c_str!("annotation_kept.py"),
                         pyo3::ffi::c_str!("annotation_kept"),
                     )?;
-                    crate::live_operation::LiveSession::inspect_module(
+                    live_operation::LiveSession::inspect_module(
                         &config,
                         &good,
                         None,
@@ -1092,16 +1113,16 @@ mod tests {
         const CHILD_ROLE: &str = "pyo3-bindgen-warning-emission-child-v1";
         const TEST_NAME: &str = "codegen::tests::adaptive_generation_emits_selected_warning_once";
 
-        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+        if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::WARN)
                 .without_time()
                 .with_target(false)
                 // Keep parent-side substring assertions hermetic against ambient color variables.
                 .with_ansi(false)
-                .with_writer(std::io::stderr)
+                .with_writer(io::stderr)
                 .finish();
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let _subscriber = subscriber::set_default(subscriber);
             let mut methods = String::new();
             for index in 0..20 {
                 write!(
@@ -1138,7 +1159,7 @@ mod tests {
             return;
         }
 
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(CHILD_ENV, CHILD_ROLE)
             .output()
@@ -1163,10 +1184,9 @@ mod tests {
     fn empty_external_import_origin_is_an_error_instead_of_a_panic() {
         Python::initialize();
         let mut module = Module::empty_local(Path::from_py("empty_import_origin"));
-        module.imports.push(crate::syntax::Import::new(
-            Path::default(),
-            Path::from_py("external.Type"),
-        ));
+        module
+            .imports
+            .push(Import::new(Path::default(), Path::from_py("external.Type")));
         let cfg = Config {
             generate_dependencies: true,
             ..Config::default()
@@ -1211,7 +1231,7 @@ mod tests {
         const TEST_NAME: &str =
             "codegen::tests::single_candidate_generation_emits_selection_summary";
 
-        if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+        if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::DEBUG)
                 .without_time()
@@ -1219,9 +1239,9 @@ mod tests {
                 // The parent asserts plain-text `key=value` substrings; ANSI styling would split
                 // them, and the default depends on ambient `NO_COLOR`/`FORCE_COLOR`.
                 .with_ansi(false)
-                .with_writer(std::io::stderr)
+                .with_writer(io::stderr)
                 .finish();
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let _subscriber = subscriber::set_default(subscriber);
             Codegen::default()
                 .modules_from_ir(SchemaIr {
                     modules: vec![crate::ModuleIr {
@@ -1244,7 +1264,7 @@ mod tests {
             return;
         }
 
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(CHILD_ENV, CHILD_ROLE)
             .output()

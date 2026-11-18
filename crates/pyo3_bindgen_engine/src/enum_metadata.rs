@@ -1,8 +1,9 @@
 //! Strict enum-value metadata reader.
 
-use crate::schema::{EnumIr, EnumKindIr, SchemaIr};
-use serde::Serialize;
+use crate::schema::{EnumAliasIr, EnumIr, EnumKindIr, SchemaIr};
+use crate::{raw_json_number, schema_identity};
 use serde::de::DeserializeSeed;
+use serde::{Serialize, de};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -102,7 +103,7 @@ pub(crate) fn parse(bytes: &[u8], schema: &SchemaIr) -> Result<EnumMetadata, Enu
     if bytes.len() > MAX_INPUT_BYTES {
         return invalid("input exceeds byte limit");
     }
-    let normalized = crate::raw_json_number::normalize_integral_numbers(bytes);
+    let normalized = raw_json_number::normalize_integral_numbers(bytes);
     let mut de = serde_json::Deserializer::from_slice(&normalized);
     let root = JsonSeed {
         depth: 0,
@@ -308,10 +309,7 @@ fn parse_members(
     Ok(members)
 }
 
-fn alias_target_index(
-    aliases: &[crate::schema::EnumAliasIr],
-    mut on_visit: impl FnMut(),
-) -> BTreeMap<&str, &str> {
+fn alias_target_index(aliases: &[EnumAliasIr], mut on_visit: impl FnMut()) -> BTreeMap<&str, &str> {
     let mut index = BTreeMap::new();
     for alias in aliases {
         on_visit();
@@ -451,7 +449,7 @@ fn enum_index(schema: &SchemaIr) -> Result<BTreeMap<&str, &EnumIr>, EnumMetadata
     Ok(result)
 }
 fn schema_identity(schema: &SchemaIr) -> Result<(u64, String), EnumMetadataError> {
-    crate::schema_identity::serialized_schema_identity(schema, "length overflow")
+    schema_identity::serialized_schema_identity(schema, "length overflow")
         .map_err(|_| EnumMetadataError::Invalid("schema serialization failed"))
 }
 
@@ -495,36 +493,36 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("bounded JSON")
             }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Json, E> {
+            fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
                 Ok(Json::Null)
             }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Json, E> {
+            fn visit_none<E: de::Error>(self) -> Result<Json, E> {
                 Ok(Json::Null)
             }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Json, E> {
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Json, E> {
                 Ok(Json::Bool)
             }
-            fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<Json, E> {
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<Json, E> {
                 Ok(Json::Number(n))
             }
-            fn visit_i64<E: serde::de::Error>(self, n: i64) -> Result<Json, E> {
+            fn visit_i64<E: de::Error>(self, n: i64) -> Result<Json, E> {
                 if n < 0 {
                     Err(E::custom("negative structural number"))
                 } else {
                     Ok(Json::Number(n as u64))
                 }
             }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Json, E> {
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Json, E> {
                 Err(E::custom("floating number"))
             }
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Json, E> {
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Json, E> {
                 if s.len() > MAX_STRING_BYTES {
                     Err(E::custom("string limit"))
                 } else {
                     Ok(Json::String(s.to_owned()))
                 }
             }
-            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Json, E> {
+            fn visit_string<E: de::Error>(self, s: String) -> Result<Json, E> {
                 if s.len() > MAX_STRING_BYTES {
                     Err(E::custom("string limit"))
                 } else {
@@ -546,9 +544,9 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
                     let next = counter
                         .get()
                         .checked_add(1)
-                        .ok_or_else(|| serde::de::Error::custom("array count overflow"))?;
+                        .ok_or_else(|| de::Error::custom("array count overflow"))?;
                     if next > limit {
-                        return Err(serde::de::Error::custom("array limit"));
+                        return Err(de::Error::custom("array limit"));
                     }
                     counter.set(next);
                     v.push(x);
@@ -569,14 +567,14 @@ impl<'de> DeserializeSeed<'de> for JsonSeed {
                         counters: self.counters.clone(),
                     })?;
                     if v.insert(k, x).is_some() {
-                        return Err(serde::de::Error::custom("duplicate key"));
+                        return Err(de::Error::custom("duplicate key"));
                     }
                 }
                 Ok(Json::Object(v))
             }
         }
         if self.depth > MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("JSON depth limit"));
+            return Err(de::Error::custom("JSON depth limit"));
         }
         d.deserialize_any(V {
             depth: self.depth,
@@ -590,19 +588,19 @@ impl<'de> DeserializeSeed<'de> for KeySeed {
     type Value = String;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
         struct V;
-        impl serde::de::Visitor<'_> for V {
+        impl de::Visitor<'_> for V {
             type Value = String;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("bounded object key")
             }
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<String, E> {
                 if s.len() > MAX_STRING_BYTES {
                     Err(E::custom("key limit"))
                 } else {
                     Ok(s.to_owned())
                 }
             }
-            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<String, E> {
+            fn visit_string<E: de::Error>(self, s: String) -> Result<String, E> {
                 if s.len() > MAX_STRING_BYTES {
                     Err(E::custom("key limit"))
                 } else {
@@ -663,10 +661,12 @@ fn invalid<T>(why: &'static str) -> Result<T, EnumMetadataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::{EnumAliasIr, EnumVariantIr, ModuleIr};
     use sha2::{Digest, Sha256};
+    use std::mem;
 
-    fn empty_module(name: String) -> crate::schema::ModuleIr {
-        crate::schema::ModuleIr {
+    fn empty_module(name: String) -> ModuleIr {
+        ModuleIr {
             name,
             docstring: None,
             is_package: false,
@@ -682,9 +682,9 @@ mod tests {
     }
 
     fn drain_modules_iteratively(schema: &mut SchemaIr) {
-        let mut pending = std::mem::take(&mut schema.modules);
+        let mut pending = mem::take(&mut schema.modules);
         while let Some(mut module) = pending.pop() {
-            pending.extend(std::mem::take(&mut module.submodules));
+            pending.extend(mem::take(&mut module.submodules));
         }
     }
 
@@ -733,7 +733,7 @@ mod tests {
         module.enums.push(EnumIr {
             name: "pkg.Mode".to_owned(),
             kind: EnumKindIr::Enum,
-            variants: vec![crate::schema::EnumVariantIr {
+            variants: vec![EnumVariantIr {
                 py_name: "READ".to_owned(),
                 value_repr: "documentation only".to_owned(),
             }],
@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn alias_target_index_visits_maximum_adversarial_alias_set_once() {
         let aliases = (0..MAX_MEMBERS)
-            .map(|index| crate::schema::EnumAliasIr {
+            .map(|index| EnumAliasIr {
                 py_name: format!("ALIAS_{index:06}"),
                 target_py_name: format!("CANONICAL_{index:06}"),
                 value_repr: String::new(),

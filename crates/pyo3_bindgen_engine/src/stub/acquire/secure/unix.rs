@@ -5,25 +5,25 @@
 //! concurrent rename or symlink swap. These syscalls pin each directory step and apply
 //! `O_NOFOLLOW` at the open boundary; the safe parent retains ownership and policy.
 
+use std::ffi::OsStr;
 use std::fs::File;
+use std::io::ErrorKind;
+use std::mem::MaybeUninit;
 use std::path::{Component, Path};
+use std::{env, io};
 
-fn openat_nofollow(
-    directory: &File,
-    name: &std::ffi::OsStr,
-    flags: libc::c_int,
-) -> std::io::Result<File> {
+fn openat_nofollow(directory: &File, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    let name = CString::new(name.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let name =
+        CString::new(name.as_bytes()).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
     // SAFETY: `directory` owns a live directory descriptor and `name` is NUL-terminated.
     let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0) };
     if fd < 0 {
-        let error = std::io::Error::last_os_error();
+        let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ENOTDIR) {
-            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            let mut metadata = MaybeUninit::<libc::stat>::uninit();
             // SAFETY: the pointer is writable and `name` is NUL-terminated.
             let result = unsafe {
                 libc::fstatat(
@@ -37,7 +37,7 @@ fn openat_nofollow(
                 // SAFETY: `fstatat` initialized metadata after returning success.
                 let metadata = unsafe { metadata.assume_init() };
                 if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-                    return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
                 }
             }
         }
@@ -52,11 +52,11 @@ const DIRECTORY_FLAGS: libc::c_int =
 const REGULAR_FILE_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
-fn invalid_input() -> std::io::Error {
-    std::io::Error::from(std::io::ErrorKind::InvalidInput)
+fn invalid_input() -> io::Error {
+    io::Error::from(ErrorKind::InvalidInput)
 }
 
-fn open_root() -> std::io::Result<File> {
+fn open_root() -> io::Result<File> {
     use std::os::fd::FromRawFd;
     // SAFETY: the literal is NUL-terminated; the returned descriptor is checked below.
     let root_fd = unsafe {
@@ -66,27 +66,27 @@ fn open_root() -> std::io::Result<File> {
         )
     };
     if root_fd < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `root_fd` is a new descriptor and ownership transfers to `File`.
     Ok(unsafe { File::from_raw_fd(root_fd) })
 }
 
 /// The directory entry one absolute-path component opens, if any.
-fn directory_step(component: Component<'_>) -> std::io::Result<Option<&std::ffi::OsStr>> {
+fn directory_step(component: Component<'_>) -> io::Result<Option<&OsStr>> {
     match component {
         Component::RootDir | Component::CurDir => Ok(None),
         Component::Normal(part) => Ok(Some(part)),
-        Component::ParentDir => Ok(Some(std::ffi::OsStr::new(".."))),
+        Component::ParentDir => Ok(Some(OsStr::new(".."))),
         Component::Prefix(_) => Err(invalid_input()),
     }
 }
 
-pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> std::io::Result<File> {
+pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> io::Result<File> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()?.join(path)
+        env::current_dir()?.join(path)
     };
     let mut directory = open_root()?;
     for component in absolute.components() {
@@ -97,7 +97,7 @@ pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> std::io:
     Ok(directory)
 }
 
-fn normal_components(relative: &Path) -> std::io::Result<Vec<&std::ffi::OsStr>> {
+fn normal_components(relative: &Path) -> io::Result<Vec<&OsStr>> {
     relative
         .components()
         .map(|component| match component {
@@ -107,7 +107,7 @@ fn normal_components(relative: &Path) -> std::io::Result<Vec<&std::ffi::OsStr>> 
         .collect()
 }
 
-fn open_parents(directory: &File, parents: &[&std::ffi::OsStr]) -> std::io::Result<File> {
+fn open_parents(directory: &File, parents: &[&OsStr]) -> io::Result<File> {
     let mut current = directory.try_clone()?;
     for parent in parents {
         current = openat_nofollow(&current, parent, DIRECTORY_FLAGS)?;
@@ -118,7 +118,7 @@ fn open_parents(directory: &File, parents: &[&std::ffi::OsStr]) -> std::io::Resu
 pub(in crate::stub::acquire) fn open_regular_at(
     directory: &File,
     relative: &Path,
-) -> std::io::Result<File> {
+) -> io::Result<File> {
     let components = normal_components(relative)?;
     let (last, parents) = components.split_last().ok_or_else(invalid_input)?;
     let current = open_parents(directory, parents)?;
@@ -130,7 +130,7 @@ pub(in crate::stub::acquire) fn open_regular_at(
 }
 
 #[must_use]
-pub(in crate::stub::acquire) fn is_nofollow_symlink(error: &std::io::Error) -> bool {
+pub(in crate::stub::acquire) fn is_nofollow_symlink(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ELOOP)
 }
 
@@ -138,14 +138,16 @@ pub(in crate::stub::acquire) fn is_nofollow_symlink(error: &std::io::Error) -> b
 mod tests {
     use super::{is_nofollow_symlink, open_directory_nofollow, open_regular_at};
     use crate::bounded_consumer::OwnedTempDir;
+    use std::fs::File;
     use std::io::{ErrorKind, Read};
     use std::os::unix::fs::{MetadataExt, symlink};
     use std::path::Path;
+    use std::{env, fs, io};
 
     fn tree() -> OwnedTempDir {
         let root = OwnedTempDir::allocate("secure_unix").expect("temporary root");
-        std::fs::create_dir_all(root.path().join("a/b")).expect("directories");
-        std::fs::write(root.path().join("a/b/file.pyi"), "nested").expect("file");
+        fs::create_dir_all(root.path().join("a/b")).expect("directories");
+        fs::write(root.path().join("a/b/file.pyi"), "nested").expect("file");
         symlink(root.path().join("a"), root.path().join("linked_dir")).expect("dir link");
         symlink(
             root.path().join("a/b/file.pyi"),
@@ -155,17 +157,17 @@ mod tests {
         root
     }
 
-    fn inode(file: &std::fs::File) -> (u64, u64) {
+    fn inode(file: &File) -> (u64, u64) {
         let metadata = file.metadata().expect("metadata");
         (metadata.dev(), metadata.ino())
     }
 
     fn path_inode(path: &Path) -> (u64, u64) {
-        let metadata = std::fs::metadata(path).expect("metadata");
+        let metadata = fs::metadata(path).expect("metadata");
         (metadata.dev(), metadata.ino())
     }
 
-    fn read(mut file: std::fs::File) -> String {
+    fn read(mut file: File) -> String {
         let mut text = String::new();
         file.read_to_string(&mut text).expect("read");
         text
@@ -181,7 +183,7 @@ mod tests {
         );
         assert_eq!(
             inode(&open_directory_nofollow(Path::new(".")).expect("relative path")),
-            path_inode(&std::env::current_dir().expect("current directory"))
+            path_inode(&env::current_dir().expect("current directory"))
         );
     }
 
@@ -230,11 +232,11 @@ mod tests {
         assert_eq!(missing.kind(), ErrorKind::NotFound);
     }
 
-    fn close_on_exec(file: &std::fs::File) -> bool {
+    fn close_on_exec(file: &File) -> bool {
         use std::os::fd::AsRawFd;
         // SAFETY: `file` owns a live descriptor; `F_GETFD` only reads its flags.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0, "{:?}", std::io::Error::last_os_error());
+        assert!(flags >= 0, "{:?}", io::Error::last_os_error());
         flags & libc::FD_CLOEXEC != 0
     }
 

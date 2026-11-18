@@ -2,13 +2,15 @@
 
 use super::{EmissionPolicy, PlanEmission, TokenStreamMetadata, generation};
 use crate::bounded_consumer;
+use crate::external_ir::ExternalIrState;
 use crate::normalized::{self, AcquisitionFacts, NormalizationInput, NormalizedPlan};
 use crate::resource::BudgetTracker;
 use crate::syntax::common::function_definition::{MemberLocation, SignatureResult};
 use crate::typing::into_rs::{ReferenceTarget, Resolution};
+use pyo3::ffi::Py_IsInitialized;
 use std::collections::BTreeSet;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 fn fixture() -> crate::SchemaIr {
     serde_json::from_str(include_str!(
@@ -23,7 +25,7 @@ fn generate() -> PlanEmission {
         generate_preludes: false,
         ..crate::Config::default()
     };
-    let finish = crate::external_ir::ExternalIrState::register(None, fixture())
+    let finish = ExternalIrState::register(None, fixture())
         .finish(&cfg)
         .expect("reference fixture external IR must finish registration");
     assert_eq!(finish.validation_lowering_passes, 1);
@@ -148,12 +150,11 @@ fn selection_observations_use_real_aliases_and_inherited_annotation_scopes() {
 #[test]
 fn selection_observation_consumers_run_without_initializing_generation_python() {
     const CHILD: &str = "PYO3_BINDGEN_REFERENCE_CONSUMER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if env::var_os(CHILD).is_none() {
         let mut directory = bounded_consumer::OwnedTempDir::allocate("reference_child")
             .expect("reference child temp directory must be allocated");
-        let mut command = Command::new(
-            std::env::current_exe().expect("current test executable must be available"),
-        );
+        let mut command =
+            Command::new(env::current_exe().expect("current test executable must be available"));
         command.args([
             "--exact",
             "emission::reference_tests::selection_observation_consumers_run_without_initializing_generation_python",
@@ -171,12 +172,12 @@ fn selection_observation_consumers_run_without_initializing_generation_python() 
         return;
     }
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
     let emitted = generate();
     let artifact = crate::RustArtifact::from_tokens(emitted.generated.tokens)
         .expect("reference consumer artifact must be created");
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
     let mut consumer = bounded_consumer::OwnedTempDir::allocate("reference_consumer")
         .expect("reference consumer temp directory must be allocated");
     fs::create_dir(consumer.path().join("src"))
@@ -198,7 +199,7 @@ fn selection_observation_consumers_run_without_initializing_generation_python() 
             "[package]\nname = \"reference_consumer\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={}\", features = [\"auto-initialize\"] }}\n",
             env!("PYO3_BINDGEN_PYO3_VERSION"),
         )).expect("reference consumer manifest must be written");
-        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())
@@ -214,5 +215,5 @@ fn selection_observation_consumers_run_without_initializing_generation_python() 
         );
     }
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
 }

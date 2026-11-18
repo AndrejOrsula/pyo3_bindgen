@@ -1,9 +1,23 @@
 #![allow(clippy::unwrap_used)]
+#[cfg(feature = "numpy")]
+use pyo3::types::PyDict;
+#[cfg(feature = "numpy")]
+use pyo3::types::PyModule;
+#[cfg(feature = "numpy")]
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
+#[cfg(feature = "numpy")]
+use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 #[cfg(feature = "numpy")]
 use serde_json::Value;
 #[cfg(feature = "numpy")]
+use std::env;
+#[cfg(feature = "numpy")]
+use std::ffi::CString;
+#[cfg(feature = "numpy")]
 use std::fs;
+#[cfg(feature = "numpy")]
+use std::path::Path;
 #[cfg(feature = "numpy")]
 use std::process::Command;
 
@@ -65,15 +79,11 @@ fn report_missing_numpy_runtime(test: &str) {
 #[test]
 fn typed_numpy_is_opt_in_fixed_rank_and_analysis_tracked() {
     let baseline = codegen()
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     let disabled = codegen()
         .with_generation_options(GenerationOptions::new().with_typed_numpy(false))
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     assert_eq!(
         disabled.analyzed().generated().artifact.bytes(),
@@ -87,9 +97,7 @@ fn typed_numpy_is_opt_in_fixed_rank_and_analysis_tracked() {
                 .with_typed_numpy(true)
                 .with_call_builders(true),
         )
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     let rust = enabled.analyzed().generated().artifact.contents();
     assert!(rust.contains("PyArray2<::core::primitive::f32>"), "{rust}");
@@ -202,8 +210,7 @@ fn assert_typed_numpy_runtime(generated: &str) {
     let mut directory = bounded_consumer::OwnedTempDir::allocate("typed_numpy_runtime").unwrap();
     let root = directory.path();
     fs::create_dir(root.join("src")).unwrap();
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/numpy_consumer");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/numpy_consumer");
     for (source, destination) in [
         ("Cargo.toml.fixture", "Cargo.toml"),
         ("Cargo.lock.fixture", "Cargo.lock"),
@@ -266,7 +273,7 @@ mod typed_numpy_runtime_tests {{
 "#
     );
     fs::write(root.join("src/lib.rs"), source).unwrap();
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .arg("test")
         .args(["--quiet", "--locked"])
@@ -423,7 +430,7 @@ fn typed_numpy_report_and_selection_identity_include_static_dtype_facts() {
         selected_float64,
     ) = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).unwrap();
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             pyo3::ffi::c_str!("import numpy as np, typing\ndef echo(value): return value\n"),
             pyo3::ffi::c_str!("numpy_identity.py"),
@@ -431,9 +438,9 @@ fn typed_numpy_report_and_selection_identity_include_static_dtype_facts() {
         )
         .unwrap();
         let function = module.getattr("echo").unwrap();
-        let observations = pyo3::types::PyDict::new(py);
+        let observations = PyDict::new(py);
         let set_dtype = |dtype: &str| {
-            let expression = std::ffi::CString::new(format!(
+            let expression = CString::new(format!(
                 "np.ndarray[typing.Tuple[int, int], np.dtype[np.{dtype}]]"
             ))
             .unwrap();
@@ -449,9 +456,7 @@ fn typed_numpy_report_and_selection_identity_include_static_dtype_facts() {
                 .with_generation_options(GenerationOptions::new().with_typed_numpy(typed_numpy));
             if selected {
                 codegen = codegen
-                    .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
-                        "numpy_identity.echo",
-                    ]))
+                    .with_selection(SelectionOptions::new(["numpy_identity.echo"]))
                     .unwrap();
             }
             codegen = codegen.module(&module).unwrap();

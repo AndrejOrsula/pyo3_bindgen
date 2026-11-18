@@ -5,8 +5,8 @@ use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
 };
 use sha2::Digest;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -710,8 +710,7 @@ fn run_consumer(live: &str, replay: &str, selected: &str, open_string: &str, mai
             ),
         )
         .unwrap();
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())

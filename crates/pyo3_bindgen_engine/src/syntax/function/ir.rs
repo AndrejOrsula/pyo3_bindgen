@@ -3,13 +3,14 @@
 
 use super::{Function, FunctionType, MethodType, Parameter, ParameterKind};
 use crate::annotation::{
-    AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, CallableKind,
-    ParameterObservation, ParseFacts,
+    AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, AsyncRole,
+    CallableKind, ParameterObservation, ParseFacts,
 };
 use crate::report::DomainDiagnostic;
-use crate::syntax::{Ident, Path};
-use crate::typing::Type;
-use crate::{Config, Result};
+use crate::schema::FunctionIr;
+use crate::syntax::{Ident, IrAnnotationTypes, Path};
+use crate::typing::{Type, literal_union};
+use crate::{Config, Result, lexical, report, schema};
 
 const IR_FORCED_CUSTOM_PREFIX: &str = "\0pyo3_bindgen.ir_custom\0";
 
@@ -17,10 +18,7 @@ impl FunctionType {
     /// Resolve a generic [`crate::schema::FunctionKindIr`] into a [`FunctionType`],
     /// supplying the owning class path for methods (ignored for free functions).
     #[must_use]
-    pub(crate) fn from_ir_kind(
-        kind: &crate::schema::FunctionKindIr,
-        class_path: Option<&Path>,
-    ) -> Self {
+    pub(crate) fn from_ir_kind(kind: &schema::FunctionKindIr, class_path: Option<&Path>) -> Self {
         use crate::schema::{FunctionKindIr, MethodKindIr};
         match kind {
             FunctionKindIr::Function => Self::Function,
@@ -40,8 +38,8 @@ impl FunctionType {
     }
 }
 
-impl From<crate::schema::ParameterKindIr> for ParameterKind {
-    fn from(kind: crate::schema::ParameterKindIr) -> Self {
+impl From<schema::ParameterKindIr> for ParameterKind {
+    fn from(kind: schema::ParameterKindIr) -> Self {
         use crate::schema::ParameterKindIr;
         match kind {
             ParameterKindIr::PositionalOnly => Self::PositionalOnly,
@@ -62,10 +60,10 @@ impl Function {
     /// so the output is byte-identical to the live path for an equivalent signature.
     pub(crate) fn from_ir(
         _cfg: &Config,
-        ir: &crate::schema::FunctionIr,
+        ir: &FunctionIr,
         mut typ: FunctionType,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        local_annotation_types: &crate::syntax::IrAnnotationTypes,
+        local_annotation_types: &IrAnnotationTypes,
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
@@ -98,8 +96,8 @@ impl Function {
                 Some(receiver)
                     if !matches!(
                         receiver.kind,
-                        crate::schema::ParameterKindIr::PositionalOnly
-                            | crate::schema::ParameterKindIr::PositionalOrKeyword
+                        schema::ParameterKindIr::PositionalOnly
+                            | schema::ParameterKindIr::PositionalOrKeyword
                     ) =>
                 {
                     return Err(crate::PyBindgenError::CodegenError(format!(
@@ -180,18 +178,18 @@ impl Function {
         );
         if async_constructor
             && facts
-                .get_async_callable(&name.to_py(), crate::annotation::AsyncRole::Callable)
+                .get_async_callable(&name.to_py(), AsyncRole::Callable)
                 .is_some()
         {
-            facts.remove_async_callable(&name.to_py(), crate::annotation::AsyncRole::Callable);
-            crate::report::warn(
+            facts.remove_async_callable(&name.to_py(), AsyncRole::Callable);
+            report::warn(
                 diagnostics,
                 "async_constructor_unsupported",
                 name.to_py(),
                 "async task adapters are unavailable for constructors because their Rust ABI returns the constructed wrapper, not a coroutine handle",
             );
         } else if let Some(mut async_fact) = facts
-            .get_async_callable(&name.to_py(), crate::annotation::AsyncRole::Callable)
+            .get_async_callable(&name.to_py(), AsyncRole::Callable)
             .cloned()
         {
             if let Some(spelling) = async_fact.source_spelling.as_deref() {
@@ -268,11 +266,9 @@ impl Function {
             AnnotationObservation::Absent
         } else {
             let (literal_union_spelling, literal_union_fallback) = if literal_unions {
-                match crate::typing::literal_union::parse_static(spelling) {
+                match literal_union::parse_static(spelling) {
                     Ok(plan) if plan.uses_helper() => (Some(spelling.to_owned()), None),
-                    Err(reason)
-                        if crate::typing::literal_union::is_candidate_spelling(spelling) =>
-                    {
+                    Err(reason) if literal_union::is_candidate_spelling(spelling) => {
                         (Some(spelling.to_owned()), Some(reason))
                     }
                     Ok(_) | Err(_) => (None, None),
@@ -374,7 +370,7 @@ impl Function {
 
     pub(crate) fn parse_ir_annotation(
         annotation: &str,
-        local_annotation_types: &crate::syntax::IrAnnotationTypes,
+        local_annotation_types: &IrAnnotationTypes,
     ) -> Result<Type> {
         Self::parse_ir_annotation_with_facts(
             annotation,
@@ -385,7 +381,7 @@ impl Function {
 
     pub(crate) fn parse_ir_annotation_with_facts(
         annotation: &str,
-        local_annotation_types: &crate::syntax::IrAnnotationTypes,
+        local_annotation_types: &IrAnnotationTypes,
         parse_facts: &mut ParseFacts,
     ) -> Result<Type> {
         let bytes = annotation.as_bytes();
@@ -405,7 +401,7 @@ impl Function {
         while index < bytes.len() {
             let in_literal = literal_brackets.last() == Some(&true);
             if let Some(end) = in_literal
-                .then(|| crate::lexical::quoted_span_end(annotation, index))
+                .then(|| lexical::quoted_span_end(annotation, index))
                 .flatten()
             {
                 rewritten.push_str(&annotation[index..end]);
@@ -524,13 +520,14 @@ impl Function {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::IrAnnotationTypes;
 
     fn parse_with(annotation: &str, mapped: bool) -> Type {
         let mut local_mapping = rustc_hash::FxHashMap::default();
         if mapped {
             local_mapping.insert("Color".to_owned(), "literal_color.Color".to_owned());
         }
-        let local_types = crate::syntax::IrAnnotationTypes::new(local_mapping);
+        let local_types = IrAnnotationTypes::new(local_mapping);
         Function::parse_ir_annotation_with_facts(
             annotation,
             &local_types,

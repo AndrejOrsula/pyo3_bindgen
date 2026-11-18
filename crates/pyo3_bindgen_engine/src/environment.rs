@@ -1,5 +1,9 @@
 //! Immutable build facts, independent of Python initialization and current environment variables.
 
+use crate::analysis;
+#[cfg(not(any(PyPy, GraalPy, RustPython)))]
+use std::ffi::{CStr, c_char};
+
 /// Facts recorded when the engine was compiled, separate from a running interpreter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildInfo {
@@ -46,7 +50,7 @@ impl BuildInfo {
     /// the feature directly. This uses the same projection as observed analysis identities.
     #[must_use]
     pub fn effective_features(&self) -> Vec<&'static str> {
-        crate::analysis::effective_features()
+        analysis::effective_features()
     }
 }
 
@@ -206,12 +210,8 @@ pub fn linked_python_metadata() -> Option<LinkedPythonMetadata> {
         // NUL-terminated C string, as required by `CStr::from_ptr`; null is checked
         // before conversion. The static storage remains valid while copied below.
         unsafe {
-            let string = |value: *const std::ffi::c_char| {
-                (!value.is_null()).then(|| {
-                    std::ffi::CStr::from_ptr(value)
-                        .to_string_lossy()
-                        .into_owned()
-                })
+            let string = |value: *const c_char| {
+                (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned())
             };
             Some(LinkedPythonMetadata {
                 version: string(ffi::Py_GetVersion()),

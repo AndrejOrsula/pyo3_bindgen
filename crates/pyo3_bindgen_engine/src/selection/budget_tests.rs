@@ -9,7 +9,8 @@ use crate::schema::{
     ParameterKindIr, SchemaIr,
 };
 use crate::syntax::{IrSchemaAnnotations, Module, Path};
-use crate::{Config, GenerationBudget, PyBindgenError};
+use crate::{Config, GenerationBudget, PyBindgenError, schema_validation};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 fn budget(max_model_nodes: usize) -> GenerationBudget {
@@ -103,7 +104,7 @@ fn run_inventory(
     cfg: &Config,
     meter: &mut SelectionMeter<'_>,
 ) -> Result<SourceInventory, SelectionResourceError> {
-    let validated = crate::schema_validation::validate_schema(schema, cfg)
+    let validated = schema_validation::validate_schema(schema, cfg)
         .expect("budget test schema passes validation");
     SourceInventory::from_validated_metered(&validated, meter)
 }
@@ -164,7 +165,7 @@ fn live_inventory_sidecar_exact_budget_passes_and_one_less_is_typed() {
         Path::from_py("budget.Item"),
         vec![Path::from_py("budget.Base")],
         vec![Path::from_py("budget.Base")],
-        std::collections::BTreeMap::from([(String::from("run"), Path::from_py("budget.Item.run"))]),
+        BTreeMap::from([(String::from("run"), Path::from_py("budget.Item.run"))]),
     );
 
     let mut unbounded = SelectionMeter::unbounded();

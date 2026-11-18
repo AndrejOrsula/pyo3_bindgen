@@ -1,6 +1,6 @@
 use super::{Ident, Path};
-use crate::Config;
 use crate::report::DomainDiagnostic;
+use crate::{Config, report};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct TypeVar {
@@ -33,7 +33,7 @@ impl TypeVar {
                 } else {
                     // Sanitize the type variable name
                     let new_name = Ident::from_rs(&ident.to_string());
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "type_var_invalid_ident_renamed",
                         self.name.to_py(),
@@ -49,7 +49,7 @@ impl TypeVar {
                     ident
                 }
             } else {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "type_var_invalid_ident_skipped",
                     self.name.to_py(),

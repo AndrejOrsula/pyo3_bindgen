@@ -7,6 +7,8 @@ use super::{
     SelectionError, SourceInventory, SourceProjection, SourceProjectionError,
 };
 use crate::Config;
+use crate::normalized::NormalizedPlan;
+use crate::planning::Ident;
 use crate::syntax::{Class, ImportMode, ImportModeView, Module, Path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,7 +85,7 @@ impl SourceInventory {
 
     pub(in crate::selection) fn project_plan_metered<'a>(
         &self,
-        plan: &'a crate::normalized::NormalizedPlan<'_>,
+        plan: &'a NormalizedPlan<'_>,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<SourceProjection<'a>, SourceProjectionError> {
         meter.entry().map_err(SourceProjectionError::Resource)?;
@@ -293,8 +295,7 @@ impl SourceInventory {
                 }) else {
                     continue;
                 };
-                let lookup_path =
-                    class_path.concat(&Path::from(crate::planning::Ident::from_py(&member_name)));
+                let lookup_path = class_path.concat(&Path::from(Ident::from_py(&member_name)));
                 if declaring_owner == *class_path || declarations.contains_key(&lookup_path) {
                     continue;
                 }

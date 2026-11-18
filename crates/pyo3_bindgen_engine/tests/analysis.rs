@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use pyo3_bindgen_engine::analysis::{
-    AnnotationStatus, GenerationAnalysis, PositionKind, Reason, TypeOrigin,
+    AnnotationStatus, GenerationAnalysis, PositionKind, Reason, TypeOrigin, TypePosition,
 };
 use pyo3_bindgen_engine::{Codegen, Config, SchemaIr};
 use std::fmt::Write as _;
@@ -30,7 +30,7 @@ fn position<'a>(
     analysis: &'a GenerationAnalysis,
     symbol: &str,
     kind: PositionKind,
-) -> &'a pyo3_bindgen_engine::analysis::TypePosition {
+) -> &'a TypePosition {
     analysis
         .positions()
         .iter()

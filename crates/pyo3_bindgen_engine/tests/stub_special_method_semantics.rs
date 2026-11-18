@@ -5,8 +5,8 @@ use pyo3_bindgen_engine::{
     Codegen, FunctionKindIr, MethodKindIr, ParameterKindIr, StubOptions, StubTargetProfile,
     produce_stubs,
 };
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -230,7 +230,7 @@ fn generated_new_call_passes_cls_once_and_retains_the_explicit_parameter() -> Py
         ),
     )
     .unwrap();
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet", "--", "--nocapture"])
         .current_dir(consumer.path())

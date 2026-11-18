@@ -71,6 +71,7 @@ impl EnumSourceFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema_validation;
 
     #[test]
     fn raw_enum_capture_bounds_each_variant_and_alias_before_cloning() {
@@ -84,7 +85,7 @@ mod tests {
         }]}))
         .expect("enum source fixture deserializes");
         let config = crate::Config::default();
-        let validated = crate::schema_validation::validate_schema(&schema, &config)
+        let validated = schema_validation::validate_schema(&schema, &config)
             .expect("enum source fixture validates");
         for maximum in [0, 3, 4] {
             let result = EnumSourceFacts::from_validated(

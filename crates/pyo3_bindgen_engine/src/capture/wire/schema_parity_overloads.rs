@@ -6,6 +6,7 @@ use crate::{FunctionKindIr, MethodKindIr, ParameterIr};
 use std::collections::BTreeMap;
 
 use crate::schema_parity_support::callable as callable_fixture;
+use jsonschema::draft202012;
 
 fn group(kind: FunctionKindIr) -> OverloadGroup {
     let name = callable_fixture::function_name(&kind);
@@ -72,9 +73,5 @@ fn unknown_method_kind_is_outside_overload_wire_contract() {
     })
     .unwrap();
     let fragment = serde_json::json!({"$defs": schema["$defs"], "$ref": "#/$defs/function_kind"});
-    assert!(
-        !jsonschema::draft202012::new(&fragment)
-            .unwrap()
-            .is_valid(&value)
-    );
+    assert!(!draft202012::new(&fragment).unwrap().is_valid(&value));
 }

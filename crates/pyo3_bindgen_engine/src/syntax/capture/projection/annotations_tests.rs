@@ -4,6 +4,8 @@ use crate::annotation::PropertyAccessor;
 use crate::planning::Path;
 use crate::schema::ModuleIr;
 use crate::syntax::{IrSchemaAnnotations, Module};
+#[cfg(test)]
+use std::slice;
 
 #[test]
 fn missing_observations_keep_types_and_report_each_annotation_loss() {
@@ -55,7 +57,7 @@ fn getter_fallback_keeps_the_getters_annotation_scope() {
     let mut module = Module::from_ir_in_schema(
         &cfg,
         &ir,
-        &IrSchemaAnnotations::new(std::slice::from_ref(&ir)),
+        &IrSchemaAnnotations::new(slice::from_ref(&ir)),
         &mut facts,
     )
     .expect("construct acquired module and observations");

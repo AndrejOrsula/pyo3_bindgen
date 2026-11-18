@@ -1,7 +1,9 @@
 use super::StubTargetProfile;
-use crate::{ClassIr, FunctionIr, FunctionKindIr, ModuleIr, PropertyIr, SchemaIr};
+use crate::{ClassIr, FunctionIr, FunctionKindIr, ModuleIr, PropertyIr, SchemaIr, stub_manifest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io;
+use std::io::Write;
 use thiserror::Error;
 
 const SCHEMA_HASH_ALGORITHM: &str = "pyo3_bindgen.schema_ir.serde_json";
@@ -52,16 +54,16 @@ fn serialized_size<T: Serialize>(value: &T) -> Result<usize, StubFailure> {
 
 struct ByteCounter(usize);
 
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self
             .0
             .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("serialized byte count overflow"))?;
+            .ok_or_else(|| io::Error::other("serialized byte count overflow"))?;
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -400,9 +402,7 @@ impl StubOutput {
     ///
     /// Returns an error if metadata exceeds the replay format limits or serialization fails.
     pub fn to_json(&self) -> Result<String, StubFailure> {
-        if crate::stub_manifest::check_module_depth(&self.schema).is_err()
-            || !self.wire_metadata_valid()
-        {
+        if stub_manifest::check_module_depth(&self.schema).is_err() || !self.wire_metadata_valid() {
             return Err(StubFailure::Limit(
                 "static stub metadata exceeds the replay format limits".to_owned(),
             ));
@@ -433,7 +433,7 @@ impl StubOutput {
                 },
             },
         };
-        if serialized_size(&document.extensions.stub)? > crate::stub_manifest::MAX_BYTES {
+        if serialized_size(&document.extensions.stub)? > stub_manifest::MAX_BYTES {
             return Err(StubFailure::Limit(
                 "static stub manifest exceeds its replay byte limit".to_owned(),
             ));
@@ -443,10 +443,10 @@ impl StubOutput {
     }
 
     fn wire_metadata_valid(&self) -> bool {
-        let sources_valid = self.sources.len() <= crate::stub_manifest::MAX_SOURCES
+        let sources_valid = self.sources.len() <= stub_manifest::MAX_SOURCES
             && self.sources.iter().all(|source| {
                 u64::try_from(source.bytes).is_ok_and(|bytes| {
-                    crate::stub_manifest::valid_stub_source(&source.path, &source.sha256, bytes)
+                    stub_manifest::valid_stub_source(&source.path, &source.sha256, bytes)
                 })
             })
             && self
@@ -455,10 +455,10 @@ impl StubOutput {
                 .try_fold(0_u64, |sum, source| {
                     sum.checked_add(u64::try_from(source.bytes).ok()?)
                 })
-                .is_some_and(|bytes| bytes <= crate::stub_manifest::MAX_TOTAL_SOURCE_BYTES);
-        let diagnostics_valid = self.diagnostics.len() <= crate::stub_manifest::MAX_DIAGNOSTICS
+                .is_some_and(|bytes| bytes <= stub_manifest::MAX_TOTAL_SOURCE_BYTES);
+        let diagnostics_valid = self.diagnostics.len() <= stub_manifest::MAX_DIAGNOSTICS
             && self.diagnostics.iter().all(|diagnostic| {
-                crate::stub_manifest::valid_stub_diagnostic(
+                stub_manifest::valid_stub_diagnostic(
                     &diagnostic.code,
                     &diagnostic.message,
                     diagnostic.path.as_deref(),
@@ -474,7 +474,7 @@ impl StubOutput {
                         .checked_add(diagnostic.message.len())?
                         .checked_add(diagnostic.path.as_ref().map_or(0, String::len))
                 })
-                .is_some_and(|bytes| bytes <= crate::stub_manifest::MAX_DIAGNOSTIC_TEXT_BYTES);
+                .is_some_and(|bytes| bytes <= stub_manifest::MAX_DIAGNOSTIC_TEXT_BYTES);
         sources_valid && diagnostics_valid
     }
 }

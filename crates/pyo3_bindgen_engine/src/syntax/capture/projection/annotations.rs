@@ -3,6 +3,8 @@ use super::{
     ParseCause, Position, Projector, PropertyTypeOrigin, Result, Type, UninspectedReason,
     canonical_annotation_text,
 };
+use crate::annotation::PropertyAccessor;
+use crate::async_metadata::AsyncRole;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -69,8 +71,8 @@ impl Projector<'_> {
                 if !self.async_metadata_sites.contains(&(
                     symbol.to_owned(),
                     match &position {
-                        Position::Getter => crate::async_metadata::AsyncRole::Getter,
-                        _ => crate::async_metadata::AsyncRole::Callable,
+                        Position::Getter => AsyncRole::Getter,
+                        _ => AsyncRole::Callable,
                     },
                 )) =>
             {
@@ -215,9 +217,7 @@ pub(super) fn property_annotation_modules(
             .as_deref()
             .unwrap_or(runtime_module)
             .to_owned(),
-        PropertyTypeOrigin::Annotation => {
-            accessor_module(crate::annotation::PropertyAccessor::Getter)
-        }
+        PropertyTypeOrigin::Annotation => accessor_module(PropertyAccessor::Getter),
         _ => runtime_module.to_owned(),
     };
     let setter_module = match setter_origin {
@@ -226,9 +226,7 @@ pub(super) fn property_annotation_modules(
             .unwrap_or(runtime_module)
             .to_owned(),
         PropertyTypeOrigin::Getter => getter_module.clone(),
-        PropertyTypeOrigin::Annotation => {
-            accessor_module(crate::annotation::PropertyAccessor::Setter)
-        }
+        PropertyTypeOrigin::Annotation => accessor_module(PropertyAccessor::Setter),
         _ => runtime_module.to_owned(),
     };
     (getter_module, setter_module)

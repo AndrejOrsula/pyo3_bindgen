@@ -362,12 +362,13 @@ fn over_limit(limit: EnumValueLimit, observed: usize, maximum: usize) -> LiveEnu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::types::{PyDict, PyTuple};
     use std::ffi::CString;
 
     fn inspect(source: &str, requested: RequestedFamily) -> PyResult<LiveEnumValuesResult> {
         Python::initialize();
         Python::attach(|py| {
-            let globals = pyo3::types::PyDict::new(py);
+            let globals = PyDict::new(py);
             py.run(
                 CString::new(source).unwrap().as_c_str(),
                 Some(&globals),
@@ -383,7 +384,7 @@ mod tests {
             let mut members = Vec::new();
             for item in members_map.try_iter()? {
                 let (name, member) = item.and_then(|item| {
-                    let tuple = item.cast_into::<pyo3::types::PyTuple>()?;
+                    let tuple = item.cast_into::<PyTuple>()?;
                     Ok((tuple.get_item(0)?.extract::<String>()?, tuple.get_item(1)?))
                 })?;
                 let value = member.getattr(pyo3::intern!(py, "value"))?;

@@ -1,5 +1,6 @@
 //! This integration binary deliberately contains no live-generation test.
 
+use pyo3::ffi::Py_IsInitialized;
 use pyo3_bindgen_engine::Codegen;
 use pyo3_bindgen_engine::analysis::{AnalysisOutputOptions, PrecisionPolicy, Reason};
 
@@ -7,7 +8,7 @@ use pyo3_bindgen_engine::analysis::{AnalysisOutputOptions, PrecisionPolicy, Reas
 fn observed_external_ir_never_initializes_python() {
     // SAFETY: Py_IsInitialized is a public interpreter-state query requiring no
     // attachment. This binary performs no Python initialization or finalization.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
     let schema = serde_json::from_str(
         r#"{"modules":[{"name":"execution_free","is_package":false,
         "functions":[{"name":"execution_free.f","kind":"Function","return_type":"Any"}]
@@ -62,5 +63,5 @@ fn observed_external_ir_never_initializes_python() {
     );
     // SAFETY: Py_IsInitialized is a public interpreter-state query requiring no
     // attachment. This binary performs no Python initialization or finalization.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
 }

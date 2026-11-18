@@ -1,6 +1,8 @@
 use pyo3::types::{PyAnyMethods, PyModule};
 use pyo3_bindgen_engine::capture::{CaptureLossReason, CaptureOptions};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
+use std::env;
+use std::ffi::CString;
 use std::process::Command;
 
 const CHILD_CASE_ENV: &str = "PYO3_BINDGEN_OVERLOAD_IMPORT_FAILURE_CASE";
@@ -8,10 +10,10 @@ const CHILD_RESULT_PREFIX: &str = "OVERLOAD_IMPORT_FAILURE_CHILD_RESULT=";
 
 #[test]
 fn overload_import_failures_are_classified_through_live_capture_in_children() {
-    let Ok(case) = std::env::var(CHILD_CASE_ENV) else {
+    let Ok(case) = env::var(CHILD_CASE_ENV) else {
         let child_test = "overload_import_failures_are_classified_through_live_capture_in_children";
         for case in ["missing", "nested"] {
-            let output = Command::new(std::env::current_exe().expect("test executable path"))
+            let output = Command::new(env::current_exe().expect("test executable path"))
                 .args(["--exact", child_test, "--nocapture"])
                 .env(CHILD_CASE_ENV, case)
                 .output()
@@ -50,7 +52,7 @@ fn overload_import_failures_are_classified_through_live_capture_in_children() {
         let hook_source = format!(
             "class MissingTypingExtensionsFinder:\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'typing_extensions':\n            if {case:?} == 'missing':\n                raise ModuleNotFoundError('typing_extensions is absent', name='typing_extensions')\n            raise ModuleNotFoundError('nested dependency is absent', name='missing_dependency')\n"
         );
-        let hook_code = std::ffi::CString::new(hook_source).expect("finder source without NUL");
+        let hook_code = CString::new(hook_source).expect("finder source without NUL");
         let finder_module = PyModule::from_code(
             py,
             hook_code.as_c_str(),

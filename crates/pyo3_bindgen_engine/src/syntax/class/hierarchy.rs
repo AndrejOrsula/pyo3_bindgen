@@ -5,7 +5,9 @@ use super::{CapturedHierarchy, Class};
 use crate::Result;
 use crate::annotation::{AnnotationFacts, ClassAnnotationIssue};
 use crate::syntax::{Function, FunctionType, ImportModeView, MethodType, Path, Property};
+use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
+use pyo3::types::PyType;
 
 impl Class {
     pub(super) fn canonical_live_class_path(typ: &Bound<'_, PyAny>) -> Option<Path> {
@@ -54,7 +56,7 @@ impl Class {
         class: &Path,
         facts: &mut AnnotationFacts,
     ) -> rustc_hash::FxHashSet<Path> {
-        let mut first_by_path: rustc_hash::FxHashMap<Path, *mut pyo3::ffi::PyObject> =
+        let mut first_by_path: rustc_hash::FxHashMap<Path, *mut PyObject> =
             rustc_hash::FxHashMap::default();
         let mut ambiguous = rustc_hash::FxHashSet::default();
         for typ in types {
@@ -79,7 +81,7 @@ impl Class {
     }
 
     pub(super) fn capture_live_direct_bases(
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &Path,
         facts: &mut AnnotationFacts,
     ) -> Result<Vec<Path>> {
@@ -128,7 +130,7 @@ impl Class {
     /// class names, so out-of-scope ancestors keep their members redeclared.
     ///
     pub(super) fn capture_live_hierarchy(
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         methods: &[Function],
         properties: &[Property],
         used_property_annotation_owners: &rustc_hash::FxHashMap<String, Path>,

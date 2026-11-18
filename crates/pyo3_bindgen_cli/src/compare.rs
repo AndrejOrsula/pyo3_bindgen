@@ -7,6 +7,7 @@ use pyo3_bindgen::publication::Request;
 use pyo3_bindgen::{TextArtifact, comparison};
 use serde::Serialize;
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -207,7 +208,7 @@ pub fn run_compare(args: impl IntoIterator<Item = OsString>) -> u8 {
         );
         return 2;
     }
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = io::stdout().lock();
     if stdout
         .write_all(&bytes)
         .and_then(|()| stdout.flush())

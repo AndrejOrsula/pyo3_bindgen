@@ -7,12 +7,13 @@
 use super::*;
 use crate::bounded_consumer::{self, OwnedTempDir};
 use crate::emission::{EmittedBindings, candidate_observation};
-use crate::{Codegen, Config, GenerationBudget, GenerationOptions, RustArtifact};
+use crate::live_operation::LivePolicy;
+use crate::{Codegen, Config, GenerationBudget, GenerationOptions, RustArtifact, live_operation};
 use pyo3::types::PyModule;
 use std::ffi::CString;
-use std::fs;
 use std::process::Command;
 use std::sync::Mutex;
+use std::{env, fs};
 
 const LIVE_CANDIDATES_SOURCE: &str =
     include_str!("../../tests/fixtures/selection/live_candidates.py");
@@ -115,20 +116,17 @@ fn live_config(deduplicate: bool) -> Config {
 }
 
 fn install_fixture() {
-    crate::live_operation::with_attached(
-        crate::live_operation::LivePolicy::from_config(&Config::default()),
-        |py| {
-            let source =
-                CString::new(LIVE_CANDIDATES_SOURCE).expect("live candidate fixture has no NUL");
-            PyModule::from_code(
-                py,
-                source.as_c_str(),
-                c"live_candidates_setup.py",
-                c"live_candidates_setup",
-            )?;
-            Ok(())
-        },
-    )
+    live_operation::with_attached(LivePolicy::from_config(&Config::default()), |py| {
+        let source =
+            CString::new(LIVE_CANDIDATES_SOURCE).expect("live candidate fixture has no NUL");
+        PyModule::from_code(
+            py,
+            source.as_c_str(),
+            c"live_candidates_setup.py",
+            c"live_candidates_setup",
+        )?;
+        Ok(())
+    })
     .expect("live candidate fixture must install");
 }
 
@@ -245,7 +243,7 @@ fn run_consumer(
         .expect("consumer Rust source must be writable");
     write_manifest(consumer, run.edition);
 
-    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(consumer.path())

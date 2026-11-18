@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::types::PyAnyMethods;
-use pyo3_bindgen_engine::capture::{CaptureLossReason, CaptureOptions};
+use pyo3_bindgen_engine::capture::{CaptureLoss, CaptureLossReason, CaptureOptions, CaptureOutput};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationBudget, GenerationOptions, PyBindgenError,
 };
@@ -133,7 +133,7 @@ if _get_overloads is not None:
     )
 }
 
-fn assert_expected_class_discovery(captured: &pyo3_bindgen_engine::capture::CaptureOutput) {
+fn assert_expected_class_discovery(captured: &CaptureOutput) {
     let discovery = captured.manifest().assessment().discovery();
     #[cfg(Py_3_14)]
     {
@@ -165,7 +165,7 @@ fn assert_expected_class_discovery(captured: &pyo3_bindgen_engine::capture::Capt
     }
 }
 
-fn assert_overloads_unavailable_only(captured: &pyo3_bindgen_engine::capture::CaptureOutput) {
+fn assert_overloads_unavailable_only(captured: &CaptureOutput) {
     let losses = captured.manifest().assessment().losses();
     assert_eq!(losses.len(), 4, "{losses:?}");
     assert!(
@@ -175,10 +175,7 @@ fn assert_overloads_unavailable_only(captured: &pyo3_bindgen_engine::capture::Ca
         "unexpected capture losses without an overload provider: {losses:?}"
     );
     assert_eq!(
-        losses
-            .iter()
-            .map(pyo3_bindgen_engine::capture::CaptureLoss::symbol)
-            .collect::<Vec<_>>(),
+        losses.iter().map(CaptureLoss::symbol).collect::<Vec<_>>(),
         [
             "capture_overloads.Box.__init__",
             "capture_overloads.Box.build",
@@ -194,7 +191,7 @@ enum CaptureScenario {
     DisableAfterRegistration,
 }
 
-fn capture(scenario: CaptureScenario) -> pyo3_bindgen_engine::capture::CaptureOutput {
+fn capture(scenario: CaptureScenario) -> CaptureOutput {
     let overloads = matches!(scenario, CaptureScenario::DisableAfterRegistration);
     let codegen = Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_overloads(overloads))
@@ -494,10 +491,7 @@ if _get_overloads is not None:
             "{losses:?}"
         );
         assert_eq!(
-            losses
-                .iter()
-                .map(pyo3_bindgen_engine::capture::CaptureLoss::symbol)
-                .collect::<Vec<_>>(),
+            losses.iter().map(CaptureLoss::symbol).collect::<Vec<_>>(),
             [
                 "capture_overload_annotation_forms.nullable",
                 "capture_overload_annotation_forms.opaque",
@@ -671,7 +665,7 @@ if _get_overloads is not None:
         "capture_overload_shadow.int"
     );
 
-    let replay = |captured: &pyo3_bindgen_engine::capture::CaptureOutput| {
+    let replay = |captured: &CaptureOutput| {
         let envelope: Value = serde_json::from_slice(captured.artifact().bytes())
             .expect("parse the captured overload envelope for replay");
         let extension_json = serde_json::to_vec(&envelope["extensions"])

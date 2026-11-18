@@ -5,19 +5,21 @@ use std::sync::{Arc, Mutex};
 
 use pyo3_bindgen_engine::analysis::PrecisionPolicy;
 use pyo3_bindgen_engine::{Codegen, SchemaIr};
+use std::io;
+use tracing::subscriber;
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0
             .lock()
             .expect("captured trace buffer lock must not be poisoned")
             .extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -42,7 +44,7 @@ fn precision_failure_events_are_correlated_and_precede_success_or_warnings() {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let failure = tracing::subscriber::with_default(subscriber, || {
+        let failure = subscriber::with_default(subscriber, || {
             let schema: SchemaIr = serde_json::from_str(
                 r#"{"modules":[{"name":"precision_trace","is_package":false,
                 "functions":[{"name":"precision_trace.f","kind":"Function","return_type":""}]

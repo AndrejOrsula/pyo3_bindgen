@@ -1,6 +1,8 @@
 //! Capture-manifest parity; `SchemaIr` and acquisition options have their own wire suites.
 use super::*;
+use crate::resource::BudgetTracker;
 use crate::schema_parity_support::{config as config_fixture, schema as schema_support};
+use crate::syntax::capture::Projection;
 use serde_json::Value;
 
 fn losses() -> Vec<CaptureLoss> {
@@ -104,7 +106,7 @@ fn document(implementation: &'static str) -> Value {
     let manifest = manifest(implementation);
     // Exercise the real function-local envelope DTO, then serialize an exhaustive typed
     // manifest with all build-feature spellings instead of this binary's feature subset.
-    let projection = crate::syntax::capture::Projection {
+    let projection = Projection {
         schema: SchemaIr { modules: vec![] },
         losses: manifest.assessment.losses.clone(),
         discovery: manifest.assessment.discovery.clone(),
@@ -112,7 +114,7 @@ fn document(implementation: &'static str) -> Value {
         async_callables: None,
         nested_owners: None,
     };
-    let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+    let budget = BudgetTracker::new(crate::GenerationBudget::default());
     let output = super::super::wire::finish(
         projection,
         config_fixture::config(),

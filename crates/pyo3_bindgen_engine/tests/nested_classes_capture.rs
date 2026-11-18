@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::capture::{CaptureFailureKind, CaptureLossReason, CaptureOptions};
+use pyo3_bindgen_engine::capture::{
+    CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput,
+};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
 };
@@ -56,7 +58,7 @@ Local = make_local_class()
 "#
 }
 
-fn capture(nested: bool, allow_partial: bool) -> pyo3_bindgen_engine::capture::CaptureOutput {
+fn capture(nested: bool, allow_partial: bool) -> CaptureOutput {
     Codegen::new(config())
         .with_generation_options(GenerationOptions::new().with_nested_classes(nested))
         .with_capture(CaptureOptions::default().with_allow_partial(allow_partial))
@@ -67,7 +69,7 @@ fn capture(nested: bool, allow_partial: bool) -> pyo3_bindgen_engine::capture::C
         .expect("nested Python fixture should be captured")
 }
 
-fn capture_default() -> pyo3_bindgen_engine::capture::CaptureOutput {
+fn capture_default() -> CaptureOutput {
     Codegen::new(config())
         .with_capture(CaptureOptions::default().with_allow_partial(true))
         .expect("default capture options should be accepted")

@@ -7,6 +7,8 @@ use pyo3_bindgen::{
     ArtifactStatus, ArtifactUpdate, DeliveryDurability, DeliveryKind, DeliveryState, RunOutcome,
     RustArtifact, TextArtifact,
 };
+use std::time::Duration;
+use std::{ptr, time};
 
 #[path = "test_support/bounded_consumer.rs"]
 #[allow(dead_code)]
@@ -42,7 +44,7 @@ fn text_and_rust_share_one_attempt_and_immutable_bytes() {
     let rust = RustArtifact::from_tokens("pub fn shared() {}".parse().unwrap()).unwrap();
     assert_eq!(rust.as_ref().len(), rust.len());
     let text = rust.as_text();
-    assert!(std::ptr::eq(text.bytes().as_ptr(), rust.bytes().as_ptr()));
+    assert!(ptr::eq(text.bytes().as_ptr(), rust.bytes().as_ptr()));
     assert_eq!(text.hash(), rust.hash());
     for text_first in [false, true] {
         let mut session = request(None, false).start().unwrap();
@@ -139,10 +141,7 @@ fn text_file_publication_preserves_bytes_and_conditional_identity() {
         .write(true)
         .open(&path)
         .unwrap()
-        .set_times(
-            fs::FileTimes::new()
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10)),
-        )
+        .set_times(fs::FileTimes::new().set_modified(time::UNIX_EPOCH + Duration::from_secs(10)))
         .unwrap();
     #[cfg(unix)]
     {

@@ -2,6 +2,7 @@ mod build_support;
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::{env, fs};
 
 fn main() {
     // Expose #[cfg] flags of pyo3
@@ -16,11 +17,11 @@ fn main() {
     // Resolve the manifest root when the binary runs instead of embedding the checkout
     // that originally compiled it, and invalidate cached output when that root changes.
     println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .expect("Cargo must provide CARGO_MANIFEST_DIR to build scripts");
     let version = build_support::resolve_pyo3_version(&manifest_dir.join("Cargo.toml"), |path| {
-        let manifest = std::fs::read_to_string(path).ok()?;
+        let manifest = fs::read_to_string(path).ok()?;
         // A missing tracked file makes Cargo rerun this script on every invocation.
         // Manifests that do not exist are lookup gaps, not build inputs.
         println!("cargo:rerun-if-changed={}", path.display());
@@ -37,14 +38,14 @@ fn write_build_environment() {
     let python = pyo3_build_config::get();
     let abi = python.target_abi();
     println!("cargo:rerun-if-env-changed=RUSTC");
-    let rustc_version = std::env::var_os("RUSTC")
+    let rustc_version = env::var_os("RUSTC")
         .and_then(|rustc| Command::new(rustc).arg("--version").output().ok())
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|version| version.trim().to_owned())
         .filter(|version| !version.is_empty());
-    let host = std::env::var("HOST").expect("Cargo must provide HOST to build scripts");
-    let target = std::env::var("TARGET").expect("Cargo must provide TARGET to build scripts");
+    let host = env::var("HOST").expect("Cargo must provide HOST to build scripts");
+    let target = env::var("TARGET").expect("Cargo must provide TARGET to build scripts");
     // Debug string formatting produces escaped Rust literals, not Cargo directives.
     // Paths/compiler details stay out of the report and generation identity contracts.
     let snapshot = format!(
@@ -79,9 +80,8 @@ fn write_build_environment() {
         library_directory = python.lib_dir(),
         pointer_width = python.pointer_width(),
     );
-    let out = PathBuf::from(
-        std::env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR to build scripts"),
-    );
-    std::fs::write(out.join("build_environment.rs"), snapshot)
+    let out =
+        PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR to build scripts"));
+    fs::write(out.join("build_environment.rs"), snapshot)
         .expect("the build environment snapshot must be writable in OUT_DIR");
 }

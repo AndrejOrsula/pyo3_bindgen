@@ -1,16 +1,18 @@
 use super::annotations::rewrite_numpy_annotation_tokens;
 use super::*;
-use crate::Config;
 use crate::annotation::{AnnotationFacts, AnnotationForm, AnnotationObservation, ParseFacts};
 use crate::syntax::{FunctionImplementation, ImportMode, ImportModeView};
+use crate::{Config, io_utils, runtime_sentinels};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyType};
+use pyo3::types::{PyDict, PyInt, PyList, PyString, PyType};
+use std::ffi::CString;
+use std::{iter, thread};
 
 #[test]
 fn overload_inspection_preserves_deferred_strings_without_extra_evaluator_calls() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
         py.run(
             pyo3::ffi::c_str!(
@@ -48,7 +50,7 @@ def unresolved(value: NeverDefined) -> AlsoNeverDefined: ...
         let callable = globals.get_item("choose").unwrap().unwrap();
         let provider_available = !globals.get_item("provider").unwrap().unwrap().is_none();
         let unresolved = globals.get_item("unresolved").unwrap().unwrap();
-        let inspect = crate::runtime_sentinels::inspect_module(py).unwrap();
+        let inspect = runtime_sentinels::inspect_module(py).unwrap();
         let unresolved_signature = Function::inspect_signature(&inspect, &unresolved).unwrap();
         let unresolved_parameters = unresolved_signature
             .getattr(pyo3::intern!(py, "parameters"))
@@ -130,7 +132,7 @@ fn overload_string_inspection_uses_only_the_public_string_format() {
         if py.version_info() < (3, 14) {
             return;
         }
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
         py.run(
             pyo3::ffi::c_str!(
@@ -159,7 +161,7 @@ declaration.__annotate__ = annotate
         let callable = globals.get_item("choose").unwrap().unwrap();
         let declaration = globals.get_item("declaration").unwrap().unwrap();
         let events = globals.get_item("events").unwrap().unwrap();
-        let inspect = crate::runtime_sentinels::inspect_module(py).unwrap();
+        let inspect = runtime_sentinels::inspect_module(py).unwrap();
         let baseline = Function::inspect_signature(&inspect, &declaration).unwrap();
         assert!(
             baseline
@@ -229,7 +231,7 @@ fn skipped_function_decisions_are_discarded() {
         return_annotation: Type::PyAny,
         docstring: None,
     };
-    let mode = ImportMode::Static(std::iter::once(Path::from_py("decision_skipped")).collect());
+    let mode = ImportMode::Static(iter::once(Path::from_py("decision_skipped")).collect());
     let mode_view = ImportModeView::from(&mode);
     for name in [
         "decision_skipped.Example.unknown",
@@ -282,7 +284,7 @@ fn py_param(name: &str) -> Parameter {
 fn partialmethod_source_supports_legacy_and_dunder_metadata() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
         py.run(
             pyo3::ffi::c_str!(
@@ -350,7 +352,7 @@ fn partialmethod_source_supports_legacy_and_dunder_metadata() {
 fn functools_partial_source_requires_exact_type_identity() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
         py.run(
             pyo3::ffi::c_str!(
@@ -384,9 +386,9 @@ fn functools_partial_source_requires_exact_type_identity() {
 fn bound_method_and_globals_metadata_require_exact_runtime_objects() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
-        let source = std::ffi::CString::new(indoc::indoc! {r#"
+        let source = CString::new(indoc::indoc! {r#"
                 async def async_target(*args):
                     return 1
 
@@ -450,7 +452,7 @@ fn callable_projection_fixture_waits_for_runtime_restoration() {
     let (started_tx, started_rx) = mpsc::channel();
     let (finished_tx, finished_rx) = mpsc::channel();
     let (worker, observation) = Python::attach(|py| {
-        let permit = crate::io_utils::acquire_python_runtime(py)
+        let permit = io_utils::acquire_python_runtime(py)
             .expect("Python runtime permit should be available");
         let inspect = py
             .import(pyo3::intern!(py, "inspect"))
@@ -461,7 +463,7 @@ fn callable_projection_fixture_waits_for_runtime_restoration() {
         inspect
             .delattr("iscoroutine")
             .expect("remove inspect.iscoroutine while the worker waits");
-        let worker = std::thread::spawn(move || {
+        let worker = thread::spawn(move || {
             started_tx
                 .send(())
                 .expect("fixture start receiver should remain available");
@@ -496,9 +498,9 @@ fn callable_projection_fixture_waits_for_runtime_restoration() {
 fn callable_projection_binds_descriptors_like_runtime_special_lookup() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
-        let source = std::ffi::CString::new(indoc::indoc! {r#"
+        let source = CString::new(indoc::indoc! {r#"
                 import inspect
 
                 async def async_target(self, *args):
@@ -592,9 +594,9 @@ fn callable_projection_binds_descriptors_like_runtime_special_lookup() {
 fn transparent_wrappers_project_async_callable_objects_and_cap_fresh_chains() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
-        let source = std::ffi::CString::new(indoc::indoc! {"
+        let source = CString::new(indoc::indoc! {"
                 import functools
 
                 class AsyncCallable:
@@ -787,7 +789,7 @@ fn ascii_parameters_are_untouched_by_binding_collision_pass() {
 fn postponed_builtin_shadow_rewrite_uses_exact_globals_bindings() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py).unwrap();
+        let _runtime_permit = io_utils::acquire_python_runtime(py).unwrap();
         let globals = PyDict::new(py);
         globals.set_item("__name__", "fixture").unwrap();
 
@@ -797,9 +799,7 @@ fn postponed_builtin_shadow_rewrite_uses_exact_globals_bindings() {
             "an absent local binding must preserve the builtin annotation"
         );
 
-        globals
-            .set_item("int", PyType::new::<pyo3::types::PyInt>(py))
-            .unwrap();
+        globals.set_item("int", PyType::new::<PyInt>(py)).unwrap();
         assert_eq!(
             Function::rewrite_shadowed_builtin_annotation(py, "int", &globals).unwrap(),
             None,
@@ -822,14 +822,10 @@ fn postponed_builtin_shadow_rewrite_uses_exact_globals_bindings() {
             Some("dict[str, list[str]] | None"),
             "an alias to an exact builtin type must use that type's canonical spelling"
         );
+        globals.set_item("List", PyType::new::<PyList>(py)).unwrap();
+        globals.set_item("int", PyType::new::<PyInt>(py)).unwrap();
         globals
-            .set_item("List", PyType::new::<pyo3::types::PyList>(py))
-            .unwrap();
-        globals
-            .set_item("int", PyType::new::<pyo3::types::PyInt>(py))
-            .unwrap();
-        globals
-            .set_item("Sequence", PyType::new::<pyo3::types::PyList>(py))
+            .set_item("Sequence", PyType::new::<PyList>(py))
             .unwrap();
         assert_eq!(
             Function::rewrite_shadowed_builtin_annotation(

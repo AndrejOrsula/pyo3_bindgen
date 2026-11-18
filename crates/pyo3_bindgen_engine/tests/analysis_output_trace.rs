@@ -6,19 +6,21 @@ use std::sync::{Arc, Mutex};
 
 use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::{Codegen, SchemaIr};
+use std::io;
+use tracing::subscriber;
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0
             .lock()
             .expect("captured event log mutex must not be poisoned")
             .extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -35,7 +37,7 @@ fn serialization_failure_precedes_success_and_keeps_correlated_bounded_events() 
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let result = tracing::subscriber::with_default(subscriber, || {
+        let result = subscriber::with_default(subscriber, || {
             let schema: SchemaIr = serde_json::from_str(r#"{"modules":[{"name":"analysis_trace","is_package":false,"functions":[{"name":"analysis_trace.f","kind":"Function","return_type":"private_annotation_SENTINEL"}]}]}"#)
                 .expect("analysis trace schema fixture should deserialize");
             Codegen::default()

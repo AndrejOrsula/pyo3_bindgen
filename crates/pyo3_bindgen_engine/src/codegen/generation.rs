@@ -1,11 +1,36 @@
 #[cfg(test)]
 use super::SEMANTIC_MANIFEST_BUILDS;
 use super::{Codegen, GeneratedArtifact, GeneratedArtifactFailure, GeneratedBindings, SourceMode};
-use crate::emission::{EmissionPolicy, TokenStreamMetadata};
-use crate::normalized::{AcquisitionFacts, NormalizationInput, SourceKind};
-use crate::report::DomainDiagnostic;
+use crate::analysis::{
+    AnalysisOutputOptions, GenerationAnalysis, PrecisionConfigError, PrecisionPolicy,
+    ProjectedAnalysis,
+};
+use crate::async_metadata::AsyncMetadata;
+use crate::emission::{EmissionPolicy, EmittedBindings, TokenStreamMetadata};
+use crate::enum_metadata::{EnumFamily, EnumValueEntry};
+use crate::external_ir::{ExternalIrFinish, ExternalIrState};
+use crate::live_operation::{LivePolicy, LiveSession};
+use crate::normalized::{AcquisitionFacts, NormalizationInput, Normalized, SourceKind};
+use crate::operation::OperationId;
+use crate::overload::{OverloadMetadata, ResolvedOverloadGroup};
+use crate::planning::ImportPrefixes;
+use crate::report::{DiscoverySubject, DomainDiagnostic, PythonMetadata};
 use crate::resource::{BudgetTracker, ResourcePhase};
-use crate::{PyBindgenError, Result};
+use crate::schema_validation::ValidatedSchema;
+use crate::selection::enum_source_facts::EnumSourceFacts;
+use crate::selection::meter::SelectionResourceError;
+use crate::selection::precision::SelectionPrecision;
+use crate::selection::source::SourceInventory;
+use crate::selection::{Request, SelectionOutputOptions, manifest};
+use crate::syntax::Module;
+use crate::{
+    PyBindgenError, Result, analysis, emission, enum_metadata, live_operation, nested_metadata,
+    normalized, overload, report, selection,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::{mem, result};
+use tracing::field::Empty;
 
 impl Codegen {
     /// Generate the Rust FFI bindings for all modules added to the engine.
@@ -21,7 +46,7 @@ impl Codegen {
             .generate_with_report_inner_tracking(policy, None)?
             .generated
             .tokens;
-        Ok(crate::emission::strip_safety_comment_markers(tokens))
+        Ok(emission::strip_safety_comment_markers(tokens))
     }
 
     /// Generate the Rust FFI bindings and return a structured report describing the generated output.
@@ -34,7 +59,7 @@ impl Codegen {
         let mut generated = self
             .generate_with_report_inner_tracking(policy, None)?
             .generated;
-        generated.tokens = crate::emission::strip_safety_comment_markers(generated.tokens);
+        generated.tokens = emission::strip_safety_comment_markers(generated.tokens);
         Ok(generated)
     }
 
@@ -57,7 +82,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn generate_artifact_with_selection(self) -> Result<crate::selection::SelectedArtifact> {
+    pub fn generate_artifact_with_selection(self) -> Result<selection::SelectedArtifact> {
         self.generate_artifact_with_selection_detailed()
             .map_err(|failure| failure.error)
     }
@@ -69,7 +94,7 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_selection_detailed(
         self,
-    ) -> std::result::Result<crate::selection::SelectedArtifact, GeneratedArtifactFailure> {
+    ) -> result::Result<selection::SelectedArtifact, GeneratedArtifactFailure> {
         if self.selection_request.is_none() {
             return Err(GeneratedArtifactFailure::new(
                 PyBindgenError::CodegenError(
@@ -106,14 +131,14 @@ impl Codegen {
                 operation_id,
             )
         })?;
-        crate::report::emit_warnings(&emitted.generated.report);
-        Ok(crate::selection::SelectedArtifact {
+        report::emit_warnings(&emitted.generated.report);
+        Ok(selection::SelectedArtifact {
             generated: GeneratedArtifact {
                 artifact: emitted.artifact,
                 report: emitted.generated.report,
                 work,
             },
-            manifest: crate::selection::SemanticManifest(manifest),
+            manifest: selection::SemanticManifest(manifest),
             manifest_artifact: crate::TextArtifact::new(contents),
         })
     }
@@ -129,11 +154,8 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_selection_output(
         self,
-        options: crate::selection::SelectionOutputOptions,
-    ) -> std::result::Result<
-        crate::selection::SelectionOutput,
-        crate::selection::SelectionOutputFailure,
-    > {
+        options: SelectionOutputOptions,
+    ) -> result::Result<selection::SelectionOutput, selection::SelectionOutputFailure> {
         use crate::analysis::AnalysisOutputFailure;
         use crate::selection::{
             SelectedArtifact, SelectionOutput, SelectionOutputFailure, SemanticManifest,
@@ -154,9 +176,8 @@ impl Codegen {
         let mut policy =
             EmissionPolicy::new(TokenStreamMetadata::Omitted).with_semantic_producer(producer);
         if let Some(maximum) = maximum {
-            policy = policy.with_analysis_output(
-                crate::analysis::AnalysisOutputOptions::default().with_max_bytes(maximum),
-            );
+            policy = policy
+                .with_analysis_output(AnalysisOutputOptions::default().with_max_bytes(maximum));
         }
         if let Some(precision) = precision {
             policy = policy.with_precision(precision);
@@ -206,7 +227,7 @@ impl Codegen {
                 "selected generation did not retain requested analysis bytes".into(),
             ));
         }
-        crate::report::emit_warnings(&emitted.generated.report);
+        report::emit_warnings(&emitted.generated.report);
         Ok(SelectionOutput {
             selected: SelectedArtifact {
                 generated: GeneratedArtifact {
@@ -230,7 +251,7 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_report_detailed(
         self,
-    ) -> std::result::Result<GeneratedArtifact, GeneratedArtifactFailure> {
+    ) -> result::Result<GeneratedArtifact, GeneratedArtifactFailure> {
         let mut operation_id = None;
         let emitted = self
             .generate_with_report_inner_tracking(
@@ -255,7 +276,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn generate_artifact_with_analysis(self) -> Result<crate::analysis::AnalyzedArtifact> {
+    pub fn generate_artifact_with_analysis(self) -> Result<analysis::AnalyzedArtifact> {
         self.generate_artifact_with_analysis_detailed()
             .map_err(|failure| failure.error)
     }
@@ -267,7 +288,7 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_analysis_detailed(
         self,
-    ) -> std::result::Result<crate::analysis::AnalyzedArtifact, GeneratedArtifactFailure> {
+    ) -> result::Result<analysis::AnalyzedArtifact, GeneratedArtifactFailure> {
         let mut operation_id = None;
         let emitted = self
             .generate_with_report_inner_tracking(
@@ -284,7 +305,7 @@ impl Codegen {
                 operation_id,
             )
         })?;
-        Ok(crate::analysis::AnalyzedArtifact::new(
+        Ok(analysis::AnalyzedArtifact::new(
             GeneratedArtifact {
                 artifact: emitted.artifact,
                 report: emitted.generated.report,
@@ -305,9 +326,8 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_precision(
         self,
-        precision: crate::analysis::PrecisionPolicy,
-    ) -> std::result::Result<crate::analysis::PrecisionArtifact, crate::analysis::PrecisionFailure>
-    {
+        precision: PrecisionPolicy,
+    ) -> result::Result<analysis::PrecisionArtifact, analysis::PrecisionFailure> {
         use crate::analysis::{AnalyzedArtifact, PrecisionArtifact, PrecisionFailure};
 
         let mut operation_id = None;
@@ -337,7 +357,7 @@ impl Codegen {
                 operation_id,
             ))
         })?;
-        crate::report::emit_warnings(&emitted.generated.report);
+        report::emit_warnings(&emitted.generated.report);
         Ok(PrecisionArtifact::new(
             AnalyzedArtifact::new(
                 GeneratedArtifact {
@@ -362,9 +382,8 @@ impl Codegen {
     /// The error reports a source, configuration, acquisition, generation, or output failure.
     pub fn generate_artifact_with_analysis_output(
         self,
-        options: crate::analysis::AnalysisOutputOptions,
-    ) -> std::result::Result<crate::analysis::AnalysisOutput, crate::analysis::AnalysisOutputFailure>
-    {
+        options: AnalysisOutputOptions,
+    ) -> result::Result<analysis::AnalysisOutput, analysis::AnalysisOutputFailure> {
         use crate::analysis::{AnalysisOutput, AnalysisOutputFailure, AnalyzedArtifact};
 
         let mut operation_id = None;
@@ -401,7 +420,7 @@ impl Codegen {
                         operation_id,
                     ))
                 })?;
-        crate::report::emit_warnings(&emitted.generated.report);
+        report::emit_warnings(&emitted.generated.report);
         Ok(AnalysisOutput::new(
             AnalyzedArtifact::new(
                 GeneratedArtifact {
@@ -420,9 +439,9 @@ impl Codegen {
         self,
         policy: EmissionPolicy,
         operation_id: Option<&mut Option<String>>,
-    ) -> Result<crate::emission::EmittedBindings> {
+    ) -> Result<EmittedBindings> {
         let emitted = self.generate_with_report_unemitted(policy, operation_id)?;
-        crate::report::emit_warnings(&emitted.generated.report);
+        report::emit_warnings(&emitted.generated.report);
         Ok(emitted)
     }
 
@@ -433,7 +452,7 @@ impl Codegen {
         self,
         policy: EmissionPolicy,
         operation_id_out: Option<&mut Option<String>>,
-    ) -> Result<crate::emission::EmittedBindings> {
+    ) -> Result<EmittedBindings> {
         self.generate_with_report_unemitted_policy(policy, operation_id_out, None, None, false)
     }
 
@@ -443,10 +462,10 @@ impl Codegen {
         mut self,
         policy: EmissionPolicy,
         operation_id_out: Option<&mut Option<String>>,
-        mut precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
-        mut analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
+        mut precision_failure_out: Option<&mut Option<analysis::PrecisionFailure>>,
+        mut analysis_failure_out: Option<&mut Option<analysis::AnalysisOutputFailure>>,
         semantic_manifest: bool,
-    ) -> Result<crate::emission::EmittedBindings> {
+    ) -> Result<EmittedBindings> {
         let (policy, mut enum_value_entries) = self.resolve_generation_policy(
             policy,
             precision_failure_out.as_deref_mut(),
@@ -528,7 +547,7 @@ impl Codegen {
         policy: EmissionPolicy,
         budget: &BudgetTracker,
     ) -> Result<AcquiredGraph> {
-        let mut modules = std::mem::take(&mut self.modules);
+        let mut modules = mem::take(&mut self.modules);
         let (live_parents, live_import_prefixes, python_metadata) = match source_kind {
             SourceKind::ExternalIr => (Vec::new(), None, None),
             SourceKind::Live => self.acquire_live_context(config, &mut modules)?,
@@ -554,8 +573,8 @@ impl Codegen {
     fn resolve_generation_policy(
         &mut self,
         policy: EmissionPolicy,
-        precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
-        analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
+        precision_failure_out: Option<&mut Option<analysis::PrecisionFailure>>,
+        analysis_failure_out: Option<&mut Option<analysis::AnalysisOutputFailure>>,
     ) -> Result<(EmissionPolicy, EnumValueEntries)> {
         self.validate_generation_option_timing()?;
         let policy = policy.with_generation_options(self.generation_options.clone());
@@ -569,7 +588,7 @@ impl Codegen {
                 ));
             }
         };
-        let enum_value_entries = std::mem::take(&mut self.enum_value_entries);
+        let enum_value_entries = mem::take(&mut self.enum_value_entries);
         if let Some(selection) = &self.selection_request {
             policy = policy.with_selection(selection.clone());
         }
@@ -594,7 +613,7 @@ impl Codegen {
         let pending_external_modules = self
             .external_ir_state
             .as_ref()
-            .map_or(0, crate::external_ir::ExternalIrState::pending_module_count);
+            .map_or(0, ExternalIrState::pending_module_count);
         let input_modules = if self.source_mode == SourceMode::ExternalIr {
             pending_external_modules
         } else {
@@ -602,7 +621,7 @@ impl Codegen {
         };
         tracing::info_span!(
             "pyo3_bindgen.generate",
-            operation_id = tracing::field::Empty,
+            operation_id = Empty,
             source,
             input_modules,
             pending_external_modules,
@@ -629,7 +648,7 @@ impl Codegen {
 
     fn validate_and_lower_external_ir(
         &mut self,
-        state: crate::external_ir::ExternalIrState,
+        state: ExternalIrState,
         budget: &BudgetTracker,
         enum_value_entries: &mut EnumValueEntries,
     ) -> Result<ExternalIrLowering> {
@@ -680,14 +699,14 @@ impl Codegen {
     /// Check the raw external graph shape and return derived nested-owner model nodes.
     fn validate_external_ir_structure(
         &self,
-        state: &crate::external_ir::ExternalIrState,
+        state: &ExternalIrState,
         budget: &BudgetTracker,
     ) -> Result<usize> {
         let nested_owner_validation = self
             .generation_options
             .nested_classes()
             .then(|| {
-                crate::nested_metadata::derive_owner_map(state.schema()).map_err(|error| {
+                nested_metadata::derive_owner_map(state.schema()).map_err(|error| {
                     PyBindgenError::CodegenError(format!(
                         "external IR nested class ownership is invalid: {error}"
                     ))
@@ -709,14 +728,11 @@ impl Codegen {
     fn consume_external_ir_metadata(
         &mut self,
         metadata: &crate::ExternalIrMetadata,
-        state: &crate::external_ir::ExternalIrState,
+        state: &ExternalIrState,
         budget: &BudgetTracker,
         derived_nested_owner_nodes: usize,
         enum_value_entries: &mut EnumValueEntries,
-    ) -> Result<(
-        Option<crate::async_metadata::AsyncMetadata>,
-        Vec<crate::overload::ResolvedOverloadGroup>,
-    )> {
+    ) -> Result<(Option<AsyncMetadata>, Vec<ResolvedOverloadGroup>)> {
         let enabled = self.generation_options.overloads();
         let matches_schema = metadata.matches_schema(state.schema());
         let status = metadata_status(metadata, matches_schema, crate::MetadataFamily::Overloads);
@@ -766,10 +782,10 @@ impl Codegen {
     fn consume_overload_metadata(
         &mut self,
         status: crate::MetadataStatus,
-        merged_overloads: Option<&crate::overload::OverloadMetadata>,
-        state: &crate::external_ir::ExternalIrState,
+        merged_overloads: Option<&OverloadMetadata>,
+        state: &ExternalIrState,
         enabled: bool,
-    ) -> Result<Vec<crate::overload::ResolvedOverloadGroup>> {
+    ) -> Result<Vec<ResolvedOverloadGroup>> {
         let mut selection_overload_groups = Vec::new();
         if status == crate::MetadataStatus::Recognized {
             if let Some(overloads) = merged_overloads {
@@ -838,11 +854,8 @@ impl Codegen {
         if let Some(facts) = metadata.enum_facts() {
             for entry in &facts.entries {
                 let enabled = match &entry.family {
-                    crate::enum_metadata::EnumFamily::FlagBits { .. } => {
-                        self.generation_options.flag_enum_values()
-                    }
-                    crate::enum_metadata::EnumFamily::OpenInteger
-                    | crate::enum_metadata::EnumFamily::OpenString => {
+                    EnumFamily::FlagBits { .. } => self.generation_options.flag_enum_values(),
+                    EnumFamily::OpenInteger | EnumFamily::OpenString => {
                         self.generation_options.open_enum_values()
                     }
                 };
@@ -857,7 +870,7 @@ impl Codegen {
         &mut self,
         metadata: &crate::ExternalIrMetadata,
         async_status: crate::MetadataStatus,
-    ) -> Result<Option<crate::async_metadata::AsyncMetadata>> {
+    ) -> Result<Option<AsyncMetadata>> {
         let async_enabled = self.generation_options.async_adapters();
         if async_enabled
             && matches!(
@@ -907,7 +920,7 @@ impl Codegen {
         if !nested_enabled && nested_status != crate::MetadataStatus::Absent {
             self.dependency_diagnostics.push(DomainDiagnostic::warning(
                 "nested_metadata_unconsumed",
-                crate::nested_metadata::EXTENSION_NAME,
+                nested_metadata::EXTENSION_NAME,
                 format!(
                     "nested-class metadata was not consumed because nested classes are disabled (status {nested_status:?})"
                 ),
@@ -919,10 +932,10 @@ impl Codegen {
     /// Validate recognized overload facts against the terminal schema, then lower or report them.
     fn apply_recognized_overloads(
         &mut self,
-        overloads: &crate::overload::OverloadMetadata,
-        state: &crate::external_ir::ExternalIrState,
+        overloads: &OverloadMetadata,
+        state: &ExternalIrState,
         enabled: bool,
-        selection_overload_groups: &mut Vec<crate::overload::ResolvedOverloadGroup>,
+        selection_overload_groups: &mut Vec<ResolvedOverloadGroup>,
     ) -> Result<()> {
         match overloads.validate_against(state.schema()) {
             Ok(resolved) if enabled => {
@@ -962,10 +975,10 @@ impl Codegen {
 
     fn lower_recognized_overloads(
         &mut self,
-        state: &crate::external_ir::ExternalIrState,
-        resolved: &[crate::overload::ResolvedOverloadGroup],
+        state: &ExternalIrState,
+        resolved: &[ResolvedOverloadGroup],
     ) -> Result<()> {
-        crate::overload::lower_for_emission(
+        overload::lower_for_emission(
             &self.cfg,
             state.schema(),
             resolved,
@@ -977,21 +990,18 @@ impl Codegen {
     #[cfg(feature = "stubs")]
     fn apply_stub_overloads(
         &mut self,
-        state: &crate::external_ir::ExternalIrState,
+        state: &ExternalIrState,
         budget: &BudgetTracker,
-        mut selection_overload_groups: Vec<crate::overload::ResolvedOverloadGroup>,
-    ) -> Result<Vec<crate::overload::ResolvedOverloadGroup>> {
+        mut selection_overload_groups: Vec<ResolvedOverloadGroup>,
+    ) -> Result<Vec<ResolvedOverloadGroup>> {
         if let Some(stub_groups) = self.stub_overloads.take() {
             if !stub_groups.is_empty() {
-                let resolved = crate::overload::OverloadMetadata::resolve_stub_groups(
-                    state.schema(),
-                    &stub_groups,
-                )
-                .map_err(|error| {
-                    PyBindgenError::CodegenError(format!(
-                        "static stub overload metadata is invalid for its SchemaIr: {error}"
-                    ))
-                })?;
+                let resolved = OverloadMetadata::resolve_stub_groups(state.schema(), &stub_groups)
+                    .map_err(|error| {
+                        PyBindgenError::CodegenError(format!(
+                            "static stub overload metadata is invalid for its SchemaIr: {error}"
+                        ))
+                    })?;
                 selection_overload_groups.extend(resolved.iter().cloned());
                 check_stub_overload_resources(state, budget, &resolved)?;
                 self.lower_stub_overloads(state, &resolved)?;
@@ -1003,8 +1013,8 @@ impl Codegen {
     #[cfg(feature = "stubs")]
     fn lower_stub_overloads(
         &mut self,
-        state: &crate::external_ir::ExternalIrState,
-        resolved: &[crate::overload::ResolvedOverloadGroup],
+        state: &ExternalIrState,
+        resolved: &[ResolvedOverloadGroup],
     ) -> Result<()> {
         if self.generation_options.overloads() {
             self.lower_recognized_overloads(state, resolved)?;
@@ -1024,15 +1034,15 @@ impl Codegen {
     /// Validate and lower the external graph, observing selection facts when requested.
     fn finish_external_ir(
         &self,
-        state: crate::external_ir::ExternalIrState,
+        state: ExternalIrState,
         budget: &BudgetTracker,
-        async_metadata_facts: Option<&crate::async_metadata::AsyncMetadata>,
+        async_metadata_facts: Option<&AsyncMetadata>,
         enum_value_entries: &EnumValueEntries,
-        selection_overload_groups: &[crate::overload::ResolvedOverloadGroup],
+        selection_overload_groups: &[ResolvedOverloadGroup],
     ) -> Result<(
-        crate::external_ir::ExternalIrFinish,
-        Option<crate::selection::source::SourceInventory>,
-        Vec<crate::selection::enum_source_facts::EnumSourceFacts>,
+        ExternalIrFinish,
+        Option<SourceInventory>,
+        Vec<EnumSourceFacts>,
     )> {
         if self.selection_request.is_some() {
             let (finish, (inventory, enum_sources)) = state
@@ -1073,7 +1083,7 @@ impl Codegen {
     /// Install lowered external modules and annotations; return the lowering pass count.
     fn install_external_ir_finish(
         &mut self,
-        finish: crate::external_ir::ExternalIrFinish,
+        finish: ExternalIrFinish,
         pending_modules: usize,
         budget: &BudgetTracker,
     ) -> Result<usize> {
@@ -1087,7 +1097,7 @@ impl Codegen {
             "external IR graph validated and lowered"
         );
         let mut finished_modules = finish.modules;
-        crate::nested_metadata::assign_companion_paths(&mut finished_modules, &self.nested_owners)
+        nested_metadata::assign_companion_paths(&mut finished_modules, &self.nested_owners)
             .map_err(|error| {
                 PyBindgenError::CodegenError(format!(
                     "external IR nested class Rust namespace could not be allocated: {error}"
@@ -1157,15 +1167,11 @@ impl Codegen {
     fn acquire_live_context(
         &mut self,
         config: &crate::Config,
-        modules: &mut Vec<crate::syntax::Module>,
-    ) -> Result<(
-        Vec<crate::syntax::Module>,
-        Option<crate::planning::ImportPrefixes>,
-        Option<crate::report::PythonMetadata>,
-    )> {
-        let live_policy = crate::live_operation::LivePolicy::from_config(config);
+        modules: &mut Vec<Module>,
+    ) -> Result<(Vec<Module>, Option<ImportPrefixes>, Option<PythonMetadata>)> {
+        let live_policy = LivePolicy::from_config(config);
         let (context, metadata) =
-            crate::live_operation::with_generation_session(live_policy, |session| {
+            live_operation::with_generation_session(live_policy, |session| {
                 if config.generate_dependencies {
                     self.discover_live_dependencies(session, config, modules)?;
                 }
@@ -1177,9 +1183,9 @@ impl Codegen {
 
     fn discover_live_dependencies(
         &mut self,
-        session: &crate::live_operation::LiveSession<'_>,
+        session: &LiveSession<'_>,
         config: &crate::Config,
-        modules: &mut Vec<crate::syntax::Module>,
+        modules: &mut Vec<Module>,
     ) -> Result<()> {
         let dependency_span = tracing::debug_span!(
             "pyo3_bindgen.generate.phase",
@@ -1188,7 +1194,7 @@ impl Codegen {
         let _phase = dependency_span.enter();
         let mut observations = Vec::new();
         let mut remaining_members =
-            crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
         let acquired = session.discover_dependencies_with_enum_values(
             config,
             modules,
@@ -1198,7 +1204,7 @@ impl Codegen {
             &mut remaining_members,
         )?;
         self.enum_value_members_acquired =
-            crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+            enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
         self.retain_live_enum_observations(observations)?;
         modules.extend(acquired.modules);
         self.dependency_diagnostics.extend(acquired.diagnostics);
@@ -1209,7 +1215,7 @@ impl Codegen {
     fn register_acquired_modules(
         &mut self,
         source_kind: SourceKind,
-        modules: &mut [crate::syntax::Module],
+        modules: &mut [Module],
         enum_value_entries: &mut EnumValueEntries,
         policy: EmissionPolicy,
         budget: &BudgetTracker,
@@ -1217,7 +1223,7 @@ impl Codegen {
         if source_kind == SourceKind::Live {
             Self::sanitize_ambiguous_live_hierarchies(modules, &mut self.annotation_facts);
         }
-        enum_value_entries.extend(std::mem::take(&mut self.enum_value_entries));
+        enum_value_entries.extend(mem::take(&mut self.enum_value_entries));
         let policy = policy.with_enum_values(
             enum_value_entries.clone(),
             self.enum_value_observations.clone(),
@@ -1233,20 +1239,15 @@ impl Codegen {
         Ok(policy)
     }
 
-    fn assign_live_nested_owners(&mut self, modules: &mut [crate::syntax::Module]) -> Result<()> {
-        self.nested_owners =
-            crate::nested_metadata::derive_live_owner_map(modules).map_err(|error| {
-                PyBindgenError::CodegenError(format!(
-                    "live nested class ownership is invalid: {error}"
-                ))
-            })?;
-        crate::nested_metadata::assign_companion_paths(modules, &self.nested_owners).map_err(
-            |error| {
-                PyBindgenError::CodegenError(format!(
-                    "live nested class Rust namespace could not be allocated: {error}"
-                ))
-            },
-        )?;
+    fn assign_live_nested_owners(&mut self, modules: &mut [Module]) -> Result<()> {
+        self.nested_owners = nested_metadata::derive_live_owner_map(modules).map_err(|error| {
+            PyBindgenError::CodegenError(format!("live nested class ownership is invalid: {error}"))
+        })?;
+        nested_metadata::assign_companion_paths(modules, &self.nested_owners).map_err(|error| {
+            PyBindgenError::CodegenError(format!(
+                "live nested class Rust namespace could not be allocated: {error}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -1254,34 +1255,34 @@ impl Codegen {
         &mut self,
         acquisition: AcquisitionFacts,
         config: &crate::Config,
-        modules: Vec<crate::syntax::Module>,
-        live_parents: Vec<crate::syntax::Module>,
+        modules: Vec<Module>,
+        live_parents: Vec<Module>,
         budget: &BudgetTracker,
-    ) -> Result<crate::normalized::Normalized> {
+    ) -> Result<Normalized> {
         let phase = tracing::debug_span!("pyo3_bindgen.generate.phase", phase = "normalization",);
         let _entered = phase.enter();
         let input = NormalizationInput {
-            acquisition: acquisition.with_annotations(std::mem::take(&mut self.annotation_facts)),
+            acquisition: acquisition.with_annotations(mem::take(&mut self.annotation_facts)),
             config: config.clone(),
             modules,
-            dependency_diagnostics: std::mem::take(&mut self.dependency_diagnostics),
+            dependency_diagnostics: mem::take(&mut self.dependency_diagnostics),
             live_parents,
         };
-        crate::normalized::normalize(input, budget)
+        normalized::normalize(input, budget)
     }
 
     fn generation_operation_id(
         &self,
-        normalized: &crate::normalized::Normalized,
+        normalized: &Normalized,
         config: &crate::Config,
         policy: &EmissionPolicy,
         budget: &BudgetTracker,
-    ) -> Result<crate::operation::OperationId> {
+    ) -> Result<OperationId> {
         let selected_operation_id = self
             .selection_request
             .as_ref()
             .map(|request| {
-                crate::operation::OperationId::for_graph_with_selection(
+                OperationId::for_graph_with_selection(
                     normalized.graph(),
                     config,
                     policy.precision().map(AsRef::as_ref),
@@ -1298,7 +1299,7 @@ impl Codegen {
             || policy.generation_options().call_builders()
             || !policy.generation_options().type_families().is_empty()
         {
-            crate::operation::OperationId::for_graph_with_analysis(
+            OperationId::for_graph_with_analysis(
                 normalized.graph(),
                 config,
                 policy.precision().map(AsRef::as_ref),
@@ -1307,28 +1308,28 @@ impl Codegen {
                 policy.enum_values(),
             )?
         } else {
-            crate::operation::OperationId::for_graph(normalized.graph(), config)?
+            OperationId::for_graph(normalized.graph(), config)?
         };
         Ok(operation_id)
     }
 }
 
-type EnumValueEntries = std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>;
+type EnumValueEntries = BTreeMap<String, EnumValueEntry>;
 
 /// Facts the external-IR validation and lowering phase hands to later phases.
 #[derive(Default)]
 struct ExternalIrLowering {
     validation_lowering_passes: usize,
-    selection_inventory: Option<crate::selection::source::SourceInventory>,
-    selection_enum_sources: Vec<crate::selection::enum_source_facts::EnumSourceFacts>,
+    selection_inventory: Option<SourceInventory>,
+    selection_enum_sources: Vec<EnumSourceFacts>,
 }
 
 /// Typed failures retained for the opt-in precision and analysis terminals.
 struct TerminalFailures {
     retain_precision: bool,
     retain_analysis: bool,
-    precision: Option<crate::analysis::PrecisionFailure>,
-    analysis: Option<crate::analysis::AnalysisOutputFailure>,
+    precision: Option<analysis::PrecisionFailure>,
+    analysis: Option<analysis::AnalysisOutputFailure>,
 }
 
 impl TerminalFailures {
@@ -1344,8 +1345,8 @@ impl TerminalFailures {
     /// Hand each retained typed failure to the caller that requested it.
     fn write_back(
         self,
-        precision_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
-        analysis_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
+        precision_out: Option<&mut Option<analysis::PrecisionFailure>>,
+        analysis_out: Option<&mut Option<analysis::AnalysisOutputFailure>>,
     ) {
         if let Some(destination) = precision_out {
             *destination = self.precision;
@@ -1358,10 +1359,10 @@ impl TerminalFailures {
 
 /// The normalized graph and the policy facts acquisition contributes to emission.
 struct AcquiredGraph {
-    normalized: crate::normalized::Normalized,
+    normalized: Normalized,
     policy: EmissionPolicy,
-    live_import_prefixes: Option<crate::planning::ImportPrefixes>,
-    python_metadata: Option<crate::report::PythonMetadata>,
+    live_import_prefixes: Option<ImportPrefixes>,
+    python_metadata: Option<PythonMetadata>,
 }
 
 /// Borrowed facts shared by the post-emission completeness, analysis, semantic,
@@ -1375,18 +1376,18 @@ struct TerminalPhase<'a> {
     source: &'static str,
     graph_complete: bool,
     semantic_manifest: bool,
-    selection_request: Option<&'a std::sync::Arc<crate::selection::Request>>,
-    normalized: &'a crate::normalized::Normalized,
-    selection_enum_sources: &'a [crate::selection::enum_source_facts::EnumSourceFacts],
+    selection_request: Option<&'a Arc<Request>>,
+    normalized: &'a Normalized,
+    selection_enum_sources: &'a [EnumSourceFacts],
 }
 
 impl TerminalPhase<'_> {
     /// Apply strict completeness, analysis, and semantic phases, then emit the completion event.
     fn finish(
         &self,
-        result: Result<crate::emission::EmittedBindings>,
+        result: Result<EmittedBindings>,
         failures: &mut TerminalFailures,
-    ) -> Result<crate::emission::EmittedBindings> {
+    ) -> Result<EmittedBindings> {
         let result = if self.config.strict_completeness && !self.source_kind.is_external_ir() {
             result.and_then(|emitted| self.enforce_strict_completeness(emitted, failures))
         } else {
@@ -1399,16 +1400,16 @@ impl TerminalPhase<'_> {
 
     fn enforce_strict_completeness(
         &self,
-        emitted: crate::emission::EmittedBindings,
+        emitted: EmittedBindings,
         failures: &mut TerminalFailures,
-    ) -> Result<crate::emission::EmittedBindings> {
-        let submodule_counts = crate::emission::discovery_counts(
+    ) -> Result<EmittedBindings> {
+        let submodule_counts = emission::discovery_counts(
             &emitted.generated.report.diagnostics,
-            crate::report::DiscoverySubject::Submodule,
+            DiscoverySubject::Submodule,
         );
-        let dependency_counts = crate::emission::discovery_counts(
+        let dependency_counts = emission::discovery_counts(
             &emitted.generated.report.diagnostics,
-            crate::report::DiscoverySubject::Dependency,
+            DiscoverySubject::Dependency,
         );
         if !self.graph_complete || submodule_counts[2] > 0 || dependency_counts[2] > 0 {
             Err(self.strict_completeness_failure(
@@ -1424,7 +1425,7 @@ impl TerminalPhase<'_> {
 
     fn strict_completeness_failure(
         &self,
-        emitted: crate::emission::EmittedBindings,
+        emitted: EmittedBindings,
         submodule_counts: [usize; 5],
         dependency_counts: [usize; 5],
         failures: &mut TerminalFailures,
@@ -1447,18 +1448,17 @@ impl TerminalPhase<'_> {
         );
         let message = format!(
             "strict completeness failed: submodule={};dependency={}",
-            crate::emission::discovery_summary_message(submodule_counts),
-            crate::emission::discovery_summary_message(dependency_counts),
+            emission::discovery_summary_message(submodule_counts),
+            emission::discovery_summary_message(dependency_counts),
         );
         if failures.retain_precision || failures.retain_analysis {
             // Opt-in command callers enforce discovery before precision while
             // retaining the selected per-origin facts for a recovery report.
             let failure = strict_completeness_recovery(emitted, &message);
             if failures.retain_analysis {
-                failures.analysis =
-                    Some(crate::analysis::AnalysisOutputFailure::generation(failure));
+                failures.analysis = Some(analysis::AnalysisOutputFailure::generation(failure));
             } else {
-                failures.precision = Some(crate::analysis::PrecisionFailure::generation(failure));
+                failures.precision = Some(analysis::PrecisionFailure::generation(failure));
             }
         }
         PyBindgenError::CodegenError(message)
@@ -1466,9 +1466,9 @@ impl TerminalPhase<'_> {
 
     fn attach_outputs(
         &self,
-        mut emitted: crate::emission::EmittedBindings,
+        mut emitted: EmittedBindings,
         failures: &mut TerminalFailures,
-    ) -> Result<crate::emission::EmittedBindings> {
+    ) -> Result<EmittedBindings> {
         if self.policy.analysis() {
             emitted = self.attach_analysis(emitted, failures)?;
         }
@@ -1480,10 +1480,10 @@ impl TerminalPhase<'_> {
 
     fn attach_analysis(
         &self,
-        mut emitted: crate::emission::EmittedBindings,
+        mut emitted: EmittedBindings,
         failures: &mut TerminalFailures,
-    ) -> Result<crate::emission::EmittedBindings> {
-        let projected = crate::analysis::GenerationAnalysis::from_selected(
+    ) -> Result<EmittedBindings> {
+        let projected = GenerationAnalysis::from_selected(
             &emitted.decisions,
             self.operation_id,
             emitted.selected_model,
@@ -1507,11 +1507,11 @@ impl TerminalPhase<'_> {
 
     fn evaluate_precision(
         &self,
-        projected: &crate::analysis::ProjectedAnalysis,
-        precision: &std::sync::Arc<crate::analysis::PrecisionPolicy>,
+        projected: &ProjectedAnalysis,
+        precision: &Arc<PrecisionPolicy>,
     ) -> Result<(
-        crate::analysis::PrecisionAssessment,
-        Option<crate::analysis::PrecisionFailureKind>,
+        analysis::PrecisionAssessment,
+        Option<analysis::PrecisionFailureKind>,
     )> {
         use crate::analysis::{PrecisionAssessment, PrecisionFailureKind};
 
@@ -1539,13 +1539,13 @@ impl TerminalPhase<'_> {
 
     fn reject_precision(
         &self,
-        kind: crate::analysis::PrecisionFailureKind,
-        emitted: crate::emission::EmittedBindings,
-        projected: crate::analysis::ProjectedAnalysis,
-        assessment: crate::analysis::PrecisionAssessment,
+        kind: analysis::PrecisionFailureKind,
+        emitted: EmittedBindings,
+        projected: ProjectedAnalysis,
+        assessment: analysis::PrecisionAssessment,
         failures: &mut TerminalFailures,
-    ) -> Result<crate::emission::EmittedBindings> {
-        let failure = crate::analysis::PrecisionFailure::policy(
+    ) -> Result<EmittedBindings> {
+        let failure = analysis::PrecisionFailure::policy(
             kind,
             emitted.generated.report,
             projected.analysis,
@@ -1562,17 +1562,17 @@ impl TerminalPhase<'_> {
 
     fn serialize_analysis(
         &self,
-        mut emitted: crate::emission::EmittedBindings,
-        analysis: &crate::analysis::GenerationAnalysis,
+        mut emitted: EmittedBindings,
+        analysis: &GenerationAnalysis,
         maximum: usize,
         failures: &mut TerminalFailures,
-    ) -> Result<crate::emission::EmittedBindings> {
+    ) -> Result<EmittedBindings> {
         use crate::analysis::{AnalysisOutputFailure, SerializationFailure};
-        match crate::analysis::serialize_analysis(
+        match analysis::serialize_analysis(
             analysis,
             emitted.precision.as_ref(),
             &emitted.artifact,
-            crate::analysis::AnalysisSource {
+            analysis::AnalysisSource {
                 config: self.config,
                 kind: self.source,
                 capture_ownership: emitted.decisions.annotations.captures_ownership(),
@@ -1603,10 +1603,7 @@ impl TerminalPhase<'_> {
         Ok(emitted)
     }
 
-    fn attach_semantic_manifest(
-        &self,
-        mut emitted: crate::emission::EmittedBindings,
-    ) -> Result<crate::emission::EmittedBindings> {
+    fn attach_semantic_manifest(&self, mut emitted: EmittedBindings) -> Result<EmittedBindings> {
         #[cfg(test)]
         SEMANTIC_MANIFEST_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let request = self.selection_request.ok_or_else(|| {
@@ -1617,12 +1614,9 @@ impl TerminalPhase<'_> {
         let selection = emitted.selection.as_ref().ok_or_else(|| {
             PyBindgenError::CodegenError("selected emission lost its source facts".into())
         })?;
-        let precision = crate::selection::precision::SelectionPrecision::from_selected(
-            &emitted.decisions,
-            selection,
-            self.budget,
-        )?;
-        let semantic = crate::selection::manifest::SemanticManifest::from_selected(
+        let precision =
+            SelectionPrecision::from_selected(&emitted.decisions, selection, self.budget)?;
+        let semantic = manifest::SemanticManifest::from_selected(
             &emitted,
             request,
             self.config,
@@ -1637,11 +1631,7 @@ impl TerminalPhase<'_> {
         Ok(emitted)
     }
 
-    fn trace_outcome(
-        &self,
-        result: &Result<crate::emission::EmittedBindings>,
-        failures: &TerminalFailures,
-    ) {
+    fn trace_outcome(&self, result: &Result<EmittedBindings>, failures: &TerminalFailures) {
         match result {
             Ok(emitted) => self.trace_completed(emitted),
             Err(error) => {
@@ -1656,14 +1646,14 @@ impl TerminalPhase<'_> {
         }
     }
 
-    fn trace_completed(&self, emitted: &crate::emission::EmittedBindings) {
-        let submodules = crate::emission::discovery_counts(
+    fn trace_completed(&self, emitted: &EmittedBindings) {
+        let submodules = emission::discovery_counts(
             &emitted.generated.report.diagnostics,
-            crate::report::DiscoverySubject::Submodule,
+            DiscoverySubject::Submodule,
         );
-        let dependencies = crate::emission::discovery_counts(
+        let dependencies = emission::discovery_counts(
             &emitted.generated.report.diagnostics,
-            crate::report::DiscoverySubject::Dependency,
+            DiscoverySubject::Dependency,
         );
         tracing::info!(
             operation_id = self.operation_id,
@@ -1695,14 +1685,14 @@ impl TerminalPhase<'_> {
 
 /// Record an invalid precision policy for the typed terminal that requested it.
 fn invalid_precision_policy(
-    error: crate::analysis::PrecisionConfigError,
-    precision_failure_out: Option<&mut Option<crate::analysis::PrecisionFailure>>,
-    analysis_failure_out: Option<&mut Option<crate::analysis::AnalysisOutputFailure>>,
+    error: PrecisionConfigError,
+    precision_failure_out: Option<&mut Option<analysis::PrecisionFailure>>,
+    analysis_failure_out: Option<&mut Option<analysis::AnalysisOutputFailure>>,
 ) -> PyBindgenError {
-    let failure = crate::analysis::PrecisionFailure::invalid_policy(error);
+    let failure = analysis::PrecisionFailure::invalid_policy(error);
     let message = failure.to_string();
     if let Some(destination) = analysis_failure_out {
-        *destination = Some(crate::analysis::AnalysisOutputFailure::precision(failure));
+        *destination = Some(analysis::AnalysisOutputFailure::precision(failure));
     } else if let Some(destination) = precision_failure_out {
         *destination = Some(failure);
     }
@@ -1739,7 +1729,7 @@ fn check_requested_overload_status(enabled: bool, status: crate::MetadataStatus)
 fn merge_overload_metadata(
     metadata: &crate::ExternalIrMetadata,
     status: crate::MetadataStatus,
-) -> Result<Option<crate::overload::OverloadMetadata>> {
+) -> Result<Option<OverloadMetadata>> {
     if status != crate::MetadataStatus::Recognized {
         return Ok(None);
     }
@@ -1767,9 +1757,9 @@ fn merge_overload_metadata(
 /// Check terminal model-node and recursion budgets including attached metadata.
 fn check_external_metadata_resources(
     metadata: &crate::ExternalIrMetadata,
-    state: &crate::external_ir::ExternalIrState,
+    state: &ExternalIrState,
     budget: &BudgetTracker,
-    merged_overloads: Option<&crate::overload::OverloadMetadata>,
+    merged_overloads: Option<&OverloadMetadata>,
     derived_nested_nodes: usize,
 ) -> Result<()> {
     let metadata_total = metadata_model_node_total(
@@ -1813,14 +1803,14 @@ fn metadata_model_node_total(
         .ok_or_else(overflow)
 }
 
-fn merged_overload_model_nodes(overloads: &crate::overload::OverloadMetadata) -> Result<usize> {
+fn merged_overload_model_nodes(overloads: &OverloadMetadata) -> Result<usize> {
     overloads.model_nodes().ok_or_else(|| {
         PyBindgenError::CodegenError("merged overload metadata model node count overflow".into())
     })
 }
 
 fn check_derived_nested_owner_nodes(
-    state: &crate::external_ir::ExternalIrState,
+    state: &ExternalIrState,
     budget: &BudgetTracker,
     derived_nested_owner_nodes: usize,
 ) -> Result<()> {
@@ -1840,12 +1830,12 @@ fn check_derived_nested_owner_nodes(
 
 #[cfg(feature = "stubs")]
 fn check_stub_overload_resources(
-    state: &crate::external_ir::ExternalIrState,
+    state: &ExternalIrState,
     budget: &BudgetTracker,
-    resolved: &[crate::overload::ResolvedOverloadGroup],
+    resolved: &[ResolvedOverloadGroup],
 ) -> Result<()> {
-    let (overload_nodes, overload_depth) = crate::overload::resolved_resource_shape(resolved)
-        .ok_or_else(|| {
+    let (overload_nodes, overload_depth) =
+        overload::resolved_resource_shape(resolved).ok_or_else(|| {
             PyBindgenError::CodegenError("static stub overload resource shape overflow".into())
         })?;
     let total_nodes = state
@@ -1869,22 +1859,18 @@ fn check_stub_overload_resources(
 
 /// Observe the selection inventory and enum source facts of a validated external graph.
 fn observe_selection_sources(
-    validated: &crate::schema_validation::ValidatedSchema<'_>,
+    validated: &ValidatedSchema<'_>,
     budget: &BudgetTracker,
     options: &crate::GenerationOptions,
-    async_metadata_facts: Option<&crate::async_metadata::AsyncMetadata>,
-    selection_overload_groups: &[crate::overload::ResolvedOverloadGroup],
-) -> Result<(
-    crate::selection::source::SourceInventory,
-    Vec<crate::selection::enum_source_facts::EnumSourceFacts>,
-)> {
-    let mut meter = crate::selection::meter::SelectionMeter::new(budget, ResourcePhase::Validation);
-    let mut inventory =
-        crate::selection::source::SourceInventory::from_validated_metered(validated, &mut meter)
-            .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+    async_metadata_facts: Option<&AsyncMetadata>,
+    selection_overload_groups: &[ResolvedOverloadGroup],
+) -> Result<(SourceInventory, Vec<EnumSourceFacts>)> {
+    let mut meter = selection::meter::SelectionMeter::new(budget, ResourcePhase::Validation);
+    let mut inventory = SourceInventory::from_validated_metered(validated, &mut meter)
+        .map_err(SelectionResourceError::into_generation)?;
     inventory
         .add_overload_groups(selection_overload_groups, options.overloads(), &mut meter)
-        .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+        .map_err(SelectionResourceError::into_generation)?;
     inventory
         .add_async_metadata(
             async_metadata_facts,
@@ -1893,15 +1879,14 @@ fn observe_selection_sources(
             options.enum_alias_identity(),
             &mut meter,
         )
-        .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
-    let enum_sources =
-        crate::selection::enum_source_facts::EnumSourceFacts::from_validated(validated, budget)?;
+        .map_err(SelectionResourceError::into_generation)?;
+    let enum_sources = EnumSourceFacts::from_validated(validated, budget)?;
     Ok((inventory, enum_sources))
 }
 
 /// Check normalized structure, including enum-value members, against the budget.
 fn check_normalized_resources(
-    normalized: &crate::normalized::Normalized,
+    normalized: &Normalized,
     enum_value_entries: &EnumValueEntries,
     budget: &BudgetTracker,
 ) -> Result<()> {
@@ -1924,26 +1909,24 @@ fn check_normalized_resources(
 }
 
 fn emit_normalized(
-    normalized: &crate::normalized::Normalized,
-    live_import_prefixes: Option<crate::planning::ImportPrefixes>,
+    normalized: &Normalized,
+    live_import_prefixes: Option<ImportPrefixes>,
     policy: &EmissionPolicy,
     budget: &BudgetTracker,
     validation_lowering_passes: usize,
-) -> Result<crate::emission::EmittedBindings> {
-    crate::emission::emit(normalized, live_import_prefixes, policy, budget).and_then(
-        |mut emitted| {
-            budget.checkpoint_wall(ResourcePhase::Emission)?;
-            budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
-            emitted.validation_lowering_passes = validation_lowering_passes;
-            emitted.normalization_passes = 1;
-            Ok(emitted)
-        },
-    )
+) -> Result<EmittedBindings> {
+    emission::emit(normalized, live_import_prefixes, policy, budget).and_then(|mut emitted| {
+        budget.checkpoint_wall(ResourcePhase::Emission)?;
+        budget.checkpoint_peak_rss_delta(ResourcePhase::Emission)?;
+        emitted.validation_lowering_passes = validation_lowering_passes;
+        emitted.normalization_passes = 1;
+        Ok(emitted)
+    })
 }
 
 /// Keep the selected per-origin facts of a strict-completeness failure for recovery.
 fn strict_completeness_recovery(
-    emitted: crate::emission::EmittedBindings,
+    emitted: EmittedBindings,
     message: &str,
 ) -> GeneratedArtifactFailure {
     let mut report = emitted.generated.report;
@@ -1966,10 +1949,10 @@ fn failure_kind(error: &PyBindgenError, failures: &TerminalFailures) -> &'static
                     }
                     _ => "generation_failed",
                 },
-                crate::analysis::AnalysisOutputFailure::code,
+                analysis::AnalysisOutputFailure::code,
             )
         },
-        crate::analysis::PrecisionFailure::code,
+        analysis::PrecisionFailure::code,
     )
 }
 

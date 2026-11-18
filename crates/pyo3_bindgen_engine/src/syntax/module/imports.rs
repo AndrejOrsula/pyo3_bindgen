@@ -5,7 +5,8 @@ use super::{EmittedImport, Module};
 use crate::report::DomainDiagnostic;
 use crate::syntax::naming::{self, SymbolKind};
 use crate::syntax::{Ident, Import, ImportMode, Path};
-use crate::{Config, Result};
+use crate::{Config, Result, report};
+use std::iter;
 
 impl Module {
     pub(super) fn emitted_imports<'a>(
@@ -43,7 +44,7 @@ impl Module {
                     &mut Vec::new(),
                 )?
             else {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "import_origin_unresolved",
                     import.target.to_py(),
@@ -149,7 +150,7 @@ impl Module {
         if let Some(cycle_start) = resolving.iter().position(|candidate| candidate == path) {
             let cycle = resolving[cycle_start..]
                 .iter()
-                .chain(std::iter::once(path))
+                .chain(iter::once(path))
                 .map(Path::to_py)
                 .join(" -> ");
             return Err(crate::PyBindgenError::CodegenError(format!(
@@ -186,7 +187,7 @@ impl Module {
                 {
                     let cycle = resolving[cycle_start..]
                         .iter()
-                        .chain(std::iter::once(path))
+                        .chain(iter::once(path))
                         .map(Path::to_py)
                         .join(" -> ");
                     return Err(crate::PyBindgenError::CodegenError(format!(

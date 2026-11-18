@@ -4,11 +4,15 @@
 use super::{
     CallableObjectProjection, Function, FunctionType, MethodType, Parameter, ParameterKind,
 };
+use crate::runtime_sentinels;
+use crate::runtime_sentinels::StdlibModule;
 use crate::syntax::{AttributeVariant, Ident, Path};
 use crate::typing::Type;
 use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFunction, PyModule, PyTuple, PyType};
+use std::collections::HashSet;
 
 impl Function {
     /// Inspect a callable with Python 3.14+ deferred annotations in public STRING format.
@@ -29,19 +33,15 @@ impl Function {
                 pyo3::intern!(py, "annotation_format"),
                 Self::annotationlib_string_format(py)?,
             )?;
-            crate::runtime_sentinels::inspect_signature(py)?.call((callable,), Some(&kwargs))
+            runtime_sentinels::inspect_signature(py)?.call((callable,), Some(&kwargs))
         } else {
-            crate::runtime_sentinels::inspect_signature(py)?.call1((callable,))
+            runtime_sentinels::inspect_signature(py)?.call1((callable,))
         }
     }
 
     pub(crate) fn annotationlib_string_format(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        crate::runtime_sentinels::attr(
-            py,
-            crate::runtime_sentinels::StdlibModule::Annotationlib,
-            "Format",
-        )?
-        .getattr(pyo3::intern!(py, "STRING"))
+        runtime_sentinels::attr(py, StdlibModule::Annotationlib, "Format")?
+            .getattr(pyo3::intern!(py, "STRING"))
     }
 
     /// Infer an unresolved live method from its raw class descriptor.
@@ -69,7 +69,7 @@ impl Function {
         // The class acquisition path already holds the exact Python class object. Inspect
         // its raw descriptor without resolving any class-path prefix as a module; this
         // works for nested classes, inherited descriptors, and C-level descriptors.
-        let Some(raw) = crate::runtime_sentinels::inspect_getattr_static(py)
+        let Some(raw) = runtime_sentinels::inspect_getattr_static(py)
             .ok()
             .and_then(|getattr_static| getattr_static.call1((owner, name.name().as_py())).ok())
         else {
@@ -218,7 +218,7 @@ impl Function {
         class: &Bound<'py, PyType>,
         name: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        static TYPE_GETATTRIBUTE: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+        static TYPE_GETATTRIBUTE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         let py = class.py();
         let type_getattribute = TYPE_GETATTRIBUTE
@@ -343,7 +343,7 @@ impl Function {
         let mut current = Self::exact_bound_method_function(function)
             .map_or_else(|| function.clone(), Bound::into_any);
         let mut may_project_call = callable_object_projection == CallableObjectProjection::Enabled;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut chain = Vec::new();
         for _ in 0..MAX_WRAPPER_DEPTH {
             if let Some(function) = Self::exact_bound_method_function(&current) {
@@ -406,7 +406,7 @@ impl Function {
             }
 
             if may_project_call
-                && !crate::runtime_sentinels::inspect_isroutine(py)
+                && !runtime_sentinels::inspect_isroutine(py)
                     .and_then(|isroutine| isroutine.call1((&current,)))
                     .and_then(|result| result.is_truthy())
                     .unwrap_or(true)
@@ -531,17 +531,17 @@ impl Function {
         const MAX_WRAPPER_DEPTH: usize = 256;
         let py = function.py();
         let is_async_callable = |callable: &Bound<'_, PyAny>| -> PyResult<bool> {
-            Ok(crate::runtime_sentinels::inspect_iscoroutinefunction(py)?
+            Ok(runtime_sentinels::inspect_iscoroutinefunction(py)?
                 .call1((callable,))?
                 .is_truthy()?
-                || crate::runtime_sentinels::inspect_isasyncgenfunction(py)?
+                || runtime_sentinels::inspect_isasyncgenfunction(py)?
                     .call1((callable,))?
                     .is_truthy()?)
         };
 
         let current = Self::exact_bound_method_function(function)
             .map_or_else(|| function.clone(), Bound::into_any);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         // Retain visited nodes while pointer identity is used as the cycle key.
         // Dynamic wrapper properties may otherwise free a node and let CPython
         // recycle its address for a distinct later node.
@@ -581,7 +581,7 @@ impl Function {
             }
 
             if may_project_call
-                && !crate::runtime_sentinels::inspect_isroutine(py)?
+                && !runtime_sentinels::inspect_isroutine(py)?
                     .call1((&current,))?
                     .is_truthy()?
             {

@@ -7,15 +7,17 @@ use std::sync::{Arc, Mutex};
 
 use pyo3_bindgen_engine::capture::CaptureOptions;
 use pyo3_bindgen_engine::{Codegen, Config};
+use std::io;
+use tracing::subscriber;
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -39,7 +41,7 @@ fn capture_lifecycle_reports_only_its_successful_terminal_boundary() {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let result = tracing::subscriber::with_default(subscriber, || {
+        let result = subscriber::with_default(subscriber, || {
             Codegen::new(Config::builder().traverse_submodules(false).build())
                 .with_capture(
                     CaptureOptions::default()

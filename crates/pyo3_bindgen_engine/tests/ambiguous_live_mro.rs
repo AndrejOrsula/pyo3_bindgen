@@ -1,8 +1,8 @@
 use pyo3_bindgen_engine::capture::{CaptureOptions, CaptureOutput};
 use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, Config};
-use std::fs;
 use std::process::Command;
+use std::{env, fs, process};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -96,7 +96,7 @@ fn namedtuple_base_with_colliding_path_compiles_as_a_safe_redeclaration() {
     )
     .unwrap();
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["check", "--offline", "--quiet"])
         .current_dir(consumer.path())
@@ -434,7 +434,7 @@ fn shadowed_child_discards_unrecovered_class_identity_evidence() {
     pyo3::Python::initialize();
     let scratch = bounded_consumer::OwnedTempDir::allocate("ambiguous_mro_recovery")
         .expect("recovery fixture directory should be allocated");
-    let module_name = format!("ambiguous_mro_recovery_{}", std::process::id());
+    let module_name = format!("ambiguous_mro_recovery_{}", process::id());
     let package = scratch.path().join(&module_name);
     fs::create_dir(&package).expect("package directory should be created");
     fs::write(
@@ -507,7 +507,7 @@ fn shadowed_child_discards_unrecovered_class_identity_evidence() {
 #[test]
 fn colliding_mro_field_owner_keeps_its_actual_annotation_module() {
     pyo3::Python::initialize();
-    let package_name = format!("ambiguous_mro_field_scope_{}", std::process::id());
+    let package_name = format!("ambiguous_mro_field_scope_{}", process::id());
     let child_name = format!("{package_name}.child");
     let package_source = format!(
         "class VisibleAncestor:\n    pass\nclass Widget:\n    pass\n_Hidden = type('Clash', (VisibleAncestor,), {{'__slots__': ('value',), '__annotations__': {{'value': 'Widget'}}}})\n_Hidden.__module__ = {package_name:?}\n_Hidden.__qualname__ = 'child.Clash'\n"

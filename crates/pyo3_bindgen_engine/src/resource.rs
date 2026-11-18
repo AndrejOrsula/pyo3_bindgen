@@ -5,7 +5,17 @@
 //! Codegen selects and drives this foundation across the generation phases.
 
 use std::fmt;
-use std::time::Duration;
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+))]
+use std::mem::MaybeUninit;
+use std::time::{Duration, Instant};
 
 /// Test-only ordered record of every budget interaction on this thread.
 ///
@@ -13,6 +23,7 @@ use std::time::Duration;
 #[cfg(test)]
 pub(crate) mod meter_trace {
     use std::cell::{Cell, RefCell};
+    use std::thread::LocalKey;
 
     thread_local! {
         static EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
@@ -30,7 +41,7 @@ pub(crate) mod meter_trace {
         RSS_UNAVAILABLE.with(|slot| slot.set(ordinal));
     }
 
-    fn countdown(slot: &'static std::thread::LocalKey<Cell<Option<usize>>>) -> bool {
+    fn countdown(slot: &'static LocalKey<Cell<Option<usize>>>) -> bool {
         slot.with(|slot| match slot.get() {
             Some(1) => {
                 slot.set(Some(0));
@@ -253,7 +264,7 @@ enum PeakRssBaseline {
 #[derive(Clone)]
 pub(crate) struct BudgetTracker {
     budget: GenerationBudget,
-    started_at: std::time::Instant,
+    started_at: Instant,
     peak_rss_baseline: PeakRssBaseline,
 }
 
@@ -268,7 +279,7 @@ impl BudgetTracker {
         };
         Self {
             budget,
-            started_at: std::time::Instant::now(),
+            started_at: Instant::now(),
             peak_rss_baseline,
         }
     }
@@ -455,7 +466,7 @@ fn rss_bytes_from_raw(raw: libc::c_long) -> Option<u64> {
     target_os = "openbsd",
 ))]
 fn peak_rss_bytes() -> Option<u64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let mut usage = MaybeUninit::<libc::rusage>::uninit();
     let status = unsafe {
         // SAFETY: `usage.as_mut_ptr()` points to aligned, writable storage for one
         // `libc::rusage`, and it stays live for the call. `RUSAGE_SELF` is a valid

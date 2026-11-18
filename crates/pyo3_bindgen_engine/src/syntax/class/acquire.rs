@@ -2,15 +2,21 @@
 //! (`Class::from_ir`).
 
 use super::{CapturedHierarchy, Class, InstanceAssignmentPermission};
-use crate::annotation::{AnnotationFacts, PropertyTypeOrigin};
-use crate::report::DomainDiagnostic;
-use crate::selection::acquisition::DescendantScope;
-use crate::syntax::{
-    AttributeVariant, Function, FunctionType, Ident, ImportClassification, MethodType, Path,
-    Property, PropertyOwner,
+use crate::annotation::{
+    AnnotationFacts, DefinitionOwner, PropertyTypeOrigin, TypeDeclarationKind,
 };
-use crate::{Config, Result};
+use crate::report::DomainDiagnostic;
+use crate::schema::ClassIr;
+use crate::selection::acquisition::{BlockedKind, DescendantScope};
+use crate::syntax::{
+    AttributeVariant, Function, FunctionType, Ident, ImportClassification, IrAnnotationTypes,
+    MethodType, Path, Property, PropertyOwner, module,
+};
+use crate::{Config, Result, live_operation, report, runtime_sentinels};
+use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
+use pyo3::types::PyType;
+use std::cmp::Ordering;
 
 struct ClassHierarchyState {
     direct_base_classes: Vec<Path>,
@@ -27,7 +33,7 @@ struct AcquiredClassMembers {
 impl Class {
     fn acquire_members(
         cfg: &Config,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
         facts: &mut AnnotationFacts,
@@ -66,7 +72,7 @@ impl Class {
             .iter()
             .map(|name| name.as_py().to_owned())
             .collect::<rustc_hash::FxHashSet<_>>();
-        let getattr_static = crate::runtime_sentinels::inspect_getattr_static(py).ok();
+        let getattr_static = runtime_sentinels::inspect_getattr_static(py).ok();
 
         for attr_name in attr_names {
             // `__init__`/`__call__` are always kept (they seed the constructor and the
@@ -77,7 +83,7 @@ impl Class {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
                         name.join(&attr_name.clone().into()),
-                        crate::selection::acquisition::BlockedKind::Disabled,
+                        BlockedKind::Disabled,
                         DescendantScope::Exact,
                     );
                 }
@@ -107,11 +113,11 @@ impl Class {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
                         attr_name_full.clone(),
-                        crate::selection::acquisition::BlockedKind::Unacquired,
+                        BlockedKind::Unacquired,
                         DescendantScope::Exact,
                     );
                 }
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_attribute_inaccessible",
                     attr_name_full.to_py(),
@@ -126,8 +132,7 @@ impl Class {
                 .map(|index| &annotations[*index]);
 
             let attr_type = attr.get_type();
-            let attr_module =
-                crate::syntax::module::live_attribute_module_path(py, &attr, &attr_type, name)?;
+            let attr_module = module::live_attribute_module_path(py, &attr, &attr_type, name)?;
             let runtime_variant = AttributeVariant::determine(
                 py,
                 &attr,
@@ -167,7 +172,7 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full,
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );
                     }
@@ -177,8 +182,8 @@ impl Class {
             let annotation_declares_effective_field = declared_annotation
                 .is_some_and(|annotation| annotation.is_instance_field)
                 && match annotation_order {
-                    Some(std::cmp::Ordering::Less) => true,
-                    Some(std::cmp::Ordering::Equal) => {
+                    Some(Ordering::Less) => true,
+                    Some(Ordering::Equal) => {
                         !runtime_is_callable
                             || declared_annotation.is_some_and(|annotation| {
                                 Self::is_exact_dataclass_field(
@@ -188,7 +193,7 @@ impl Class {
                                 )
                             })
                     }
-                    Some(std::cmp::Ordering::Greater) | None => false,
+                    Some(Ordering::Greater) | None => false,
                 };
 
             if !is_constructor_or_callable
@@ -198,13 +203,13 @@ impl Class {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
                         attr_name_full,
-                        crate::selection::acquisition::BlockedKind::Disabled,
+                        BlockedKind::Disabled,
                         DescendantScope::Exact,
                     );
                     if !attr_module.is_empty() {
                         selection.record_blocked(
                             attr_module,
-                            crate::selection::acquisition::BlockedKind::Disabled,
+                            BlockedKind::Disabled,
                             DescendantScope::Subtree,
                         );
                     }
@@ -235,11 +240,11 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full.clone(),
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );
                     }
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "class_import_skipped",
                         attr_name_full.to_py(),
@@ -252,11 +257,11 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full.clone(),
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Subtree,
                         );
                     }
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "class_submodule_skipped",
                         attr_name_full.to_py(),
@@ -270,7 +275,7 @@ impl Class {
                         let class_owner = class
                             .getattr(pyo3::intern!(py, "__qualname__"))?
                             .to_string();
-                        let class_module = crate::syntax::module::live_attribute_module_path(
+                        let class_module = module::live_attribute_module_path(
                             py,
                             class.as_any(),
                             &class.get_type(),
@@ -291,19 +296,16 @@ impl Class {
                             && !child_qualname.contains("<locals>")
                         {
                             let nested_name = name.join(&attr_name.clone().into());
-                            crate::live_operation::observe_capture_definition(
+                            live_operation::observe_capture_definition(
                                 &attr,
                                 &nested_name,
-                                crate::annotation::DefinitionOwner::ClassDefinition,
+                                DefinitionOwner::ClassDefinition,
                                 facts,
                             );
-                            facts.declare_type(
-                                nested_name.to_py(),
-                                crate::annotation::TypeDeclarationKind::Nominal,
-                            );
+                            facts.declare_type(nested_name.to_py(), TypeDeclarationKind::Nominal);
                             let nested = Self::parse(
                                 cfg,
-                                attr.cast::<pyo3::types::PyType>()
+                                attr.cast::<PyType>()
                                     .expect("the attribute is known to be a class"),
                                 nested_name,
                                 diagnostics,
@@ -317,11 +319,11 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full.clone(),
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Subtree,
                         );
                     }
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "class_subclass_skipped",
                         attr_name_full.to_py(),
@@ -353,11 +355,11 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full.clone(),
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );
                     }
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "class_closure_skipped",
                         attr_name_full.to_py(),
@@ -370,11 +372,11 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             attr_name_full.clone(),
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );
                     }
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "class_type_var_skipped",
                         attr_name_full.to_py(),
@@ -454,7 +456,7 @@ impl Class {
                     if let Some(selection) = facts.selection_mut() {
                         selection.record_blocked(
                             name.join(&annotation.name.into()),
-                            crate::selection::acquisition::BlockedKind::Unsupported,
+                            BlockedKind::Unsupported,
                             DescendantScope::Exact,
                         );
                     }
@@ -484,7 +486,7 @@ impl Class {
 
     fn capture_class_hierarchy(
         cfg: &Config,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &Path,
         methods: &[Function],
         properties: &[Property],
@@ -553,7 +555,7 @@ impl Class {
 
     pub(crate) fn parse(
         cfg: &Config,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
         facts: &mut AnnotationFacts,
@@ -619,7 +621,7 @@ impl Class {
     ) -> bool {
         let raw_type = raw_attr.get_type();
         match getattr_static.call1((&raw_type, pyo3::intern!(py, "__get__"))) {
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => false,
+            Err(error) if error.is_instance_of::<PyAttributeError>(py) => false,
             Ok(_) | Err(_) => true,
         }
     }
@@ -633,12 +635,12 @@ impl Class {
     /// method-only path.
     fn exact_raw_partialmethod_type(
         py: Python<'_>,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         attr_name: &Ident,
         bound_attr: &Bound<'_, PyAny>,
         runtime_variant: AttributeVariant,
     ) -> Option<MethodType> {
-        let raw = crate::runtime_sentinels::inspect_getattr_static(py)
+        let raw = runtime_sentinels::inspect_getattr_static(py)
             .ok()?
             .call1((class, attr_name.as_py()))
             .ok()?;
@@ -678,9 +680,9 @@ impl Class {
     /// `getattr()`, or `AttributeVariant::determine()`.
     pub(crate) fn from_ir(
         cfg: &Config,
-        ir: &crate::schema::ClassIr,
+        ir: &ClassIr,
         diagnostics: &mut Vec<DomainDiagnostic>,
-        local_annotation_types: &crate::syntax::IrAnnotationTypes,
+        local_annotation_types: &IrAnnotationTypes,
         facts: &mut AnnotationFacts,
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);

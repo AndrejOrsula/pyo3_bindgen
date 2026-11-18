@@ -2,6 +2,9 @@ use super::{Change, ComparisonError, ComparisonOptions, Impact, reader};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::mem;
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 
 struct Changes<'a> {
     values: Vec<Change>,
@@ -130,7 +133,7 @@ fn elided_signature(value: &Value) -> Value {
     if elidable.is_empty() {
         return value.clone();
     }
-    signature.generics.params = std::mem::take(&mut signature.generics.params)
+    signature.generics.params = mem::take(&mut signature.generics.params)
         .into_pairs()
         .filter(|pair| {
             !matches!(pair.value(), syn::GenericParam::Lifetime(param)
@@ -143,8 +146,8 @@ fn elided_signature(value: &Value) -> Value {
     }
     let inputs = &signature.inputs;
     let inputs = elide_lifetimes(quote::quote!(#inputs), &elidable);
-    match syn::parse::Parser::parse2(
-        syn::punctuated::Punctuated::<syn::FnArg, syn::Token![,]>::parse_terminated,
+    match Parser::parse2(
+        Punctuated::<syn::FnArg, syn::Token![,]>::parse_terminated,
         inputs,
     ) {
         Ok(inputs) => {

@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use pyo3::ffi::Py_IsInitialized;
 use pyo3_bindgen_engine::analysis::{AnalysisOutputOptions, PrecisionPolicy};
 use pyo3_bindgen_engine::selection::{
     ProducerAssessment, ReferencedTypes, SelectionOptions, SelectionOutputOptions,
@@ -27,7 +28,7 @@ fn generator() -> Codegen {
 fn combined_output_preserves_semantics_and_analysis_bytes_without_python() {
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
-        unsafe { pyo3::ffi::Py_IsInitialized() },
+        unsafe { Py_IsInitialized() },
         0,
         "external-IR output must not initialize Python"
     );
@@ -42,7 +43,7 @@ fn combined_output_preserves_semantics_and_analysis_bytes_without_python() {
         .unwrap();
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
-        unsafe { pyo3::ffi::Py_IsInitialized() },
+        unsafe { Py_IsInitialized() },
         0,
         "external-IR output must not initialize Python"
     );

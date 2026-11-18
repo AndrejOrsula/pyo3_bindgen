@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use pyo3::types::{PyAnyMethods, PyModule, PyModuleMethods};
 use pyo3_bindgen_engine::{Codegen, Config};
+use std::ffi::{CStr, CString};
 
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
@@ -121,12 +122,11 @@ broken.__all__ = ["Public"]
 fn module_from_factory<'py>(
     py: pyo3::Python<'py>,
     source: &str,
-    file_name: &std::ffi::CStr,
-    factory_name: &std::ffi::CStr,
+    file_name: &CStr,
+    factory_name: &CStr,
     attr_name: &str,
 ) -> pyo3::PyResult<pyo3::Bound<'py, PyModule>> {
-    let source =
-        std::ffi::CString::new(source).expect("Python source fixture must not contain NUL");
+    let source = CString::new(source).expect("Python source fixture must not contain NUL");
     let factory = PyModule::from_code(py, source.as_c_str(), file_name, factory_name)?;
     factory
         .getattr(attr_name)?
@@ -409,7 +409,7 @@ fn unreadable_defining_module_metadata_remains_a_public_python_error() {
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
-        let source = std::ffi::CString::new(UNREADABLE_MODULE_METADATA_SOURCE)
+        let source = CString::new(UNREADABLE_MODULE_METADATA_SOURCE)
             .expect("Python module metadata fixture must not contain NUL");
         let module = PyModule::from_code(
             py,
@@ -474,7 +474,7 @@ fn attribute_error_from_class_defining_module_metadata_is_not_treated_as_absent(
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).expect("Python runtime priming should succeed");
-        let source = std::ffi::CString::new(
+        let source = CString::new(
             UNREADABLE_MODULE_METADATA_SOURCE.replace("RuntimeError", "AttributeError"),
         )
         .expect("rewritten Python metadata fixture must not contain NUL");

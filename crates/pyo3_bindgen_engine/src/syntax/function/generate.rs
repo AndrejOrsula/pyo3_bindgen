@@ -7,16 +7,24 @@ use super::{
 };
 use crate::annotation::{AnnotationFacts, CallableKind, CallableObservations};
 use crate::report::DomainDiagnostic;
-use crate::syntax::{Forwarder, FunctionImplementation, Ident, ImportModeView, TraitMethod};
-use crate::typing::Type;
-use crate::{Config, Result};
+use crate::syntax::call_builder::{CallParameter, CallShape};
+use crate::syntax::common::function_definition;
+use crate::syntax::naming::NameAllocator;
+use crate::syntax::{
+    Forwarder, FunctionImplementation, Ident, ImportModeView, LocalTypes, PyLifetime, TraitMethod,
+};
+use crate::typing::into_rs::LoweredType;
+use crate::typing::{Type, literal_union};
+use crate::utils::text;
+use crate::{Config, Result, report};
 use proc_macro2::TokenStream;
+use std::rc::Rc;
 
 struct LoweredFunctionSignature {
     param_idents: Vec<syn::Ident>,
-    param_types: Vec<crate::typing::into_rs::LoweredType>,
+    param_types: Vec<LoweredType>,
     param_preprocessing: Vec<TokenStream>,
-    return_type: crate::typing::into_rs::LoweredType,
+    return_type: LoweredType,
     return_declared: bool,
     return_is_none: bool,
 }
@@ -31,7 +39,7 @@ struct FunctionAssemblyContext<'a, 'mode> {
 impl Function {
     fn lower_signature(
         &self,
-        local_types: &crate::syntax::LocalTypes,
+        local_types: &LocalTypes,
         observations: Option<&CallableObservations>,
         explicit_none: bool,
         async_return_handle: bool,
@@ -92,7 +100,7 @@ impl Function {
                     local_types.literal_unions_enabled()
                         && !literal_spelling_has_local_shadow(spelling, local_types)
                 }) {
-                    match crate::typing::literal_union::parse_static(spelling) {
+                    match literal_union::parse_static(spelling) {
                         Ok(plan) if plan.uses_helper() => {
                             let ident = local_types
                                 .literal_union_helper(plan.clone())
@@ -187,7 +195,7 @@ impl Function {
             local_types.literal_unions_enabled()
                 && !literal_spelling_has_local_shadow(spelling, local_types)
         }) {
-            match crate::typing::literal_union::parse_static(spelling) {
+            match literal_union::parse_static(spelling) {
                 Ok(plan) if plan.uses_helper() => {
                     let ident = local_types
                         .literal_union_helper(plan.clone())
@@ -449,13 +457,13 @@ impl Function {
             }
         ) && param_types
             .iter()
-            .any(crate::syntax::common::function_definition::lowered_type_is_impl_trait);
+            .any(function_definition::lowered_type_is_impl_trait);
         let receiver_bound =
             sized_receiver.then(|| quote::quote!(where Self: ::core::marker::Sized));
-        let crate::syntax::PyLifetime {
+        let PyLifetime {
             generics: py_generics,
             lifetime: py_lifetime,
-        } = crate::syntax::PyLifetime::for_uses(
+        } = PyLifetime::for_uses(
             param_types
                 .iter()
                 // Constructors return `Self` rather than the lowered result.
@@ -553,7 +561,7 @@ impl Function {
                 typ: MethodType::Unknown,
                 ..
             } => {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "method_unknown_type_skipped",
                     self.name.to_py(),
@@ -622,20 +630,18 @@ impl Function {
         let forwarder_params = quote::quote! { #(#param_idents: #param_types),* };
         let forwarder_args = quote::quote! { #(#param_idents),* };
         let forwarder_return = return_type.tokens.clone();
-        let signature = std::rc::Rc::new(Signature {
-            call_builder: call_builders.then(|| crate::syntax::call_builder::CallShape {
+        let signature = Rc::new(Signature {
+            call_builder: call_builders.then(|| CallShape {
                 parameters: self
                     .parameters
                     .iter()
                     .zip(param_preprocessing)
-                    .map(
-                        |(parameter, preprocessing)| crate::syntax::call_builder::CallParameter {
-                            python_name: parameter.name.as_py().to_owned(),
-                            kind: parameter.kind,
-                            has_default: parameter.has_default,
-                            preprocessing,
-                        },
-                    )
+                    .map(|(parameter, preprocessing)| CallParameter {
+                        python_name: parameter.name.as_py().to_owned(),
+                        kind: parameter.kind,
+                        has_default: parameter.has_default,
+                        preprocessing,
+                    })
                     .collect(),
                 dispatcher: function_dispatcher,
                 method: self.name.name().as_py().to_owned(),
@@ -724,8 +730,8 @@ impl Function {
     pub(crate) fn generate(
         &self,
         cfg: &Config,
-        name_allocator: &mut crate::syntax::naming::NameAllocator,
-        local_types: &crate::syntax::LocalTypes,
+        name_allocator: &mut NameAllocator,
+        local_types: &LocalTypes,
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportModeView<'_>,
         policy: FunctionGenerationPolicy<'_>,
@@ -743,7 +749,7 @@ impl Function {
         // Documentation
         if cfg.generate_docs {
             if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
+                text::format_docstring(&mut docstring);
                 impl_fn.extend(quote::quote! {
                     #[doc = #docstring]
                 });

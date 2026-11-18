@@ -1,6 +1,7 @@
 #![cfg(feature = "stubs")]
 
 use pyo3_bindgen_engine::{StubOptions, StubOutput, StubTargetProfile, produce_stubs};
+use std::fs;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -8,7 +9,7 @@ mod bounded_consumer;
 fn produce(source: &str) -> StubOutput {
     let root =
         bounded_consumer::OwnedTempDir::allocate("stub_lowering_scanners").expect("temporary root");
-    std::fs::write(root.path().join("sample.pyi"), source).expect("write stub");
+    fs::write(root.path().join("sample.pyi"), source).expect("write stub");
     produce_stubs(
         StubOptions::new(StubTargetProfile::new(3, 12, "linux").expect("valid target"))
             .with_source_root(root.path())

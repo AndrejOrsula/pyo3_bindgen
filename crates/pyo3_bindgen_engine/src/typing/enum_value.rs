@@ -420,6 +420,7 @@ fn emit_string(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enum_metadata::EnumMember;
     use proc_macro2::Span;
 
     #[test]
@@ -429,7 +430,7 @@ mod tests {
             family: EnumFamily::OpenInteger,
             storage: EnumStorage::I64,
             members: vec![
-                crate::enum_metadata::EnumMember {
+                EnumMember {
                     name: "FIRST".to_owned(),
                     value: EnumValue::Integer {
                         negative: false,
@@ -437,7 +438,7 @@ mod tests {
                     },
                     alias_of: None,
                 },
-                crate::enum_metadata::EnumMember {
+                EnumMember {
                     name: "SECOND".to_owned(),
                     value: EnumValue::Integer {
                         negative: false,

@@ -17,6 +17,8 @@ use bounded_consumer::OwnedTempDir as ChildOutputDir;
 #[path = "../test_support/child_monitor.rs"]
 mod child_monitor;
 use child_monitor::{ChildMonitor, record_child_error};
+use std::ffi::CString;
+use std::process;
 
 const CHILD_ENV: &str = "PYO3_BINDGEN_RUNTIME_SENTINEL_REENTRANCY_CHILD";
 const CHILD_ROLE: &str = "pyo3-bindgen-runtime-sentinel-reentrancy-child-v1";
@@ -248,11 +250,11 @@ fn run_child_case() {
             eprintln!(
                 "SENTINEL_CHILD_RESULT=error; hook_triggered={hook_triggered}; nested_result={nested_result}; first={first:?}; retry={retry:?}; post_retry={post_retry:?}"
             );
-            std::process::exit(CHILD_ERROR_EXIT);
+            process::exit(CHILD_ERROR_EXIT);
         }
         Err(error) => {
             eprintln!("SENTINEL_CHILD_RESULT=error; child setup failed; error={error}");
-            std::process::exit(CHILD_ERROR_EXIT);
+            process::exit(CHILD_ERROR_EXIT);
         }
     }
 }
@@ -281,7 +283,7 @@ fn install_reentrant_import_hook(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
             })
         })?;
 
-    let source = std::ffi::CString::new(FINDER_SOURCE).expect("finder source has no NUL bytes");
+    let source = CString::new(FINDER_SOURCE).expect("finder source has no NUL bytes");
     let hook_module = PyModule::from_code(
         py,
         source.as_c_str(),

@@ -15,11 +15,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, Prefix};
 use std::{io, ptr};
 
+use std::env;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
+use windows_sys::Win32;
 use windows_sys::Win32::Foundation::{
     OBJ_DONT_REPARSE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     STATUS_REPARSE_POINT_ENCOUNTERED,
@@ -46,7 +48,7 @@ pub(in crate::stub::acquire) fn open_directory_nofollow(path: &Path) -> io::Resu
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()?.join(path)
+        env::current_dir()?.join(path)
     };
     let components = absolute.components().collect::<Vec<_>>();
     let prefix = components
@@ -153,7 +155,7 @@ fn open_child(directory: &File, name: &OsStr, kind: ChildKind) -> io::Result<Fil
     if name.contains(&0) {
         return Err(invalid_path());
     }
-    let unicode_name = windows_sys::Win32::Foundation::UNICODE_STRING {
+    let unicode_name = Win32::Foundation::UNICODE_STRING {
         Length: byte_len,
         MaximumLength: byte_len,
         Buffer: name.as_ptr().cast_mut(),
@@ -235,8 +237,8 @@ fn ensure_regular_file(file: &File) -> io::Result<()> {
 #[must_use]
 fn file_type_is_disk(file: &File) -> bool {
     // SAFETY: `file` owns a live handle for the duration of the query.
-    (unsafe { windows_sys::Win32::Storage::FileSystem::GetFileType(file.as_raw_handle().cast()) })
-        == windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK
+    (unsafe { Win32::Storage::FileSystem::GetFileType(file.as_raw_handle().cast()) })
+        == Win32::Storage::FileSystem::FILE_TYPE_DISK
 }
 
 fn status_to_io_error(status: i32) -> io::Error {
@@ -263,10 +265,10 @@ pub(in crate::stub::acquire) fn is_nofollow_symlink(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::io::Read;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{env, fs, process};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -274,9 +276,9 @@ mod tests {
 
     impl TestRoot {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
+            let path = env::temp_dir().join(format!(
                 "pyo3-bindgen-stub-windows-{}-{}",
-                std::process::id(),
+                process::id(),
                 NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).expect("create isolated test directory");

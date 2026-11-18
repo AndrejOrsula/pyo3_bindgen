@@ -3,13 +3,39 @@
 //! companion modules, and async task support paths.
 
 use super::{EmittedImport, GenerationState, Module, class_rust_ident, enum_rust_ident};
-use crate::annotation::AnnotationFacts;
-use crate::planning::PathQualification;
+use crate::analysis::RustScope;
+use crate::annotation::{AnnotationFacts, AsyncRole, CallableKind};
+use crate::emission::selected::{PreparedImport, PreparedModule};
+use crate::emission::{
+    AsyncTaskAnalysisDecision, AsyncTaskAnalysisLocation, AsyncTaskAnalysisParameter,
+    EnumMappingDecision, OverloadAnalysisLocation,
+};
+use crate::enum_metadata::{EnumFamily, MetadataSupport};
+use crate::live_enum_values::{EnumClassShape, LiveEnumValuesResult, UnsupportedReason};
+use crate::overload::CallableOwner;
+use crate::planning::{PathQualification, TypeBinding};
 use crate::report::GeneratedCounts;
+use crate::syntax::call_builder::{BuilderObservation, BuilderParts};
+use crate::syntax::class::InheritedMemberPlan;
+use crate::syntax::common::function_definition::{
+    BuilderDecision, EmittedSignature, ExportDecision, ExportKind, MemberKind, MemberLocation,
+    ModuleSignatures, SignatureResult,
+};
 use crate::syntax::naming::{self, NameAllocator, SymbolKind};
-use crate::syntax::{Class, FunctionImplementation, Ident, ImportMode, ImportModeView, Path};
-use crate::{Config, Result};
+use crate::syntax::property::PropertyAnnotationPolicy;
+use crate::syntax::{
+    Class, FunctionImplementation, Ident, ImportMode, ImportModeView, Path, call_builder, class,
+    function,
+};
+use crate::typing::literal_union::HelperRegistry;
+use crate::typing::{Type, async_task, literal_union};
+use crate::utils::text;
+use crate::{Config, Result, analysis, overload, report, syntax};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::result;
 
 #[must_use]
 fn embedded_source_code_fn(
@@ -20,7 +46,7 @@ fn embedded_source_code_fn(
         return proc_macro2::TokenStream::new();
     };
     let file_name = format!("{module_name}/__init__.py");
-    let source_hash = crate::report::stable_hash(source_code.as_bytes());
+    let source_hash = report::stable_hash(source_code.as_bytes());
     quote::quote! {
         /// Embed the Python source code of the module into the Python interpreter
         /// in order to enable the use of the generated Rust bindings.
@@ -92,7 +118,7 @@ fn embedded_source_code_fn(
 #[derive(Default)]
 struct NestedRustModule {
     items: Vec<proc_macro2::TokenStream>,
-    children: std::collections::BTreeMap<String, Self>,
+    children: BTreeMap<String, Self>,
 }
 
 impl NestedRustModule {
@@ -154,7 +180,7 @@ impl Module {
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
-        all_types: &[crate::planning::TypeBinding],
+        all_types: &[TypeBinding],
         all_classes: &HashMap<Path, &Class>,
         enum_types: &HashSet<Path>,
         emit_collection_wrapper: bool,
@@ -200,14 +226,11 @@ impl Module {
         state.diagnostics.extend(import_diagnostics.iter().cloned());
         let type_symbols =
             self.validate_type_namespace(cfg, &rust_module_path, &emitted_imports)?;
-        let type_names =
-            std::rc::Rc::new(std::cell::RefCell::new(type_symbols.into_name_allocator()));
-        let mut builder_types = state.call_builders.then(|| std::rc::Rc::clone(&type_names));
-        let literal_union_helpers = state.literal_unions.then(|| {
-            std::rc::Rc::new(crate::typing::literal_union::HelperRegistry::new(
-                std::rc::Rc::clone(&type_names),
-            ))
-        });
+        let type_names = Rc::new(RefCell::new(type_symbols.into_name_allocator()));
+        let mut builder_types = state.call_builders.then(|| Rc::clone(&type_names));
+        let literal_union_helpers = state
+            .literal_unions
+            .then(|| Rc::new(HelperRegistry::new(Rc::clone(&type_names))));
         let mut counts = GeneratedCounts::default();
         let mut output = proc_macro2::TokenStream::new();
         let mut signatures = Vec::new();
@@ -218,13 +241,13 @@ impl Module {
         // Extra configuration for top-level modules
         let is_top_level = top_level_modules.contains(self);
         if is_top_level {
-            output.extend(crate::syntax::lint_allowance());
+            output.extend(syntax::lint_allowance());
         }
 
         // Documentation
         if cfg.generate_docs {
             if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
+                text::format_docstring(&mut docstring);
                 output.extend(quote::quote! {
                     #[doc = #docstring]
                 });
@@ -266,10 +289,10 @@ impl Module {
                 selected.charge(emitted_imports.len().saturating_add(1))?;
                 selected.remember_module(
                     self.name.clone(),
-                    crate::emission::selected::PreparedModule {
+                    PreparedModule {
                         imports: emitted_imports
                             .iter()
-                            .map(|import| crate::emission::selected::PreparedImport {
+                            .map(|import| PreparedImport {
                                 import: import.import.clone(),
                                 resolved_python_origin: import.resolved_python_origin.clone(),
                                 emitted_origin: import.emitted_origin.clone(),
@@ -302,12 +325,12 @@ impl Module {
             if !generated.is_empty() {
                 counts.imports += 1;
                 module_content.extend(generated);
-                exports.push(crate::syntax::common::function_definition::ExportDecision {
+                exports.push(ExportDecision {
                     origin: emitted_import.emitted_origin.clone(),
                     target: rust_module_path.join(&Path::from(Ident::from_rs(
                         &emitted_import.alias.to_string(),
                     ))),
-                    kind: crate::syntax::common::function_definition::ExportKind::Import,
+                    kind: ExportKind::Import,
                 });
             }
         }
@@ -340,13 +363,11 @@ impl Module {
                     .enum_values
                     .and_then(|entries| entries.get(&py_enum.name.to_py()))
                     .filter(|entry| match &entry.family {
-                        crate::enum_metadata::EnumFamily::FlagBits { .. } => state.flag_enum_values,
-                        crate::enum_metadata::EnumFamily::OpenInteger
-                        | crate::enum_metadata::EnumFamily::OpenString => state.open_enum_values,
+                        EnumFamily::FlagBits { .. } => state.flag_enum_values,
+                        EnumFamily::OpenInteger | EnumFamily::OpenString => state.open_enum_values,
                     });
-                let value_entry = requested_entry.filter(|entry| {
-                    entry.support == crate::enum_metadata::MetadataSupport::Supported
-                });
+                let value_entry =
+                    requested_entry.filter(|entry| entry.support == MetadataSupport::Supported);
                 let generated = if let Some(entry) = value_entry {
                     py_enum.generate_with_values(cfg, entry)?
                 } else {
@@ -358,54 +379,47 @@ impl Module {
                     if let Some(entry) = requested_entry {
                         let (family, outcome, reason) = match (&entry.family, value_entry.is_some())
                         {
-                            (crate::enum_metadata::EnumFamily::FlagBits { .. }, true) => {
+                            (EnumFamily::FlagBits { .. }, true) => {
                                 ("flag_bits", "mapped", "mapped")
                             }
-                            (crate::enum_metadata::EnumFamily::FlagBits { .. }, false) => {
+                            (EnumFamily::FlagBits { .. }, false) => {
                                 ("flag_bits", "fallback", "unsupported_policy")
                             }
-                            (crate::enum_metadata::EnumFamily::OpenInteger, true) => {
-                                ("open_integer", "mapped", "mapped")
-                            }
-                            (crate::enum_metadata::EnumFamily::OpenInteger, false) => {
+                            (EnumFamily::OpenInteger, true) => ("open_integer", "mapped", "mapped"),
+                            (EnumFamily::OpenInteger, false) => {
                                 ("open_integer", "fallback", "unsupported_policy")
                             }
-                            (crate::enum_metadata::EnumFamily::OpenString, true) => {
-                                ("open_string", "mapped", "mapped")
-                            }
-                            (crate::enum_metadata::EnumFamily::OpenString, false) => {
+                            (EnumFamily::OpenString, true) => ("open_string", "mapped", "mapped"),
+                            (EnumFamily::OpenString, false) => {
                                 ("open_string", "fallback", "unsupported_policy")
                             }
                         };
                         let mut rust_locations = Vec::new();
                         if let Some(type_ident) = enum_rust_ident(py_enum) {
-                            rust_locations.push(crate::emission::OverloadAnalysisLocation {
+                            rust_locations.push(OverloadAnalysisLocation {
                                 bound_symbol: py_enum.name.to_py(),
                                 rust_module: rust_module_path.to_py(),
-                                scope: crate::analysis::RustScope::Module,
+                                scope: RustScope::Module,
                                 member: type_ident.to_string(),
                             });
                         }
                         for alias in py_enum.alias_rust_idents() {
-                            rust_locations.push(crate::emission::OverloadAnalysisLocation {
+                            rust_locations.push(OverloadAnalysisLocation {
                                 bound_symbol: py_enum.name.to_py(),
                                 rust_module: rust_module_path.to_py(),
-                                scope: crate::analysis::RustScope::Module,
+                                scope: RustScope::Module,
                                 member: alias.to_string(),
                             });
                         }
                         rust_locations.sort();
                         rust_locations.dedup();
-                        state
-                            .stats
-                            .enum_mappings
-                            .push(crate::emission::EnumMappingDecision {
-                                symbol: py_enum.name.to_py(),
-                                family,
-                                outcome,
-                                reason,
-                                rust_locations,
-                            });
+                        state.stats.enum_mappings.push(EnumMappingDecision {
+                            symbol: py_enum.name.to_py(),
+                            family,
+                            outcome,
+                            reason,
+                            rust_locations,
+                        });
                     }
                     module_content.extend(generated);
                 }
@@ -415,7 +429,7 @@ impl Module {
 
         // Classes
         if cfg.generate_classes {
-            let empty_inherited_members = crate::syntax::class::InheritedMemberPlan::default();
+            let empty_inherited_members = InheritedMemberPlan::default();
             for class in &self.classes {
                 let inherited_members = if class.uses_dedup_model(&import_mode_view) {
                     state.inherited_members.get(&class.name).ok_or_else(|| {
@@ -451,63 +465,47 @@ impl Module {
                         .and_then(|observations| observations.get(&class.name.to_py()))
                     {
                         let (family, reason) = match result {
-                            crate::live_enum_values::LiveEnumValuesResult::Recognized {
-                                entry,
-                                ..
-                            } => match &entry.family {
-                                crate::enum_metadata::EnumFamily::FlagBits { .. } => {
-                                    ("flag_bits", "unsupported_value")
-                                }
-                                crate::enum_metadata::EnumFamily::OpenInteger => {
-                                    ("open_integer", "unsupported_value")
-                                }
-                                crate::enum_metadata::EnumFamily::OpenString => {
-                                    ("open_string", "unsupported_value")
-                                }
+                            LiveEnumValuesResult::Recognized { entry, .. } => match &entry.family {
+                                EnumFamily::FlagBits { .. } => ("flag_bits", "unsupported_value"),
+                                EnumFamily::OpenInteger => ("open_integer", "unsupported_value"),
+                                EnumFamily::OpenString => ("open_string", "unsupported_value"),
                             },
-                            crate::live_enum_values::LiveEnumValuesResult::Unsupported {
-                                shape,
-                                reason,
-                            } => {
-                                let family = if matches!(
-                                    shape,
-                                    crate::live_enum_values::EnumClassShape::Flag(_)
-                                ) {
+                            LiveEnumValuesResult::Unsupported { shape, reason } => {
+                                let family = if matches!(shape, EnumClassShape::Flag(_)) {
                                     "flag_bits"
                                 } else {
                                     "open_integer"
                                 };
                                 let reason = match reason {
-                                    crate::live_enum_values::UnsupportedReason::InvalidFlagBoundary
-                                    | crate::live_enum_values::UnsupportedReason::FamilyClassMismatch => "unsupported_policy",
+                                    UnsupportedReason::InvalidFlagBoundary
+                                    | UnsupportedReason::FamilyClassMismatch => {
+                                        "unsupported_policy"
+                                    }
                                     _ => "unsupported_value",
                                 };
                                 (family, reason)
                             }
-                            crate::live_enum_values::LiveEnumValuesResult::Unreadable
-                            | crate::live_enum_values::LiveEnumValuesResult::OverLimit { .. } => {
+                            LiveEnumValuesResult::Unreadable
+                            | LiveEnumValuesResult::OverLimit { .. } => {
                                 ("open_integer", "metadata_unavailable")
                             }
                         };
                         let rust_locations = class_rust_ident(class)
-                            .map(|ident| crate::emission::OverloadAnalysisLocation {
+                            .map(|ident| OverloadAnalysisLocation {
                                 bound_symbol: class.name.to_py(),
                                 rust_module: rust_module_path.to_py(),
-                                scope: crate::analysis::RustScope::Module,
+                                scope: RustScope::Module,
                                 member: ident.to_string(),
                             })
                             .into_iter()
                             .collect();
-                        state
-                            .stats
-                            .enum_mappings
-                            .push(crate::emission::EnumMappingDecision {
-                                symbol: class.name.to_py(),
-                                family,
-                                outcome: "fallback",
-                                reason,
-                                rust_locations,
-                            });
+                        state.stats.enum_mappings.push(EnumMappingDecision {
+                            symbol: class.name.to_py(),
+                            family,
+                            outcome: "fallback",
+                            reason,
+                            rust_locations,
+                        });
                     }
                     if let Some(segments) = &class.nested_rust_segments {
                         if segments.len() >= 2 {
@@ -540,10 +538,8 @@ impl Module {
         if cfg.generate_functions {
             for function in &self.functions {
                 let generated = if let Some(selected) = state.selected {
-                    let async_return_handle = state.async_callable_handle(
-                        &function.name.to_py(),
-                        crate::annotation::AsyncRole::Callable,
-                    );
+                    let async_return_handle =
+                        state.async_callable_handle(&function.name.to_py(), AsyncRole::Callable);
                     selected
                         .members
                         .function(super::super::selected::SelectedFunctionContext {
@@ -574,16 +570,14 @@ impl Module {
                         &local_types,
                         state.diagnostics,
                         &import_mode_view,
-                        crate::syntax::function::FunctionGenerationPolicy {
+                        function::FunctionGenerationPolicy {
                             call_builders: state.call_builders,
                             explicit_none: state.explicit_none,
                             observations,
                             signature_ordinal: None,
                             rust_name_override: None,
-                            async_return_handle: state.async_callable_handle(
-                                &function.name.to_py(),
-                                crate::annotation::AsyncRole::Callable,
-                            ),
+                            async_return_handle: state
+                                .async_callable_handle(&function.name.to_py(), AsyncRole::Callable),
                         },
                     )?
                 };
@@ -593,20 +587,17 @@ impl Module {
                 if !generated.is_empty() {
                     counts.functions += 1;
                     module_content.extend(generated);
-                    signatures.extend(
-                        observed.into_iter().map(
-                            crate::syntax::common::function_definition::EmittedSignature::module,
-                        ),
-                    );
+                    signatures.extend(observed.into_iter().map(EmittedSignature::module));
                 }
             }
             if let Some(facts) = state.annotations {
-                let module_overload_groups = facts.overload_emission_groups().iter().filter(|group| {
-                    matches!(
-                        &group.owner,
-                        crate::overload::CallableOwner::Module(owner) if owner == &self.name.to_py()
-                    )
-                });
+                let module_overload_groups =
+                    facts.overload_emission_groups().iter().filter(|group| {
+                        matches!(
+                            &group.owner,
+                            CallableOwner::Module(owner) if owner == &self.name.to_py()
+                        )
+                    });
                 for group in module_overload_groups {
                     if state.selected.is_some_and(|selected| {
                         !selected.members.retains(&Path::from_py(&group.path))
@@ -614,7 +605,7 @@ impl Module {
                         continue;
                     }
                     for overload in &group.signatures {
-                        let rust_name = crate::overload::allocate_overload_name(
+                        let rust_name = overload::allocate_overload_name(
                             &overload.function,
                             overload.ordinal,
                             &mut scoped_function_names,
@@ -625,7 +616,7 @@ impl Module {
                             &local_types,
                             state.diagnostics,
                             &import_mode_view,
-                            crate::syntax::function::FunctionGenerationPolicy {
+                            function::FunctionGenerationPolicy {
                                 call_builders: state.call_builders,
                                 explicit_none: state.explicit_none,
                                 observations: Some(&overload.observations),
@@ -644,11 +635,7 @@ impl Module {
                         if !generated.is_empty() {
                             counts.functions += 1;
                             module_content.extend(generated);
-                            signatures.extend(
-                                observed.into_iter().map(
-                                    crate::syntax::common::function_definition::EmittedSignature::module,
-                                ),
-                            );
+                            signatures.extend(observed.into_iter().map(EmittedSignature::module));
                         }
                     }
                 }
@@ -664,7 +651,7 @@ impl Module {
                         cfg,
                         &mut scoped_function_names,
                         &local_types,
-                        crate::syntax::selected::SelectedPropertyPolicy {
+                        syntax::selected::SelectedPropertyPolicy {
                             import_mode: &import_mode_view,
                             explicit_none: state.explicit_none,
                             annotations: state.annotations,
@@ -672,18 +659,14 @@ impl Module {
                         },
                     )?
                 } else {
-                    let property_annotations =
-                        crate::syntax::property::PropertyAnnotationPolicy::from_facts(
-                            state.annotations,
-                            &property.name.to_py(),
-                            state.explicit_none,
-                        )
-                        .with_async_getter_handle(
-                            state.async_callable_handle(
-                                &property.name.to_py(),
-                                crate::annotation::AsyncRole::Getter,
-                            ),
-                        );
+                    let property_annotations = PropertyAnnotationPolicy::from_facts(
+                        state.annotations,
+                        &property.name.to_py(),
+                        state.explicit_none,
+                    )
+                    .with_async_getter_handle(
+                        state.async_callable_handle(&property.name.to_py(), AsyncRole::Getter),
+                    );
                     property.generate(
                         cfg,
                         &mut scoped_function_names,
@@ -698,11 +681,7 @@ impl Module {
                 if !generated.is_empty() {
                     counts.properties += 1;
                     module_content.extend(generated);
-                    signatures.extend(
-                        observed.into_iter().map(
-                            crate::syntax::common::function_definition::EmittedSignature::module,
-                        ),
-                    );
+                    signatures.extend(observed.into_iter().map(EmittedSignature::module));
                 }
             }
         }
@@ -713,25 +692,24 @@ impl Module {
                     scoped_function_names.reserve_ident(&import.alias);
                 }
             }
-            let mut selected_builder_names = std::collections::BTreeMap::new();
+            let mut selected_builder_names = BTreeMap::new();
             if state.selected.is_some() && cfg.generate_functions {
                 for function in &self.functions {
                     let Some(ident) = scoped_function_names.resolved(function.name.name()) else {
                         continue;
                     };
-                    let stem = crate::syntax::call_builder::name_stem(&ident);
+                    let stem = call_builder::name_stem(&ident);
                     let entry = scoped_function_names.allocate(&format!("{stem}_builder"));
                     let builder = builder_types.borrow_mut().allocate(&format!("{stem}Call"));
                     selected_builder_names.insert(function.name.clone(), (entry, builder));
                 }
             }
             for observed in &signatures {
-                if !observed.locations.iter().any(|location| {
-                    matches!(
-                        location,
-                        crate::syntax::common::function_definition::MemberLocation::Module
-                    )
-                }) {
+                if !observed
+                    .locations
+                    .iter()
+                    .any(|location| matches!(location, MemberLocation::Module))
+                {
                     continue;
                 }
                 let signature = &observed.signature;
@@ -755,13 +733,13 @@ impl Module {
                             ))
                         })?
                 } else {
-                    let stem = crate::syntax::call_builder::name_stem(&signature.ident);
+                    let stem = call_builder::name_stem(&signature.ident);
                     (
                         scoped_function_names.allocate(&format!("{stem}_builder")),
                         builder_types.borrow_mut().allocate(&format!("{stem}Call")),
                     )
                 };
-                let crate::syntax::call_builder::BuilderParts {
+                let BuilderParts {
                     definition,
                     declaration,
                     body,
@@ -773,28 +751,24 @@ impl Module {
                     &entry,
                     None,
                     if state.selected.is_some() {
-                        crate::syntax::call_builder::BuilderObservation::RecordManifestObservations
+                        BuilderObservation::RecordManifestObservations
                     } else {
-                        crate::syntax::call_builder::BuilderObservation::CodeOnly
+                        BuilderObservation::CodeOnly
                     },
                 )?;
                 if state.selected.is_some() {
-                    builder_decisions.push(
-                        crate::syntax::common::function_definition::BuilderDecision {
-                            bound_member: observed.bound_member.clone(),
-                            signature: signature.clone(),
-                            type_ident: builder,
-                            entry_ident: entry,
-                            rust_module_segments: Vec::new(),
-                            class: None,
-                            locations: vec![
-                                crate::syntax::common::function_definition::MemberLocation::Module,
-                            ],
-                            setters,
-                            parameters: shape.builder_parameters(),
-                            dispatcher: shape.dispatcher.clone(),
-                        },
-                    );
+                    builder_decisions.push(BuilderDecision {
+                        bound_member: observed.bound_member.clone(),
+                        signature: signature.clone(),
+                        type_ident: builder,
+                        entry_ident: entry,
+                        rust_module_segments: Vec::new(),
+                        class: None,
+                        locations: vec![MemberLocation::Module],
+                        setters,
+                        parameters: shape.builder_parameters(),
+                        dispatcher: shape.dispatcher.clone(),
+                    });
                 }
                 module_content.extend(quote::quote! { #definition pub #declaration { #body } });
             }
@@ -906,7 +880,7 @@ impl Module {
             naming::rust_ident(name, SymbolKind::Module)
         {
             if TryInto::<syn::Ident>::try_into(name).is_err() {
-                crate::report::warn(
+                report::warn(
                     state.diagnostics,
                     "module_invalid_ident_renamed",
                     self.name.to_py(),
@@ -918,7 +892,7 @@ impl Module {
             }
             ident
         } else {
-            crate::report::warn(
+            report::warn(
                 state.diagnostics,
                 "module_invalid_ident_skipped",
                 self.name.to_py(),
@@ -936,35 +910,28 @@ impl Module {
             let mut helper_tokens = proc_macro2::TokenStream::new();
             let mut support_ident = None;
             let mut class_name_allocators = HashMap::<Path, NameAllocator>::default();
-            let mut emitted_async_helpers = std::collections::BTreeSet::new();
+            let mut emitted_async_helpers = BTreeSet::new();
             let mut helper_classes = all_classes.values().copied().collect::<Vec<_>>();
             helper_classes.sort_by(|left, right| left.name.cmp(&right.name));
             for emitted in &signatures {
                 if emitted.signature.signature_ordinal.is_some() || emitted.locations.is_empty() {
                     continue;
                 }
-                if matches!(
-                    &emitted.signature.result,
-                    crate::syntax::common::function_definition::SignatureResult::Constructor
-                ) {
+                if matches!(&emitted.signature.result, SignatureResult::Constructor) {
                     continue;
                 }
                 let target_class = match emitted.locations.first().expect("checked location") {
-                    crate::syntax::common::function_definition::MemberLocation::Module => None,
-                    crate::syntax::common::function_definition::MemberLocation::Inherent { .. }
-                    | crate::syntax::common::function_definition::MemberLocation::Trait(_)
-                    | crate::syntax::common::function_definition::MemberLocation::TraitImplementation {
-                        ..
-                    } => Some(emitted.bound_member.parent().unwrap_or_default()),
+                    MemberLocation::Module => None,
+                    MemberLocation::Inherent { .. }
+                    | MemberLocation::Trait(_)
+                    | MemberLocation::TraitImplementation { .. } => {
+                        Some(emitted.bound_member.parent().unwrap_or_default())
+                    }
                 };
                 let role = match emitted.signature.kind {
-                    crate::syntax::common::function_definition::MemberKind::Callable(_) => {
-                        crate::annotation::AsyncRole::Callable
-                    }
-                    crate::syntax::common::function_definition::MemberKind::Getter => {
-                        crate::annotation::AsyncRole::Getter
-                    }
-                    crate::syntax::common::function_definition::MemberKind::Setter => continue,
+                    MemberKind::Callable(_) => AsyncRole::Callable,
+                    MemberKind::Getter => AsyncRole::Getter,
+                    MemberKind::Setter => continue,
                 };
                 let source = emitted.signature.member.to_py();
                 let bound_source = emitted.bound_member.to_py();
@@ -1007,7 +974,7 @@ impl Module {
                         })?;
                         (
                             helper_ident,
-                            crate::syntax::common::function_definition::MemberLocation::Inherent {
+                            MemberLocation::Inherent {
                                 class: owner_ident.clone(),
                                 delegate: None,
                             },
@@ -1016,7 +983,7 @@ impl Module {
                     } else {
                         (
                             scoped_function_names.allocate(&format!("{raw_base}_task")),
-                            crate::syntax::common::function_definition::MemberLocation::Module,
+                            MemberLocation::Module,
                             None,
                         )
                     };
@@ -1067,7 +1034,7 @@ impl Module {
                     AnnotationFacts::is_none_value_declaration(&fact.observation);
                 let explicit_none = state.explicit_none
                     && (return_none_value
-                        || (matches!(fact.awaited_type, crate::typing::Type::PyNone)
+                        || (matches!(fact.awaited_type, Type::PyNone)
                             && AnnotationFacts::is_parsed_declaration(&fact.observation)));
                 let typed_numpy_spelling = AnnotationFacts::typed_numpy_spelling(&fact.observation);
                 let literal_union_spelling =
@@ -1075,13 +1042,13 @@ impl Module {
                 let literal_union_fallback =
                     AnnotationFacts::literal_union_fallback(&fact.observation);
                 let return_annotation = if return_none_value {
-                    crate::typing::Type::PyNone
+                    Type::PyNone
                 } else if helper_local_types.typed_numpy() {
                     typed_numpy_spelling.map_or_else(
                         || fact.awaited_type.clone(),
                         |spelling| {
-                            crate::typing::Type::from_typed_numpy_spelling(spelling)
-                                .unwrap_or_else(|| crate::typing::Type::Other(spelling.to_owned()))
+                            Type::from_typed_numpy_spelling(spelling)
+                                .unwrap_or_else(|| Type::Other(spelling.to_owned()))
                         },
                     )
                 } else {
@@ -1090,12 +1057,12 @@ impl Module {
                 let literal_union_result = literal_union_spelling
                     .filter(|spelling| {
                         helper_local_types.literal_unions_enabled()
-                            && !crate::syntax::function::literal_spelling_has_local_shadow(
+                            && !function::literal_spelling_has_local_shadow(
                                 spelling,
                                 &helper_local_types,
                             )
                     })
-                    .map(crate::typing::literal_union::parse_static);
+                    .map(literal_union::parse_static);
                 let lowered = match literal_union_result {
                     Some(Ok(plan)) if plan.uses_helper() => {
                         let ident = helper_local_types
@@ -1119,9 +1086,9 @@ impl Module {
                         };
                         if helper_local_types.literal_unions_enabled() {
                             if let Some(reason) = literal_union_fallback
-                                .or_else(|| literal_union_result.and_then(std::result::Result::err))
+                                .or_else(|| literal_union_result.and_then(result::Result::err))
                             {
-                                crate::typing::Type::mark_literal_union_fallback(lowered, reason)
+                                Type::mark_literal_union_fallback(lowered, reason)
                             } else {
                                 lowered
                             }
@@ -1132,8 +1099,7 @@ impl Module {
                 };
                 let result_type = lowered.tokens.clone();
                 let result_conversion = if explicit_none
-                    && (return_none_value
-                        || matches!(fact.awaited_type, crate::typing::Type::PyNone))
+                    && (return_none_value || matches!(fact.awaited_type, Type::PyNone))
                 {
                     quote::quote! {
                         if ::pyo3::types::PyAnyMethods::is_none(&value) {
@@ -1151,7 +1117,7 @@ impl Module {
                     }
                 };
                 let task_path = async_task_type_path(&task_support_ident, nested_module_depth);
-                let emitted_helper = crate::typing::async_task::emit_task_helper(
+                let emitted_helper = async_task::emit_task_helper(
                     &helper_ident,
                     &Ident::from_py("event_loop").try_into()?,
                     emitted.signature.receiver,
@@ -1177,71 +1143,53 @@ impl Module {
                     helper_tokens.extend(emitted_helper);
                 }
                 let symbol_kind = match emitted.signature.kind {
-                    crate::syntax::common::function_definition::MemberKind::Callable(kind) => {
-                        match kind {
-                            crate::annotation::CallableKind::Function => {
-                                crate::analysis::SymbolKind::Function
-                            }
-                            crate::annotation::CallableKind::Method => {
-                                crate::analysis::SymbolKind::Method
-                            }
-                            crate::annotation::CallableKind::Closure => {
-                                crate::analysis::SymbolKind::Closure
-                            }
-                        }
-                    }
-                    crate::syntax::common::function_definition::MemberKind::Getter => {
-                        crate::analysis::SymbolKind::Property
-                    }
-                    crate::syntax::common::function_definition::MemberKind::Setter => continue,
+                    MemberKind::Callable(kind) => match kind {
+                        CallableKind::Function => analysis::SymbolKind::Function,
+                        CallableKind::Method => analysis::SymbolKind::Method,
+                        CallableKind::Closure => analysis::SymbolKind::Closure,
+                    },
+                    MemberKind::Getter => analysis::SymbolKind::Property,
+                    MemberKind::Setter => continue,
                 };
                 let parameter_facts = match emitted.signature.kind {
-                    crate::syntax::common::function_definition::MemberKind::Callable(kind) => {
-                        async_facts.get_callable(&fact.source_path, kind)
-                    }
-                    crate::syntax::common::function_definition::MemberKind::Getter
-                    | crate::syntax::common::function_definition::MemberKind::Setter => None,
+                    MemberKind::Callable(kind) => async_facts.get_callable(&fact.source_path, kind),
+                    MemberKind::Getter | MemberKind::Setter => None,
                 };
                 let parameters = emitted
                     .signature
                     .parameters
                     .iter()
                     .enumerate()
-                    .map(
-                        |(index, (ident, ty))| crate::emission::AsyncTaskAnalysisParameter {
-                            source_ordinal: parameter_facts
-                                .and_then(|observations| observations.bindings.get(index))
-                                .and_then(|binding| binding.original),
-                            parameter_ordinal: index,
-                            helper_ident: ident.to_string(),
-                            lowered_type: ty.clone(),
-                        },
-                    )
+                    .map(|(index, (ident, ty))| AsyncTaskAnalysisParameter {
+                        source_ordinal: parameter_facts
+                            .and_then(|observations| observations.bindings.get(index))
+                            .and_then(|binding| binding.original),
+                        parameter_ordinal: index,
+                        helper_ident: ident.to_string(),
+                        lowered_type: ty.clone(),
+                    })
                     .collect();
                 let module_path = emitted
                     .rust_module
                     .clone()
                     .unwrap_or_else(|| rust_module_path.to_rs());
-                state
-                    .stats
-                    .async_tasks
-                    .push(crate::emission::AsyncTaskAnalysisDecision {
-                        source: fact.source_path.clone(),
-                        symbol_kind,
+                state.stats.async_tasks.push(AsyncTaskAnalysisDecision {
+                    source: fact.source_path.clone(),
+                    symbol_kind,
+                    bound_symbol: emitted.bound_member.to_py(),
+                    declaring_member: emitted.declaring_class.as_ref().map(Path::to_py),
+                    rust_module: module_path.clone(),
+                    awaited_type: fact.awaited_type.clone(),
+                    annotation: fact.observation.clone(),
+                    lowered_type: lowered.clone(),
+                    helper_locations: vec![AsyncTaskAnalysisLocation {
                         bound_symbol: emitted.bound_member.to_py(),
-                        declaring_member: emitted.declaring_class.as_ref().map(Path::to_py),
-                        rust_module: module_path.clone(),
-                        awaited_type: fact.awaited_type.clone(),
-                        annotation: fact.observation.clone(),
-                        lowered_type: lowered.clone(),
-                        helper_locations: vec![crate::emission::AsyncTaskAnalysisLocation {
-                            bound_symbol: emitted.bound_member.to_py(),
-                            rust_module: module_path,
-                            helper_member: helper_ident.to_string(),
-                            location: helper_location,
-                            parameters,
-                        }],
-                    });
+                        rust_module: module_path,
+                        helper_member: helper_ident.to_string(),
+                        location: helper_location,
+                        parameters,
+                    }],
+                });
 
                 // Deduplicated descendants inherit the declaring trait method through
                 // their supertrait chain. Add a matching inherent adapter on each
@@ -1256,11 +1204,9 @@ impl Module {
                     continue;
                 };
                 let member_name = emitted.signature.member.name().as_py();
-                let Some(base_trait_path) = crate::syntax::class::methods_trait_path(
-                    &source_class,
-                    &helper_local_types,
-                    enum_types,
-                ) else {
+                let Some(base_trait_path) =
+                    class::methods_trait_path(&source_class, &helper_local_types, enum_types)
+                else {
                     continue;
                 };
                 for derived in &helper_classes {
@@ -1321,7 +1267,7 @@ impl Module {
                     let inherited_creation = quote::quote! {
                         #base_trait_path::#raw_ident(self, py, #(#args),*)
                     };
-                    let inherited_helper = crate::typing::async_task::emit_task_helper(
+                    let inherited_helper = async_task::emit_task_helper(
                         &inherited_helper_ident,
                         &Ident::from_py("event_loop").try_into()?,
                         true,
@@ -1343,45 +1289,39 @@ impl Module {
                         .parameters
                         .iter()
                         .enumerate()
-                        .map(
-                            |(index, (ident, ty))| crate::emission::AsyncTaskAnalysisParameter {
-                                source_ordinal: parameter_facts
-                                    .and_then(|observations| observations.bindings.get(index))
-                                    .and_then(|binding| binding.original),
-                                parameter_ordinal: index,
-                                helper_ident: ident.to_string(),
-                                lowered_type: ty.clone(),
-                            },
-                        )
+                        .map(|(index, (ident, ty))| AsyncTaskAnalysisParameter {
+                            source_ordinal: parameter_facts
+                                .and_then(|observations| observations.bindings.get(index))
+                                .and_then(|binding| binding.original),
+                            parameter_ordinal: index,
+                            helper_ident: ident.to_string(),
+                            lowered_type: ty.clone(),
+                        })
                         .collect();
-                    state
-                        .stats
-                        .async_tasks
-                        .push(crate::emission::AsyncTaskAnalysisDecision {
-                            source: fact.source_path.clone(),
-                            symbol_kind,
+                    state.stats.async_tasks.push(AsyncTaskAnalysisDecision {
+                        source: fact.source_path.clone(),
+                        symbol_kind,
+                        bound_symbol: inherited_bound_member.to_py(),
+                        declaring_member: Some(source_class.to_py()),
+                        rust_module: inherited_rust_module.clone(),
+                        awaited_type: fact.awaited_type.clone(),
+                        annotation: fact.observation.clone(),
+                        lowered_type: lowered.clone(),
+                        helper_locations: vec![AsyncTaskAnalysisLocation {
                             bound_symbol: inherited_bound_member.to_py(),
-                            declaring_member: Some(source_class.to_py()),
-                            rust_module: inherited_rust_module.clone(),
-                            awaited_type: fact.awaited_type.clone(),
-                            annotation: fact.observation.clone(),
-                            lowered_type: lowered.clone(),
-                            helper_locations: vec![crate::emission::AsyncTaskAnalysisLocation {
-                                bound_symbol: inherited_bound_member.to_py(),
-                                rust_module: inherited_rust_module,
-                                helper_member: inherited_helper_ident.to_string(),
-                                location:
-                                    crate::syntax::common::function_definition::MemberLocation::Inherent {
-                                        class: inherited_owner_ident,
-                                        delegate: None,
-                                    },
-                                parameters: inherited_parameters,
-                            }],
-                        });
+                            rust_module: inherited_rust_module,
+                            helper_member: inherited_helper_ident.to_string(),
+                            location: MemberLocation::Inherent {
+                                class: inherited_owner_ident,
+                                delegate: None,
+                            },
+                            parameters: inherited_parameters,
+                        }],
+                    });
                 }
             }
             if let Some(support_ident) = support_ident {
-                module_content.extend(crate::typing::async_task::emit_task_support(&support_ident));
+                module_content.extend(async_task::emit_task_support(&support_ident));
                 if !helper_tokens.is_empty() {
                     module_content.extend(helper_tokens);
                 }
@@ -1414,15 +1354,13 @@ impl Module {
 
         state.stats.emitted_modules.insert(self.name.clone());
         state.stats.counts.insert(self.name.clone(), counts);
-        state.stats.signatures.push(
-            crate::syntax::common::function_definition::ModuleSignatures {
-                module: rust_module_path,
-                signatures,
-                builders: builder_decisions,
-                exports,
-                type_aliases,
-            },
-        );
+        state.stats.signatures.push(ModuleSignatures {
+            module: rust_module_path,
+            signatures,
+            builders: builder_decisions,
+            exports,
+            type_aliases,
+        });
 
         Ok(output)
     }

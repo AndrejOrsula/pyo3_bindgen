@@ -4,6 +4,7 @@ use super::super::{StubDiagnostic, StubDiagnostics, StubTargetProfile, syntax};
 use super::annotations::is_identifier;
 use super::guards::selected_branch;
 use std::collections::{BTreeMap, BTreeSet};
+use std::{iter, mem};
 use tree_sitter::Node;
 
 pub(super) fn collect_module_aliases(
@@ -94,13 +95,13 @@ fn diagnose_alias_cycles(
 fn referenced_aliases(value: &str, aliases: &BTreeMap<String, String>) -> Vec<String> {
     let mut references = BTreeSet::new();
     let mut token = String::new();
-    let characters_with_sentinel = value.chars().chain(std::iter::once(' '));
+    let characters_with_sentinel = value.chars().chain(iter::once(' '));
     for character in characters_with_sentinel {
         if character == '_' || character.is_alphanumeric() {
             token.push(character);
         } else if !token.is_empty() {
             if aliases.contains_key(&token) {
-                references.insert(std::mem::take(&mut token));
+                references.insert(mem::take(&mut token));
             } else {
                 token.clear();
             }

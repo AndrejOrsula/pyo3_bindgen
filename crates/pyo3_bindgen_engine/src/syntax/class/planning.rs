@@ -3,9 +3,11 @@
 use super::{
     BuilderNames, Class, ImportModeView, InheritedMemberCollision, InheritedMemberPlan, Path,
 };
-use crate::Config;
 use crate::annotation::AnnotationFacts;
+use crate::overload::{CallableOwner, OverloadEmissionGroup};
 use crate::syntax::ImportMode;
+use crate::{Config, overload};
+use std::collections::BTreeSet;
 
 impl BuilderNames {
     pub(crate) fn build(
@@ -15,7 +17,7 @@ impl BuilderNames {
         annotations: Option<&AnnotationFacts>,
     ) -> Self {
         let mut names = super::super::naming::NameAllocator::default();
-        let mut members = std::collections::BTreeSet::new();
+        let mut members = BTreeSet::new();
         if cfg.generate_classes {
             let mut classes = all_classes.values().copied().collect::<Vec<_>>();
             classes.sort_unstable_by_key(|class| class.name.to_py());
@@ -60,13 +62,13 @@ impl BuilderNames {
                             .filter(|group| {
                                 matches!(
                                     &group.owner,
-                                    crate::overload::CallableOwner::Class(owner)
+                                    CallableOwner::Class(owner)
                                         if owner == &class.name.to_py()
                                 )
                             });
                         for group in class_overload_groups {
                             for overload in &group.signatures {
-                                let ident = crate::overload::allocate_overload_name(
+                                let ident = overload::allocate_overload_name(
                                     &overload.function,
                                     overload.ordinal,
                                     &mut scope,
@@ -103,7 +105,7 @@ impl InheritedMemberPlan {
     pub(crate) fn build_with_overloads(
         class: &Class,
         all_classes: &rustc_hash::FxHashMap<Path, &Class>,
-        overload_groups: &[crate::overload::OverloadEmissionGroup],
+        overload_groups: &[OverloadEmissionGroup],
     ) -> Self {
         let mut own_names: rustc_hash::FxHashSet<String> = class
             .methods
@@ -170,13 +172,13 @@ impl InheritedMemberPlan {
 
 fn overload_member_names<'a>(
     owner: &Path,
-    groups: &'a [crate::overload::OverloadEmissionGroup],
+    groups: &'a [OverloadEmissionGroup],
 ) -> impl Iterator<Item = String> + 'a {
     let owner = owner.to_py();
     groups.iter().filter_map(move |group| {
         if !matches!(
             &group.owner,
-            crate::overload::CallableOwner::Class(group_owner) if group_owner == &owner
+            CallableOwner::Class(group_owner) if group_owner == &owner
         ) {
             return None;
         }

@@ -4,19 +4,20 @@
 use pyo3_bindgen_engine::{
     Codegen, GenerationOptions, StubOptions, StubTargetProfile, produce_stubs,
 };
-use std::fs;
+use std::path::Path;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-fn write(root: &std::path::Path, path: &str, contents: &str) {
+fn write(root: &Path, path: &str, contents: &str) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
 
-fn stub_fixture(root: &std::path::Path) {
+fn stub_fixture(root: &Path) {
     write(root, "dep.pyi", "class Item:\n    label: str\n");
     write(root, "pkg/__init__.pyi", "");
     write(
@@ -31,7 +32,7 @@ fn stub_fixture(root: &std::path::Path) {
     );
 }
 
-fn runtime_fixture(root: &std::path::Path) {
+fn runtime_fixture(root: &Path) {
     write(
         root,
         "dep.py",
@@ -176,7 +177,7 @@ fn main() -> PyResult<()> {
             ),
         )
         .unwrap();
-        let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())

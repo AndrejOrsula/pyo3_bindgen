@@ -1,3 +1,4 @@
+use jsonschema::draft202012;
 use pyo3_bindgen_engine::{
     Codegen, GenerationReport, GenerationReportDocument, ModuleIr, SchemaIr,
 };
@@ -108,7 +109,7 @@ fn serialized_report_document_extensions_validate_with_draft_2020_12() {
         serde_json::json!({"producer": "fixture", "revision": 2}),
     );
     let serialized = serde_json::to_value(document).expect("report document should serialize");
-    let validator = jsonschema::draft202012::new(&checked_report_schema())
+    let validator = draft202012::new(&checked_report_schema())
         .expect("checked report schema should compile independently");
 
     assert!(
@@ -129,8 +130,8 @@ fn observed_analysis_report_identity_validates_without_accepting_future_versions
         .expect("analysis report fixture must generate");
     let mut report =
         serde_json::to_value(&analyzed.generated().report).expect("analysis report must serialize");
-    let validator = jsonschema::draft202012::new(&checked_report_schema())
-        .expect("checked report schema must compile");
+    let validator =
+        draft202012::new(&checked_report_schema()).expect("checked report schema must compile");
     assert!(
         validator.is_valid(&report),
         "observed analysis report must satisfy the checked schema: {report}"
@@ -155,7 +156,7 @@ fn observed_analysis_report_identity_validates_without_accepting_future_versions
 
 #[test]
 fn hand_authored_report_corpus_matches_the_checked_schema() {
-    let validator = jsonschema::draft202012::new(&checked_report_schema())
+    let validator = draft202012::new(&checked_report_schema())
         .expect("checked report schema should compile independently");
     let cases = [
         (

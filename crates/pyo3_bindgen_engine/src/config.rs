@@ -44,7 +44,7 @@ pub struct Config {
     /// model the type as a `ClassIr` rather than an `EnumIr` (`Module::from_ir` does not consult
     /// this list). To keep a *non-representable* external-IR enum from aborting generation, see
     /// `enum_ir_class_fallback`.
-    #[builder(default)]
+    #[builder(default = Vec::new())]
     pub enum_raw_fallback_paths: Vec<String>,
     /// External-IR path only: when an `EnumIr` cannot be represented as a Rust mirror enum
     /// (unrepresentable or colliding member/alias idents, a dangling alias target, or no

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use pyo3_bindgen_engine::capture::{CaptureFailureKind, CaptureLossReason, CaptureOptions};
+use pyo3_bindgen_engine::capture::{
+    CaptureFailureKind, CaptureLossReason, CaptureOptions, CaptureOutput,
+};
 use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
 };
@@ -45,7 +47,7 @@ fn enum_options() -> GenerationOptions {
         .with_open_enum_values(true)
 }
 
-fn capture(options: GenerationOptions) -> pyo3_bindgen_engine::capture::CaptureOutput {
+fn capture(options: GenerationOptions) -> CaptureOutput {
     Codegen::new(config())
         .with_generation_options(options)
         .with_capture(CaptureOptions::default().with_allow_partial(true))
@@ -56,9 +58,7 @@ fn capture(options: GenerationOptions) -> pyo3_bindgen_engine::capture::CaptureO
         .unwrap()
 }
 
-fn capture_imported_alias(
-    options: GenerationOptions,
-) -> pyo3_bindgen_engine::capture::CaptureOutput {
+fn capture_imported_alias(options: GenerationOptions) -> CaptureOutput {
     const OWNER: &str = "import enum\nclass Mode(enum.IntFlag):\n    READ = 1\n    WRITE = 2\n";
     let runtime = "from typing import Dict, Set\nfrom enum_alias_owner import Mode as PublicMode\n\ndef echo_set(values: Set[PublicMode]) -> Set[PublicMode]:\n    return values\n\ndef echo_dict(values: Dict[PublicMode, int]) -> Dict[PublicMode, int]:\n    return values\n";
     Codegen::new(config())

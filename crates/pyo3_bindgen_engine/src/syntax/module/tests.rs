@@ -1,12 +1,20 @@
 use super::*;
+use crate::live_enum_values::RequestedFamily;
+use crate::report::DomainSeverity;
+use crate::runtime_sentinels::TestAttributeRestore;
+use crate::schema::{FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr};
 use crate::syntax::ImportMode;
-use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
+use crate::{io_utils, runtime_sentinels};
+use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyType};
+use std::path::PathBuf;
+use std::time::SystemTime;
+use std::{env, fs, iter, process, slice, time};
 
 #[test]
 fn aggregate_enum_member_cap_precedes_live_member_reads() {
     Python::initialize();
     Python::attach(|py| {
-        let _runtime_permit = crate::io_utils::acquire_python_runtime(py)
+        let _runtime_permit = io_utils::acquire_python_runtime(py)
             .expect("module test should acquire the Python runtime permit");
         let globals = PyDict::new(py);
         py.run(
@@ -31,14 +39,14 @@ member_reads.clear()
             .get_item("Counted")
             .expect("enum fixture should expose Counted")
             .expect("Counted should be present in fixture globals")
-            .cast_into::<pyo3::types::PyType>()
+            .cast_into::<PyType>()
             .expect("Counted should be a Python class");
         let mut remaining_members = 1;
         let error = PyEnum::parse_with_values(
             &Config::default(),
             &class,
             Path::from_py("fixture.Counted"),
-            Some(crate::live_enum_values::RequestedFamily::FlagBits),
+            Some(RequestedFamily::FlagBits),
             &mut remaining_members,
         )
         .expect_err("an over-budget group must fail before visiting members");
@@ -60,16 +68,16 @@ member_reads.clear()
 
 #[test]
 fn private_ir_lowering_rejects_module_method_invariant() {
-    let ir = crate::schema::ModuleIr {
+    let ir = ModuleIr {
         name: "module_method_invariant".to_owned(),
         docstring: None,
         is_package: false,
         classes: Vec::new(),
         enums: Vec::new(),
-        functions: vec![crate::schema::FunctionIr {
+        functions: vec![FunctionIr {
             name: "module_method_invariant.bound".to_owned(),
-            kind: crate::schema::FunctionKindIr::Method {
-                method_type: crate::schema::MethodKindIr::Instance,
+            kind: FunctionKindIr::Method {
+                method_type: MethodKindIr::Instance,
             },
             params: Vec::new(),
             return_type: String::new(),
@@ -205,7 +213,7 @@ fn imported_module_fingerprint_ignores_non_shape_fields() {
     changed.source_code = Some("print('not part of imported shape')".to_owned());
     changed.ir_input_hash = Some("fnv1a64:ffffffffffffffff".to_owned());
     changed.diagnostics.push(DomainDiagnostic {
-        severity: crate::report::DomainSeverity::Warning,
+        severity: DomainSeverity::Warning,
         code: "fixture_warning".into(),
         path: Some("fingerprint_fixture".to_owned()),
         message: "not part of imported shape".to_owned(),
@@ -321,33 +329,31 @@ fn imported_module_fingerprint_tracks_shape_fields() {
 
 #[test]
 fn submodule_discovery_uses_canonical_pkgutil_and_restores_target_poison() {
-    struct RemoveDirectory(std::path::PathBuf);
+    struct RemoveDirectory(PathBuf);
     impl Drop for RemoveDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
     Python::initialize();
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let unique = SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .expect("system clock should be after the UNIX epoch")
         .as_nanos();
-    let package_dir = std::env::temp_dir().join(format!(
+    let package_dir = env::temp_dir().join(format!(
         "pyo3_bindgen_pkgutil_guard_{}_{}",
-        std::process::id(),
+        process::id(),
         unique,
     ));
-    std::fs::create_dir_all(&package_dir).expect("temporary package directory should be created");
+    fs::create_dir_all(&package_dir).expect("temporary package directory should be created");
     let _package_dir_cleanup = RemoveDirectory(package_dir.clone());
-    std::fs::write(package_dir.join("child.py"), "")
-        .expect("child module fixture should be written");
+    fs::write(package_dir.join("child.py"), "").expect("child module fixture should be written");
 
     let (discovered, poison_restored) = Python::attach(|py| {
-        crate::io_utils::with_suppressed_python_output(py, false, false, || {
-            crate::runtime_sentinels::prime(py)?;
+        io_utils::with_suppressed_python_output(py, false, false, || {
+            runtime_sentinels::prime(py)?;
             let pkgutil = py.import(pyo3::intern!(py, "pkgutil"))?;
-            let _restore =
-                crate::runtime_sentinels::TestAttributeRestore::new(py, &pkgutil, "iter_modules")?;
+            let _restore = TestAttributeRestore::new(py, &pkgutil, "iter_modules")?;
             let poison = py.eval(pyo3::ffi::c_str!("lambda paths: ()"), None, None)?;
             pkgutil.setattr(pyo3::intern!(py, "iter_modules"), &poison)?;
 
@@ -357,7 +363,7 @@ fn submodule_discovery_uses_canonical_pkgutil_and_restores_target_poison() {
                 [package_dir.to_string_lossy().as_ref()],
             )?;
             let mut diagnostics = Vec::new();
-            let result = crate::runtime_sentinels::with_restored(py, || {
+            let result = runtime_sentinels::with_restored(py, || {
                 Module::extract_submodules(
                     &Config::default(),
                     &module,
@@ -401,7 +407,7 @@ fn deduplicated_class_rejects_a_missing_inherited_member_plan() {
     let error = module
         .generate(
             &cfg,
-            std::slice::from_ref(&module),
+            slice::from_ref(&module),
             &[],
             &HashMap::default(),
             &HashSet::default(),
@@ -448,7 +454,7 @@ fn prelude_reexports_all_listed_import_of_a_submodule_class() {
 
     let mut diagnostics = Vec::new();
     let mut stats = GenerationStats::default();
-    let inherited_members = std::iter::once((
+    let inherited_members = iter::once((
         Path::from_py("prelude_import_fixture.sub.Foo"),
         super::super::class::InheritedMemberPlan::default(),
     ))

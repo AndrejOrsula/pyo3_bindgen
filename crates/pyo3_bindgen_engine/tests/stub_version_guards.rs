@@ -11,8 +11,8 @@ use pyo3_bindgen_engine::{
 };
 use std::ffi::CString;
 use std::fmt::Write as _;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -383,7 +383,7 @@ fn the_selected_branch_returns_an_integer() -> PyResult<()> {
         ),
     )
     .unwrap();
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(consumer.path())

@@ -5,7 +5,9 @@ use super::outcome::{DeliveryDurability, OperationCode, OperationFailure};
 use super::session::{PublicationPlan, PublicationPolicy, PublicationSession};
 use super::writers;
 use crate::artifact::{ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, TextArtifact};
+use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
+use std::{error, fmt};
 
 /// Extensible failure categories for coordinated semantic delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,13 +93,13 @@ impl From<super::AnalysisOperationFailure> for SemanticOperationFailure {
     }
 }
 
-impl std::fmt::Display for SemanticOperationFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for SemanticOperationFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
     }
 }
 
-impl std::error::Error for SemanticOperationFailure {}
+impl error::Error for SemanticOperationFailure {}
 
 /// Content and durability of verified or visibly delivered semantic bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +356,7 @@ fn semantic_attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     #[test]
     fn uncertain_replacement_retains_staged_path_without_claiming_a_receipt() {
@@ -363,7 +366,7 @@ mod tests {
             target,
             &TextArtifact::new("{}\n"),
             Err(ArtifactWriteFailure::PossiblyPublished {
-                error: std::io::Error::other("replacement outcome unknown"),
+                error: io::Error::other("replacement outcome unknown"),
                 staged_path: staged.clone(),
             }),
         );

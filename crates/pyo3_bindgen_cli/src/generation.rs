@@ -23,12 +23,14 @@ use crate::reports::{
 use clap::Parser;
 #[cfg(test)]
 use pyo3_bindgen::publication::IrArtifactOpenError;
+use pyo3_bindgen::selection::SelectionOptions;
 #[cfg(test)]
 use pyo3_bindgen::{PublicationPlan, PublicationPolicy};
 #[cfg(test)]
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use tracing::field::Empty;
 
 /// Runs the CLI with process level defaults.
 ///
@@ -53,7 +55,7 @@ pub(super) fn run_with_process_policy(
     strict_completeness: bool,
     write_if_changed: bool,
     options: pyo3_bindgen::GenerationOptions,
-    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
+    selection: Option<SelectionOptions>,
 ) -> Outcome {
     let source = if args.ir.is_some() {
         "external_ir"
@@ -62,7 +64,7 @@ pub(super) fn run_with_process_policy(
     };
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.run",
-        operation_id = tracing::field::Empty,
+        operation_id = Empty,
         source,
         check = args.check,
         output_requested = args.output.is_some() || args.output_dir.is_some(),
@@ -154,7 +156,7 @@ fn run_inner(
     strict_completeness: bool,
     write_if_changed: bool,
     options: pyo3_bindgen::GenerationOptions,
-    selection: Option<pyo3_bindgen::selection::SelectionOptions>,
+    selection: Option<SelectionOptions>,
 ) -> Outcome {
     let requested_output = match args.output_target() {
         Ok(output) => output,

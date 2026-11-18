@@ -6,12 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use crate::resource::meter_trace;
 use crate::{Codegen, GenerationBudget, PyBindgenError, ResourceKind, ResourcePhase, SchemaIr};
+use std::io;
+#[cfg(test)]
+use tracing::subscriber;
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0
             .lock()
             .expect("capture terminal events")
@@ -19,7 +22,7 @@ impl Write for Captured {
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -92,7 +95,7 @@ fn resource_failure_events_keep_the_public_error_kind_and_operation_identity() {
                 ..budget
             }
         };
-        let failure = tracing::subscriber::with_default(subscriber, || generate(budget))
+        let failure = subscriber::with_default(subscriber, || generate(budget))
             .expect_err("terminal resource failure must be returned to the caller");
         if unavailable {
             assert!(

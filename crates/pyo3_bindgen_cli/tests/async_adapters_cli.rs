@@ -3,6 +3,7 @@
 mod owned_temp;
 
 use assert_cmd::cargo::cargo_bin_cmd;
+use jsonschema::draft202012;
 use owned_temp::TempDir;
 use serde_json::{Value, json};
 use std::fs;
@@ -54,7 +55,7 @@ fn capture(directory: &TempDir) -> Value {
         .clone();
     let envelope: Value = serde_json::from_slice(&output).unwrap();
     let schema: Value = serde_json::from_str(include_str!("../../../schemas/async.json")).unwrap();
-    jsonschema::draft202012::new(&schema)
+    draft202012::new(&schema)
         .unwrap()
         .validate(&envelope["extensions"][EXTENSION])
         .unwrap();
@@ -213,7 +214,7 @@ fn async_adapter_cli_capture_and_replay_are_independently_opted_in() {
     assert_eq!(analysis["options"]["type_families"]["async_tasks"], 1);
     let schema: Value =
         serde_json::from_str(include_str!("../../../schemas/analysis.json")).unwrap();
-    jsonschema::draft202012::new(&schema)
+    draft202012::new(&schema)
         .unwrap()
         .validate(&analysis)
         .unwrap();

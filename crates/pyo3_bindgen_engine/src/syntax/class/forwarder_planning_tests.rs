@@ -2,6 +2,7 @@ use super::{
     Class, ClassMemberGenerationPolicy, InheritedMemberCollision, InheritedMemberPlan,
     MEMBER_GENERATION_CALLS,
 };
+use crate::planning::LocalType;
 use crate::syntax::{Ident, ImportMode, ImportModeView, Path, SelectedMembers};
 use crate::{
     ClassIr, Config, FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr,
@@ -9,8 +10,10 @@ use crate::{
 };
 use pyo3::prelude::*;
 use pyo3::types::PyType;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::CString;
+use std::iter;
 use std::rc::Rc;
 
 #[test]
@@ -114,7 +117,7 @@ fn additional_collisions_do_not_regenerate_winner_members() {
                 .generate_with_report()
                 .expect("forwarder fixture generation succeeds");
             assert_eq!(
-                MEMBER_GENERATION_CALLS.with(std::cell::Cell::get),
+                MEMBER_GENERATION_CALLS.with(Cell::get),
                 5,
                 "three own-member generations plus two ordered ancestor validations; {method_count} collisions, forwarders={enabled}"
             );
@@ -252,14 +255,14 @@ fn selected_class_reuses_forwarder_signatures_for_final_assembly() {
             .map(|class| {
                 (
                     class.name.clone(),
-                    crate::planning::LocalType::try_from_path(class.name.clone(), false)
+                    LocalType::try_from_path(class.name.clone(), false)
                         .expect("fixture class path is a valid local type"),
                 )
             })
             .collect(),
     );
     let local_types = super::super::LocalTypes::from_maps(Rc::clone(&global), global, None);
-    let mode = ImportMode::Static(std::iter::once(module.name.clone()).collect());
+    let mode = ImportMode::Static(iter::once(module.name.clone()).collect());
     let mode_view = ImportModeView::from(&mode);
     let enum_types = rustc_hash::FxHashSet::default();
     let mut retained = BTreeSet::from([module.name.clone()]);
@@ -366,14 +369,14 @@ fn validated_signatures_match_legacy_winner_replay() {
             .map(|class| {
                 (
                     class.name.clone(),
-                    crate::planning::LocalType::try_from_path(class.name.clone(), false)
+                    LocalType::try_from_path(class.name.clone(), false)
                         .expect("fixture class path is a valid local type"),
                 )
             })
             .collect(),
     );
     let local_types = super::super::LocalTypes::from_maps(Rc::clone(&global), global, None);
-    let mode = ImportMode::Static(std::iter::once(module.name.clone()).collect());
+    let mode = ImportMode::Static(iter::once(module.name.clone()).collect());
     let mode_view = ImportModeView::from(&mode);
     let enum_types = rustc_hash::FxHashSet::default();
     let mut validated = class

@@ -1,13 +1,13 @@
 #![allow(clippy::unwrap_used)]
 use pyo3::exceptions::PyModuleNotFoundError;
-use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
+use pyo3::types::{PyAny, PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
 use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
-use std::fs;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{env, fs, process};
 
 static OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -100,7 +100,7 @@ impl TempDependencyPackage {
         let (name, root) = loop {
             let id = PACKAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!("pyo3_bindgen_duplicate_dependency_{id}");
-            let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+            let root = env::temp_dir().join(format!("{name}_{}", process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => break (name, root),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -158,7 +158,7 @@ impl PrivateAliasDependencyPackage {
         let (name, root) = loop {
             let id = PACKAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!("pyo3_bindgen_private_alias_dependency_{id}");
-            let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+            let root = env::temp_dir().join(format!("{name}_{}", process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => break (name, root),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -220,9 +220,9 @@ impl Drop for PrivateAliasDependencyPackage {
 struct HostileDependencyPackage {
     name: String,
     root: PathBuf,
-    original_sys_class: pyo3::Py<pyo3::types::PyAny>,
-    original_stdout: pyo3::Py<pyo3::types::PyAny>,
-    original_stderr: pyo3::Py<pyo3::types::PyAny>,
+    original_sys_class: pyo3::Py<PyAny>,
+    original_stdout: pyo3::Py<PyAny>,
+    original_stderr: pyo3::Py<PyAny>,
     protected_stdlib_snapshots: Vec<ProtectedStdlibSnapshot>,
 }
 
@@ -243,7 +243,7 @@ impl HostileDependencyPackage {
         let (name, root) = loop {
             let id = PACKAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!("pyo3_bindgen_hostile_dependency_{id}");
-            let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+            let root = env::temp_dir().join(format!("{name}_{}", process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => break (name, root),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -450,9 +450,9 @@ impl Drop for OwnedOutputPath {
 fn fresh_output_path() -> OwnedOutputPath {
     let (root, path) = loop {
         let id = OUTPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = env::temp_dir().join(format!(
             "pyo3_bindgen_dependency_strict_{}_{}",
-            std::process::id(),
+            process::id(),
             id
         ));
         match fs::create_dir(&root) {
@@ -464,10 +464,10 @@ fn fresh_output_path() -> OwnedOutputPath {
     OwnedOutputPath { root, path }
 }
 
-fn dependency_test_guard() -> std::sync::MutexGuard<'static, ()> {
+fn dependency_test_guard() -> MutexGuard<'static, ()> {
     DEPENDENCY_TEST_LOCK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 const PROTECTED_STDLIB_SNAPSHOT_SPECS: &[(&str, &str)] = &[
@@ -487,7 +487,7 @@ struct ProtectedStdlibSnapshot {
     anchor_name: &'static str,
     module: pyo3::Py<PyModule>,
     dictionary: pyo3::Py<PyDict>,
-    anchor: pyo3::Py<pyo3::types::PyAny>,
+    anchor: pyo3::Py<PyAny>,
 }
 
 fn protected_stdlib_snapshots_match(
@@ -629,9 +629,9 @@ fn assert_protected_stdlib_keeps_dependency_changes(
         let expected = snapshot.dictionary.bind(py).copy()?;
         for change in changes.try_iter()? {
             let (changed_module, key, value) = change?.extract::<(
-                pyo3::Bound<'_, pyo3::PyAny>,
-                pyo3::Bound<'_, pyo3::PyAny>,
-                pyo3::Bound<'_, pyo3::PyAny>,
+                pyo3::Bound<'_, PyAny>,
+                pyo3::Bound<'_, PyAny>,
+                pyo3::Bound<'_, PyAny>,
             )>()?;
             if changed_module.is(module) {
                 expected.set_item(key, value)?;

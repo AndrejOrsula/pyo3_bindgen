@@ -7,11 +7,14 @@ use super::outcome::{
 };
 use super::session::{PublicationAttempt, PublicationPolicy, ReportWriteAttempt};
 use super::writers::write_report_artifact;
-use crate::artifact::{ArtifactDurability, ArtifactUpdate, ArtifactWriteFailure, TextArtifact};
+use crate::artifact;
+use crate::artifact::{
+    ArtifactDurability, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt, TextArtifact,
+};
 use crate::report::GenerationReport;
 use std::fs::File;
 use std::path::Path;
-use std::{fmt, io};
+use std::{error, fmt, io};
 
 /// Input-file open failure that distinguishes transport errors from identity races.
 #[doc(hidden)]
@@ -32,8 +35,8 @@ impl fmt::Display for IrArtifactOpenError {
     }
 }
 
-impl std::error::Error for IrArtifactOpenError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for IrArtifactOpenError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::NoPath | Self::Revalidation(_) => None,
             Self::Read(error) => Some(error),
@@ -48,7 +51,7 @@ pub(super) fn open_ir_artifact_file_inner(
     regular_text: bool,
 ) -> Result<File, IrArtifactOpenError> {
     let file = if regular_text {
-        crate::artifact::open_regular_file(path.absolute(), false)
+        artifact::open_regular_file(path.absolute(), false)
     } else {
         identity::open_ir_path_nonblocking(path.absolute())
     }
@@ -137,7 +140,7 @@ pub(super) fn output_attempt(
     policy: PublicationPolicy,
     path: &Path,
     artifact: &TextArtifact,
-    result: Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure>,
+    result: Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
     write_code: OperationCode,
     uncertain_code: OperationCode,
     durability_code: OperationCode,
@@ -159,7 +162,7 @@ pub(super) fn output_attempt_for_update(
     policy: PublicationPolicy,
     path: &Path,
     artifact: &TextArtifact,
-    result: Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure>,
+    result: Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
     write_code: OperationCode,
     uncertain_code: OperationCode,
     durability_code: OperationCode,

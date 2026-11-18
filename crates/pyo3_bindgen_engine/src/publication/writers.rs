@@ -14,7 +14,7 @@ use std::path::Path;
 fn write_locked_artifact(
     artifact: &TextArtifact,
     path: &Path,
-) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
     match locked_staging_namespace() {
         Some(namespace) => artifact.write_detailed_locked(path, &namespace),
         None => artifact.write_detailed(path),
@@ -46,7 +46,7 @@ fn host_name() -> Option<Vec<u8>> {
 
 #[cfg(not(unix))]
 fn host_name() -> Option<Vec<u8>> {
-    std::env::var_os("COMPUTERNAME").map(|name| name.as_encoded_bytes().to_vec())
+    env::var_os("COMPUTERNAME").map(|name| name.as_encoded_bytes().to_vec())
 }
 
 /// Write the generated artifact, honouring an injected failure when the test hooks are compiled in.
@@ -58,14 +58,14 @@ fn host_name() -> Option<Vec<u8>> {
 pub(super) fn write_output_artifact(
     artifact: &TextArtifact,
     path: &Path,
-) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
     write_locked_artifact(artifact, path)
 }
 
 pub(super) fn synchronize_unchanged_output_artifact(
     file: &File,
     path: &Path,
-) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
     let synchronize = || {
         // Unix flushes through the read-only comparison handle. Windows `FlushFileBuffers`
         // needs write access, which a read-only up-to-date output cannot grant, so the
@@ -75,8 +75,8 @@ pub(super) fn synchronize_unchanged_output_artifact(
         #[cfg(windows)]
         let _ = file;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        Ok(crate::artifact::ArtifactWriteReceipt {
-            durability: crate::artifact::parent_directory_durability(parent),
+        Ok(ArtifactWriteReceipt {
+            durability: artifact::parent_directory_durability(parent),
         })
     };
     #[cfg(feature = "__internal-test-hooks")]
@@ -93,7 +93,7 @@ pub(super) fn synchronize_unchanged_output_artifact(
 pub(super) fn write_report_artifact(
     artifact: &TextArtifact,
     path: &Path,
-) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
     write_locked_artifact(artifact, path)
 }
 
@@ -101,7 +101,7 @@ pub(super) fn write_report_artifact(
 pub(super) fn write_analysis_artifact(
     artifact: &TextArtifact,
     path: &Path,
-) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
     write_locked_artifact(artifact, path)
 }
 
@@ -109,7 +109,7 @@ pub(super) fn write_analysis_artifact(
 pub(super) fn write_semantic_artifact(
     artifact: &TextArtifact,
     path: &Path,
-) -> Result<crate::artifact::ArtifactWriteReceipt, ArtifactWriteFailure> {
+) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
     write_locked_artifact(artifact, path)
 }
 
@@ -119,6 +119,7 @@ mod test_hooks {
         ArtifactDurability, ArtifactWriteFailure, Path, TextArtifact, write_locked_artifact,
     };
     use crate::artifact::ArtifactWriteReceipt;
+    use std::cell::Cell;
     use std::io;
 
     /// Fault-injection selector used by the publication guarantee tests.
@@ -131,14 +132,14 @@ mod test_hooks {
     }
 
     thread_local! {
-        static INJECT_OUTPUT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
-            const { std::cell::Cell::new(None) };
-        static INJECT_REPORT_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
-            const { std::cell::Cell::new(None) };
-        static INJECT_ANALYSIS_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
-            const { std::cell::Cell::new(None) };
-        static INJECT_SEMANTIC_FAILURE: std::cell::Cell<Option<TestPublicationFailure>> =
-            const { std::cell::Cell::new(None) };
+        static INJECT_OUTPUT_FAILURE: Cell<Option<TestPublicationFailure>> =
+            const { Cell::new(None) };
+        static INJECT_REPORT_FAILURE: Cell<Option<TestPublicationFailure>> =
+            const { Cell::new(None) };
+        static INJECT_ANALYSIS_FAILURE: Cell<Option<TestPublicationFailure>> =
+            const { Cell::new(None) };
+        static INJECT_SEMANTIC_FAILURE: Cell<Option<TestPublicationFailure>> =
+            const { Cell::new(None) };
     }
 
     #[doc(hidden)]
@@ -191,7 +192,7 @@ mod test_hooks {
     pub(super) fn output_operation(
         operation: impl FnOnce() -> Result<ArtifactWriteReceipt, ArtifactWriteFailure>,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-        match INJECT_OUTPUT_FAILURE.with(std::cell::Cell::take) {
+        match INJECT_OUTPUT_FAILURE.with(Cell::take) {
             Some(failure) => injected(failure, operation, "output"),
             None => operation(),
         }
@@ -201,48 +202,42 @@ mod test_hooks {
         artifact: &TextArtifact,
         path: &Path,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-        INJECT_REPORT_FAILURE
-            .with(std::cell::Cell::take)
-            .map_or_else(
-                || write_locked_artifact(artifact, path),
-                |failure| injected(failure, || write_locked_artifact(artifact, path), "report"),
-            )
+        INJECT_REPORT_FAILURE.with(Cell::take).map_or_else(
+            || write_locked_artifact(artifact, path),
+            |failure| injected(failure, || write_locked_artifact(artifact, path), "report"),
+        )
     }
 
     pub(in crate::publication) fn write_analysis_artifact(
         artifact: &TextArtifact,
         path: &Path,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-        INJECT_ANALYSIS_FAILURE
-            .with(std::cell::Cell::take)
-            .map_or_else(
-                || write_locked_artifact(artifact, path),
-                |failure| {
-                    injected(
-                        failure,
-                        || write_locked_artifact(artifact, path),
-                        "analysis",
-                    )
-                },
-            )
+        INJECT_ANALYSIS_FAILURE.with(Cell::take).map_or_else(
+            || write_locked_artifact(artifact, path),
+            |failure| {
+                injected(
+                    failure,
+                    || write_locked_artifact(artifact, path),
+                    "analysis",
+                )
+            },
+        )
     }
 
     pub(in crate::publication) fn write_semantic_artifact(
         artifact: &TextArtifact,
         path: &Path,
     ) -> Result<ArtifactWriteReceipt, ArtifactWriteFailure> {
-        INJECT_SEMANTIC_FAILURE
-            .with(std::cell::Cell::take)
-            .map_or_else(
-                || write_locked_artifact(artifact, path),
-                |failure| {
-                    injected(
-                        failure,
-                        || write_locked_artifact(artifact, path),
-                        "semantic manifest",
-                    )
-                },
-            )
+        INJECT_SEMANTIC_FAILURE.with(Cell::take).map_or_else(
+            || write_locked_artifact(artifact, path),
+            |failure| {
+                injected(
+                    failure,
+                    || write_locked_artifact(artifact, path),
+                    "semantic manifest",
+                )
+            },
+        )
     }
 }
 
@@ -256,5 +251,9 @@ pub use test_hooks::{
 #[cfg(feature = "__internal-test-hooks")]
 pub(super) use test_hooks::{write_analysis_artifact, write_semantic_artifact};
 
+use crate::artifact;
+use crate::artifact::ArtifactWriteReceipt;
+#[cfg(not(unix))]
+use std::env;
 #[cfg(feature = "__internal-test-hooks")]
 pub(super) use test_hooks::{write_output_artifact, write_report_artifact};

@@ -5,8 +5,9 @@ use super::{
     DeclarationKind, EdgeKind, LiveInventory, Module, Path, SelectionMeter, SelectionResourceError,
     SourceInventory, SourceSelectionError,
 };
-use crate::annotation::AnnotationFacts;
-use crate::selection::acquisition::{BlockedKind, BlockedLookup};
+use crate::annotation;
+use crate::annotation::{AnnotationFacts, PropertyAccessor};
+use crate::selection::acquisition::{BlockedKind, BlockedLookup, LiveSelectionFacts};
 use crate::syntax::selected::MemberScope;
 use crate::syntax::{FunctionType, MethodType};
 
@@ -117,9 +118,9 @@ impl SourceInventory {
                     declaration.kind,
                     DeclarationKind::Function(CallableKind::Closure)
                 ) {
-                    crate::annotation::CallableKind::Closure
+                    annotation::CallableKind::Closure
                 } else {
-                    crate::annotation::CallableKind::Function
+                    annotation::CallableKind::Function
                 };
                 facts
                     .get_callable(&path.to_py(), kind)
@@ -264,7 +265,7 @@ impl Capture {
     /// Preserve inherited nested-class attributes as aliases to the defining class.
     fn inherited_live_nested_aliases(
         &mut self,
-        facts: &crate::selection::acquisition::LiveSelectionFacts,
+        facts: &LiveSelectionFacts,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<(), SelectionResourceError> {
         let mut class_paths = BTreeSet::new();
@@ -358,15 +359,9 @@ fn collect_property_scopes(
             meter.visit()?;
             let path = class.name.concat(&Path::from(property.name.name().clone()));
             let accessor_scope = facts
-                .property_annotation_scope(
-                    &path.to_py(),
-                    crate::annotation::PropertyAccessor::Getter,
-                )
+                .property_annotation_scope(&path.to_py(), PropertyAccessor::Getter)
                 .or_else(|| {
-                    facts.property_annotation_scope(
-                        &path.to_py(),
-                        crate::annotation::PropertyAccessor::Setter,
-                    )
+                    facts.property_annotation_scope(&path.to_py(), PropertyAccessor::Setter)
                 });
             scopes.insert(
                 path.clone(),
@@ -380,15 +375,9 @@ fn collect_property_scopes(
     for property in &module.properties {
         meter.visit()?;
         let accessor_scope = facts
-            .property_annotation_scope(
-                &property.name.to_py(),
-                crate::annotation::PropertyAccessor::Getter,
-            )
+            .property_annotation_scope(&property.name.to_py(), PropertyAccessor::Getter)
             .or_else(|| {
-                facts.property_annotation_scope(
-                    &property.name.to_py(),
-                    crate::annotation::PropertyAccessor::Setter,
-                )
+                facts.property_annotation_scope(&property.name.to_py(), PropertyAccessor::Setter)
             });
         scopes.insert(
             property.name.clone(),

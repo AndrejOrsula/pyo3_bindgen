@@ -4,7 +4,8 @@ use super::{ExternalIrInputError, ExternalIrSnapshot, read_external_ir_snapshot_
 use crate::outcome::{OperationCode, OperationFailure};
 use pyo3_bindgen::GenerationReport;
 use pyo3_bindgen::publication::{self, IrArtifactOpenError};
-use std::io;
+use std::fs::File;
+use std::{fs, io};
 
 pub(crate) struct ExternalIrLoadFailure {
     pub(crate) operation: OperationFailure,
@@ -29,7 +30,7 @@ fn external_ir_failure(
 pub(crate) trait IrInputSession {
     fn ir_target(&self) -> Option<publication::IrTarget>;
     fn revalidate(&self) -> Result<(), String>;
-    fn open_ir(&self) -> Result<std::fs::File, IrArtifactOpenError>;
+    fn open_ir(&self) -> Result<File, IrArtifactOpenError>;
 }
 
 impl IrInputSession for publication::Session {
@@ -39,7 +40,7 @@ impl IrInputSession for publication::Session {
     fn revalidate(&self) -> Result<(), String> {
         self.revalidate()
     }
-    fn open_ir(&self) -> Result<std::fs::File, IrArtifactOpenError> {
+    fn open_ir(&self) -> Result<File, IrArtifactOpenError> {
         self.open_ir()
     }
 }
@@ -113,7 +114,7 @@ pub(crate) fn read_external_schema_snapshot_with_policy(
     let _entered = span.enter();
 
     if let Err(error) = publication.revalidate() {
-        let operation_code = match std::fs::metadata(&ir_path) {
+        let operation_code = match fs::metadata(&ir_path) {
             Err(error)
                 if !was_present_at_snapshot
                     && matches!(

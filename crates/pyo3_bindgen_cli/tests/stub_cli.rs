@@ -5,6 +5,7 @@ mod owned_temp;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
+use predicates::str;
 use serde_json::{Value, json};
 use std::fs;
 use std::time::Duration;
@@ -331,7 +332,7 @@ fn stub_producer_assessment_reaches_semantic_and_comparison_guards() {
         .arg("denied.rs")
         .assert()
         .code(1)
-        .stderr(predicates::str::contains("warning_policy_failed"));
+        .stderr(str::contains("warning_policy_failed"));
     assert!(!directory.join("denied.json").exists());
     assert!(!directory.join("denied.rs").exists());
 
@@ -683,7 +684,7 @@ fn duplicate_envelope_and_manifest_keys_cannot_assert_producer_metadata() {
         .arg(&output)
         .assert()
         .code(1)
-        .stderr(predicates::str::contains("invalid external IR envelope"));
+        .stderr(str::contains("invalid external IR envelope"));
 
     let duplicate_extensions =
         format!("{{\"schema\":{schema},\"extensions\":{extensions},\"extensions\":{extensions}}}");
@@ -793,7 +794,7 @@ fn relative_import_source_errors_fail_even_in_partial_mode_without_replacing_out
         .args(args)
         .assert()
         .code(1)
-        .stdout(predicates::str::is_empty());
+        .stdout(str::is_empty());
     let stderr = String::from_utf8_lossy(&result.get_output().stderr);
     assert!(stderr.contains("ERROR[stub_production_failed]"), "{stderr}");
     assert_eq!(

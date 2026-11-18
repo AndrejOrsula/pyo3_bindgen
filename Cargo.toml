@@ -103,6 +103,11 @@ unneeded_field_pattern = "warn"
 use_self = "warn"
 useless_let_if_seq = "warn"
 
+# Google Rust Style Guide imports: types are imported and used unqualified, and
+# functions, constants and ambiguous names are reached through their module, so
+# no path spells out a crate root deeper than `module::item`.
+absolute_paths = "warn"
+
 # Unfinished implementation markers never ship, and `unwrap` does not either:
 # impossible states are restructured away, returned as errors, or stated as
 # `expect("<invariant>")`. Integration-test, bench and example modules that

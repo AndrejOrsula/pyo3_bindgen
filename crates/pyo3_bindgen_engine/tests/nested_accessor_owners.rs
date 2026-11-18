@@ -1,8 +1,8 @@
 use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 use std::fmt::Write as _;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -131,7 +131,7 @@ fn each_accessor_uses_its_declaring_nested_class() -> pyo3::PyResult<()> {{
     )
     .expect("write consumer manifest");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet", "--", "--nocapture"])
         .current_dir(root)

@@ -1,22 +1,22 @@
 //! Direct-member acquisition and projection, interleaved in discovery order.
 
 use super::{DirectMemberParseContext, DirectMemberProducts};
-use crate::Result;
-use crate::selection::acquisition::DescendantScope;
+use crate::annotation::{DefinitionOwner, TypeDeclarationKind};
+use crate::live_enum_values::{LiveEnumValuesResult, RequestedFamily};
+use crate::runtime_sentinels::StdlibModule;
+use crate::selection::acquisition::{BlockedKind, DescendantScope};
 use crate::syntax::{
     AttributeVariant, Class, Function, FunctionType, Ident, Import, Module, Path, Property,
     PropertyOwner, PyEnum, PyEnumParse, TypeVar,
 };
+use crate::{Result, live_operation, report, runtime_sentinels};
 use pyo3::prelude::*;
+use pyo3::types::PyType;
 
 pub(super) fn acquire_direct_member<'py>(
     context: &DirectMemberParseContext<'_, 'py>,
     attr_name: Ident,
-    pre_filter_blocked: &mut Vec<(
-        Path,
-        crate::selection::acquisition::BlockedKind,
-        DescendantScope,
-    )>,
+    pre_filter_blocked: &mut Vec<(Path, BlockedKind, DescendantScope)>,
     selection_enabled: bool,
 ) -> Option<(Ident, Bound<'py, PyAny>)> {
     let cfg = context.cfg;
@@ -31,7 +31,7 @@ pub(super) fn acquire_direct_member<'py>(
         if selection_enabled {
             pre_filter_blocked.push((
                 name.join(&attr_name.into()),
-                crate::selection::acquisition::BlockedKind::Disabled,
+                BlockedKind::Disabled,
                 DescendantScope::Exact,
             ));
         }
@@ -45,7 +45,7 @@ pub(super) fn acquire_direct_member<'py>(
         if selection_enabled {
             pre_filter_blocked.push((
                 name.join(&attr_name.clone().into()),
-                crate::selection::acquisition::BlockedKind::Unacquired,
+                BlockedKind::Unacquired,
                 DescendantScope::Exact,
             ));
         }
@@ -56,11 +56,11 @@ pub(super) fn acquire_direct_member<'py>(
         if selection_enabled {
             pre_filter_blocked.push((
                 name.join(&attr_name.clone().into()),
-                crate::selection::acquisition::BlockedKind::Unacquired,
+                BlockedKind::Unacquired,
                 DescendantScope::Exact,
             ));
         }
-        crate::report::warn(
+        report::warn(
             &mut diagnostics.borrow_mut(),
             "attribute_access_failed",
             name.to_py(),
@@ -83,15 +83,11 @@ pub(super) fn is_canonical_typing_self(
     // singleton before applying the ordinary defining-module filter.
     Ok(attr_module.len() == 1
         && attr_module[0].as_py() == "typing"
-        && crate::runtime_sentinels::optional_attr(
-            py,
-            crate::runtime_sentinels::StdlibModule::Typing,
-            "Self",
-        )?
-        .is_some_and(|typing_self| attr.is(&typing_self)))
+        && runtime_sentinels::optional_attr(py, StdlibModule::Typing, "Self")?
+            .is_some_and(|typing_self| attr.is(&typing_self)))
 }
 
-fn acquire_protocol_flags(class_type: &Bound<'_, pyo3::types::PyType>) -> (bool, bool) {
+fn acquire_protocol_flags(class_type: &Bound<'_, PyType>) -> (bool, bool) {
     let py = class_type.py();
     let is_protocol = class_type
         .getattr(pyo3::intern!(py, "_is_protocol"))
@@ -106,18 +102,14 @@ fn acquire_protocol_flags(class_type: &Bound<'_, pyo3::types::PyType>) -> (bool,
 
 struct LiveEnumHeader {
     enum_parse: PyEnumParse,
-    requested_values: Option<crate::live_enum_values::RequestedFamily>,
+    requested_values: Option<RequestedFamily>,
     force_raw_enum_fallback: bool,
 }
 
 impl DirectMemberParseContext<'_, '_> {
     pub(super) fn project_pre_filter_blocks(
         &mut self,
-        pre_filter_blocked: Vec<(
-            Path,
-            crate::selection::acquisition::BlockedKind,
-            DescendantScope,
-        )>,
+        pre_filter_blocked: Vec<(Path, BlockedKind, DescendantScope)>,
     ) {
         if let Some(selection) = self.facts.selection_mut() {
             for (path, kind, scope) in pre_filter_blocked {
@@ -131,13 +123,13 @@ impl DirectMemberParseContext<'_, '_> {
         if let Some(selection) = facts.selection_mut() {
             selection.record_blocked(
                 attr_name_full,
-                crate::selection::acquisition::BlockedKind::Disabled,
+                BlockedKind::Disabled,
                 DescendantScope::Exact,
             );
             if !attr_module.is_empty() {
                 selection.record_blocked(
                     attr_module,
-                    crate::selection::acquisition::BlockedKind::Disabled,
+                    BlockedKind::Disabled,
                     DescendantScope::Subtree,
                 );
             }
@@ -174,14 +166,10 @@ impl DirectMemberParseContext<'_, '_> {
             if let Some(selection) = facts.selection_mut() {
                 selection.record_blocked(
                     attr_name_full,
-                    crate::selection::acquisition::BlockedKind::Disabled,
+                    BlockedKind::Disabled,
                     DescendantScope::Exact,
                 );
-                selection.record_blocked(
-                    origin,
-                    crate::selection::acquisition::BlockedKind::Disabled,
-                    DescendantScope::Subtree,
-                );
+                selection.record_blocked(origin, BlockedKind::Disabled, DescendantScope::Subtree);
             }
             return;
         }
@@ -221,7 +209,7 @@ impl DirectMemberParseContext<'_, '_> {
             if let Some(selection) = facts.selection_mut() {
                 selection.record_blocked(
                     attr_name_full,
-                    crate::selection::acquisition::BlockedKind::Unsupported,
+                    BlockedKind::Unsupported,
                     DescendantScope::Subtree,
                 );
             }
@@ -239,7 +227,7 @@ impl DirectMemberParseContext<'_, '_> {
 
     fn parse_nested_class(
         &mut self,
-        class_type: &Bound<'_, pyo3::types::PyType>,
+        class_type: &Bound<'_, PyType>,
         attr_module: &Path,
         attr_name: &Ident,
         attr_name_full: &Path,
@@ -276,9 +264,9 @@ impl DirectMemberParseContext<'_, '_> {
         if is_protocol && !is_runtime_protocol {
             facts.declare_type(
                 attr_name_full.to_py(),
-                crate::annotation::TypeDeclarationKind::NonRuntimeProtocol,
+                TypeDeclarationKind::NonRuntimeProtocol,
             );
-            crate::report::warn(
+            report::warn(
                 &mut diagnostics.borrow_mut(),
                 "protocol_non_runtime_checkable_fallback",
                 attr_name_full.to_py(),
@@ -301,7 +289,7 @@ impl DirectMemberParseContext<'_, '_> {
                 if !cfg.generate_enums {
                     selection.record_blocked(
                         attr_name_full.clone(),
-                        crate::selection::acquisition::BlockedKind::Disabled,
+                        BlockedKind::Disabled,
                         DescendantScope::Exact,
                     );
                 }
@@ -311,10 +299,7 @@ impl DirectMemberParseContext<'_, '_> {
 
     fn project_enum_result(
         &mut self,
-        result: Result<(
-            PyEnum,
-            Option<crate::live_enum_values::LiveEnumValuesResult>,
-        )>,
+        result: Result<(PyEnum, Option<LiveEnumValuesResult>)>,
         attr_name: &Ident,
         attr_name_full: &Path,
         products: &mut DirectMemberProducts<'_>,
@@ -325,16 +310,13 @@ impl DirectMemberParseContext<'_, '_> {
         let enums = &mut products.enums;
         match result {
             Ok((py_enum, Some(result))) => {
-                let recognized = matches!(
-                    result,
-                    crate::live_enum_values::LiveEnumValuesResult::Recognized { .. }
-                );
+                let recognized = matches!(result, LiveEnumValuesResult::Recognized { .. });
                 enum_observations.push((attr_name_full.to_py(), result));
                 if recognized {
                     enums.push(py_enum);
                     return true;
                 }
-                crate::report::warn(
+                report::warn(
                     &mut diagnostics.borrow_mut(),
                     "enum_values_fallback",
                     attr_name_full.to_py(),
@@ -348,7 +330,7 @@ impl DirectMemberParseContext<'_, '_> {
                 return true;
             }
             Err(err) => {
-                crate::report::warn(
+                report::warn(
                     &mut diagnostics.borrow_mut(),
                     "enum_mirror_fallback",
                     attr_name_full.to_py(),
@@ -363,7 +345,7 @@ impl DirectMemberParseContext<'_, '_> {
 
     fn parse_enum(
         &mut self,
-        class_type: &Bound<'_, pyo3::types::PyType>,
+        class_type: &Bound<'_, PyType>,
         attr_name: &Ident,
         attr_name_full: &Path,
         header: LiveEnumHeader,
@@ -390,7 +372,7 @@ impl DirectMemberParseContext<'_, '_> {
                     return self.project_enum_result(result, attr_name, attr_name_full, products);
                 }
                 PyEnumParse::Unsupported => {
-                    crate::report::warn(
+                    report::warn(
                         &mut diagnostics.borrow_mut(),
                         "enum_flag_fallback",
                         attr_name_full.to_py(),
@@ -402,7 +384,7 @@ impl DirectMemberParseContext<'_, '_> {
                 PyEnumParse::NotEnum => {}
             }
         } else if force_raw_enum_fallback && matches!(enum_parse, PyEnumParse::Supported) {
-            crate::report::warn(
+            report::warn(
                 &mut diagnostics.borrow_mut(),
                 "enum_configured_raw_fallback",
                 attr_name_full.to_py(),
@@ -416,7 +398,7 @@ impl DirectMemberParseContext<'_, '_> {
 
     fn parse_enum_header(
         &mut self,
-        class_type: &Bound<'_, pyo3::types::PyType>,
+        class_type: &Bound<'_, PyType>,
         attr_name_full: &Path,
     ) -> Result<LiveEnumHeader> {
         let cfg = self.cfg;
@@ -445,18 +427,16 @@ impl DirectMemberParseContext<'_, '_> {
     ) -> Result<()> {
         let cfg = self.cfg;
         let diagnostics = self.diagnostics;
-        crate::live_operation::observe_capture_definition(
+        live_operation::observe_capture_definition(
             attr,
             &attr_name_full,
-            crate::annotation::DefinitionOwner::ClassDefinition,
+            DefinitionOwner::ClassDefinition,
             self.facts,
         );
-        self.facts.declare_type(
-            attr_name_full.to_py(),
-            crate::annotation::TypeDeclarationKind::Nominal,
-        );
+        self.facts
+            .declare_type(attr_name_full.to_py(), TypeDeclarationKind::Nominal);
         let class_type = attr
-            .cast::<pyo3::types::PyType>()
+            .cast::<PyType>()
             .expect("The attribute is known to be a class at this point");
         if self.parse_nested_class(
             class_type,
@@ -531,10 +511,8 @@ impl DirectMemberParseContext<'_, '_> {
                 self.parse_class(attr, attr_module, attr_name, attr_name_full, products)?;
             }
             AttributeVariant::TypeVar => {
-                self.facts.declare_type(
-                    attr_name_full.to_py(),
-                    crate::annotation::TypeDeclarationKind::TypeVariable,
-                );
+                self.facts
+                    .declare_type(attr_name_full.to_py(), TypeDeclarationKind::TypeVariable);
                 let type_var = TypeVar::new(attr_name_full);
                 products.type_vars.push(type_var);
             }

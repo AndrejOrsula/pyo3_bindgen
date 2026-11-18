@@ -5,10 +5,13 @@ use clap::Parser;
 use clap::error::ErrorKind;
 use pyo3_bindgen::capture::{CaptureFailure, CaptureOptions};
 use pyo3_bindgen::publication::{ExitClass, OperationCode, OperationFailure, Request};
-use pyo3_bindgen::{ArtifactStatus, Codegen, Config, GenerationOptions};
+use pyo3_bindgen::{ArtifactStatus, Codegen, Config, GenerationOptions, environment};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io;
+use std::io::Write;
 use std::path::PathBuf;
+use tracing::field::Empty;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -156,13 +159,13 @@ fn failure_message(failure: &CaptureFailure) -> String {
     message
 }
 
-fn run_inner<W: std::io::Write>(
+fn run_inner<W: Write>(
     args: &CaptureArgs,
     options: CaptureOptions,
     writer: &mut W,
     span: &tracing::Span,
 ) -> ProducerRun {
-    if !pyo3_bindgen::environment::build_info()
+    if !environment::build_info()
         .python()
         .initialization_supported()
     {
@@ -275,7 +278,7 @@ where
     };
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.capture",
-        capture_sha256 = tracing::field::Empty,
+        capture_sha256 = Empty,
         requested_modules = args.module_names.len(),
         allow_partial = args.allow_partial,
         check = args.check,
@@ -283,7 +286,7 @@ where
         output_requested = args.output.is_some(),
     );
     let _entered = span.enter();
-    let result = run_inner(&args, options, &mut std::io::stdout(), &span);
+    let result = run_inner(&args, options, &mut io::stdout(), &span);
     let exit = result.exit_class();
     if let Some(message) = result.message() {
         eprintln!(

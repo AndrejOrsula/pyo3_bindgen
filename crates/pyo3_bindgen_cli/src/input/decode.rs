@@ -4,9 +4,10 @@ use super::types::BARE_WARNING_PATH_LIMIT;
 use super::{BareWarningSummary, CaptureMetadata, ExternalIrInputError, StubMetadata};
 use pyo3_bindgen::SchemaIr;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -103,7 +104,7 @@ pub(super) fn has_duplicate_keys(raw: &RawValue) -> Result<bool, serde_json::Err
 /// Fail as a parse error when any object in `raw_bytes` repeats a key.
 fn reject_duplicate_keys(raw_bytes: &[u8], base: &str) -> Result<(), ExternalIrInputError> {
     match first_duplicate_key(raw_bytes, base).map_err(ExternalIrInputError::Parse)? {
-        Some(pointer) => Err(ExternalIrInputError::Parse(serde::de::Error::custom(
+        Some(pointer) => Err(ExternalIrInputError::Parse(de::Error::custom(
             format_args!("duplicate object key at JSON pointer {pointer}"),
         ))),
         None => Ok(()),
@@ -179,27 +180,27 @@ impl<'de> Visitor<'de> for DuplicateKeySeed<'_> {
         }
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
         Ok(())
     }
 
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
         Ok(())
     }
 
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
         Ok(())
     }
 
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
         Ok(())
     }
 
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
         Ok(())
     }
 
-    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         Ok(())
     }
 }
@@ -225,11 +226,11 @@ impl<'de> Deserialize<'de> for UniqueRawMap {
                 let mut duplicates = BTreeSet::new();
                 while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
                     match fields.entry(key) {
-                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        Entry::Occupied(mut entry) => {
                             duplicates.insert(entry.key().clone());
                             entry.insert(value);
                         }
-                        std::collections::btree_map::Entry::Vacant(entry) => {
+                        Entry::Vacant(entry) => {
                             entry.insert(value);
                         }
                     }

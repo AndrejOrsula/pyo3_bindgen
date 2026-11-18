@@ -1,3 +1,6 @@
+use std::hint;
+use std::time::Duration;
+
 criterion::criterion_group!(benches, criterion_benchmark);
 criterion::criterion_main!(benches);
 
@@ -9,7 +12,7 @@ fn criterion_benchmark(crit: &mut criterion::Criterion) {
 fn bench_from_str(crit: &mut criterion::Criterion) {
     let mut group_from_str = crit.benchmark_group("bindgen_str");
     group_from_str
-        .warm_up_time(std::time::Duration::from_millis(250))
+        .warm_up_time(Duration::from_millis(250))
         .sample_size(100);
 
     macro_rules! bench_impl {
@@ -88,14 +91,14 @@ fn bench_from_str(crit: &mut criterion::Criterion) {
 fn bench_mod(crit: &mut criterion::Criterion) {
     let mut group_module = crit.benchmark_group("bindgen_mod");
     group_module
-        .warm_up_time(std::time::Duration::from_secs(2))
+        .warm_up_time(Duration::from_secs(2))
         .sample_size(10);
 
     for module_name in ["io", "math", "os", "re", "sys", "time"] {
         group_module.bench_function(module_name, |bench| {
             bench.iter(|| {
                 pyo3_bindgen_engine::Codegen::default()
-                    .module_name(std::hint::black_box(module_name))
+                    .module_name(hint::black_box(module_name))
                     .expect("registering the standard-library module benchmark must succeed")
                     .generate()
                     .expect("generating the standard-library module benchmark must succeed")

@@ -2,40 +2,42 @@
 
 use super::acquisition::{BlockedKind, BlockedLookup};
 use crate::annotation::AnnotationFacts;
+use crate::bounded_consumer::OwnedTempDir;
 use crate::live_operation::{self, LivePolicy};
 use crate::planning::Path;
 use crate::syntax::Module;
-use crate::{Codegen, Config};
+use crate::{Codegen, Config, io_utils};
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyDict, PyList, PyModule};
 use std::ffi::CString;
-use std::fs;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
+use std::{fs, path, process, time};
 
 static LIVE_IMPORT_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
-fn live_import_fixture_lock() -> std::sync::MutexGuard<'static, ()> {
+fn live_import_fixture_lock() -> MutexGuard<'static, ()> {
     LIVE_IMPORT_FIXTURE_LOCK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
-struct TempPackage(crate::bounded_consumer::OwnedTempDir);
+struct TempPackage(OwnedTempDir);
 
 impl TempPackage {
     fn allocate(tag: &str) -> Self {
         Self(
-            crate::bounded_consumer::OwnedTempDir::allocate(tag)
+            OwnedTempDir::allocate(tag)
                 .expect("temporary package directory must be allocated exclusively"),
         )
     }
 
-    fn path(&self) -> &std::path::Path {
+    fn path(&self) -> &path::Path {
         self.0.path()
     }
 }
 
-fn remove_sys_path_entry(path: &Bound<'_, pyo3::types::PyList>, expected: &str) {
+fn remove_sys_path_entry(path: &Bound<'_, PyList>, expected: &str) {
     let indices = (0..path.len()).rev().filter(|index| {
         path.get_item(*index)
             .ok()
@@ -48,12 +50,12 @@ fn remove_sys_path_entry(path: &Bound<'_, pyo3::types::PyList>, expected: &str) 
 }
 
 struct SysPathEntryGuard {
-    path: Py<pyo3::types::PyList>,
+    path: Py<PyList>,
     expected: String,
 }
 
 impl SysPathEntryGuard {
-    fn insert(path: &Bound<'_, pyo3::types::PyList>, expected: &str) -> Self {
+    fn insert(path: &Bound<'_, PyList>, expected: &str) -> Self {
         path.insert(0, expected).expect("sys.path insert");
         Self {
             path: path.clone().unbind(),
@@ -433,9 +435,9 @@ fn unavailable_hierarchy_marks_sidecar_incomplete() {
 fn recovered_import_preserves_source_member_identity() {
     let unique = format!(
         "live_acquisition_recovered_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos()
     );
@@ -460,13 +462,13 @@ fn recovered_import_preserves_source_member_identity() {
         // Hold the runtime lock across import and parsing, as a live session does. On a
         // free-threaded interpreter another test's stdlib restoration can otherwise
         // rebuild `pkgutil`'s globals mid-discovery and silently drop the child.
-        let _runtime = crate::io_utils::acquire_python_runtime(py).expect("runtime lock");
+        let _runtime = io_utils::acquire_python_runtime(py).expect("runtime lock");
         live_operation::prime(py).expect("runtime priming succeeds");
         let sys = py.import(pyo3::intern!(py, "sys")).expect("sys import");
         let sys_path = sys
             .getattr(pyo3::intern!(py, "path"))
             .expect("sys.path")
-            .cast_into::<pyo3::types::PyList>()
+            .cast_into::<PyList>()
             .expect("sys.path list");
         let parent = package_root
             .parent()
@@ -514,7 +516,7 @@ fn recovered_import_preserves_source_member_identity() {
         let modules = sys
             .getattr(pyo3::intern!(py, "modules"))
             .expect("sys.modules")
-            .cast_into::<pyo3::types::PyDict>()
+            .cast_into::<PyDict>()
             .expect("sys.modules dict");
         let _ = modules.del_item(import_name.as_c_str());
         let _ = modules.del_item(format!("{unique}.child"));
@@ -527,9 +529,9 @@ fn recovered_import_preserves_source_member_identity() {
 fn recovered_disabled_enum_alias_keeps_known_identity() {
     let unique = format!(
         "live_acquisition_recovered_enum_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos()
     );
@@ -554,13 +556,13 @@ fn recovered_disabled_enum_alias_keeps_known_identity() {
         // Hold the runtime lock across import and parsing, as a live session does. On a
         // free-threaded interpreter another test's stdlib restoration can otherwise
         // rebuild `pkgutil`'s globals mid-discovery and silently drop the child.
-        let _runtime = crate::io_utils::acquire_python_runtime(py).expect("runtime lock");
+        let _runtime = io_utils::acquire_python_runtime(py).expect("runtime lock");
         live_operation::prime(py).expect("runtime priming succeeds");
         let sys = py.import(pyo3::intern!(py, "sys")).expect("sys import");
         let sys_path = sys
             .getattr(pyo3::intern!(py, "path"))
             .expect("sys.path")
-            .cast_into::<pyo3::types::PyList>()
+            .cast_into::<PyList>()
             .expect("sys.path list");
         let parent = package_root
             .parent()
@@ -617,7 +619,7 @@ fn recovered_disabled_enum_alias_keeps_known_identity() {
         let modules = sys
             .getattr(pyo3::intern!(py, "modules"))
             .expect("sys.modules")
-            .cast_into::<pyo3::types::PyDict>()
+            .cast_into::<PyDict>()
             .expect("sys.modules dict");
         let _ = modules.del_item(import_name.as_c_str());
         let _ = modules.del_item(format!("{unique}.child"));
@@ -630,9 +632,9 @@ fn recovered_disabled_enum_alias_keeps_known_identity() {
 fn failed_child_discards_partial_model_but_records_boundary() {
     let unique = format!(
         "live_acquisition_failed_child_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos()
     );
@@ -653,13 +655,11 @@ fn failed_child_discards_partial_model_but_records_boundary() {
         // Hold the runtime lock across import and parsing, as a live session does. On a
         // free-threaded interpreter another test's stdlib restoration can otherwise
         // rebuild `pkgutil`'s globals mid-discovery and silently drop the child.
-        let _runtime = crate::io_utils::acquire_python_runtime(py).expect("runtime lock");
+        let _runtime = io_utils::acquire_python_runtime(py).expect("runtime lock");
         live_operation::prime(py).expect("runtime priming succeeds");
         let sys = py.import(pyo3::intern!(py, "sys")).expect("sys import");
         let sys_path = sys.getattr(pyo3::intern!(py, "path")).expect("sys.path");
-        let sys_path = sys_path
-            .cast_into::<pyo3::types::PyList>()
-            .expect("sys.path list");
+        let sys_path = sys_path.cast_into::<PyList>().expect("sys.path list");
         let parent = package_root
             .parent()
             .expect("package has parent")
@@ -727,9 +727,7 @@ fn failed_child_discards_partial_model_but_records_boundary() {
         let modules = sys
             .getattr(pyo3::intern!(py, "modules"))
             .expect("sys.modules");
-        let modules = modules
-            .cast_into::<pyo3::types::PyDict>()
-            .expect("sys.modules dict");
+        let modules = modules.cast_into::<PyDict>().expect("sys.modules dict");
         let _ = modules.del_item(import_name.as_c_str());
         Ok::<_, PyErr>(())
     });
@@ -772,9 +770,9 @@ fn failed_dependency_records_unacquired_deep_origin() {
 fn discovered_dependency_acquisition_reaches_selected_terminal() {
     let unique = format!(
         "live_acquisition_dependency_success_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos()
     );
@@ -798,7 +796,7 @@ fn discovered_dependency_acquisition_reaches_selected_terminal() {
         let sys = py.import(pyo3::intern!(py, "sys"))?;
         let modules = sys
             .getattr(pyo3::intern!(py, "modules"))?
-            .cast_into::<pyo3::types::PyDict>()
+            .cast_into::<PyDict>()
             .map_err(PyErr::from)?;
         modules.set_item(dependency_name.as_c_str(), &dependency)?;
 

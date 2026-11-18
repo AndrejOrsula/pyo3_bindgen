@@ -2,8 +2,12 @@
 
 use super::identity::{self, ArtifactPaths};
 use super::locking::{self, ArtifactLock, FILE_LOCK_KEY_TAG};
+#[cfg(unix)]
+use std::fs;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
+use std::process;
 
 /// Ordered cross-process locks for a complete output/report write set.
 #[doc(hidden)]
@@ -122,14 +126,14 @@ impl Drop for ArtifactLockSet {
             ) else {
                 continue;
             };
-            if lock.owner_pid != std::process::id()
+            if lock.owner_pid != process::id()
                 || !reference
                     .metadata()
                     .is_ok_and(|metadata| metadata.nlink() == 0)
             {
                 continue;
             }
-            if let Err(error) = std::fs::remove_file(&lock.path) {
+            if let Err(error) = fs::remove_file(&lock.path) {
                 if error.kind() != io::ErrorKind::NotFound {
                     tracing::warn!(
                         error_kind = ?error.kind(),

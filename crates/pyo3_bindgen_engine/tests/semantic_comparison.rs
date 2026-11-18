@@ -1,14 +1,16 @@
 #![allow(clippy::unwrap_used)]
 use pyo3::Python;
+use pyo3::ffi::Py_IsInitialized;
 use pyo3::types::PyAnyMethods;
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::comparison::{self, ComparisonOptions, FailurePolicy, Impact, Manifest};
 use pyo3_bindgen_engine::selection::{SelectionOptions, SelectionOutputOptions};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, thread};
 
 const OLD: &str = include_str!("fixtures/semantic_comparison_old.json");
 const NEW: &str = include_str!("fixtures/semantic_comparison_new.json");
@@ -84,8 +86,8 @@ fn independently_authored_equal_length_signature_break_has_no_python_requirement
 #[test]
 fn comparison_reader_does_not_initialize_python() {
     const CHILD: &str = "PYO3_BINDGEN_COMPARISON_NO_PYTHON_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+    if env::var_os(CHILD).is_none() {
+        let mut child = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "comparison_reader_does_not_initialize_python",
@@ -123,7 +125,7 @@ fn comparison_reader_does_not_initialize_python() {
         assert_eq!(result.changes(), []);
         // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
         assert_eq!(
-            unsafe { pyo3::ffi::Py_IsInitialized() },
+            unsafe { Py_IsInitialized() },
             0,
             "manifest comparison must not initialize Python"
         );
@@ -691,9 +693,8 @@ fn retained_ir_and_builder_corpora_roundtrip_through_the_independent_reader() {
                 .modules_from_ir(schema.clone())
                 .unwrap()
                 .generate_artifact_with_selection_output(
-                    SelectionOutputOptions::default().with_analysis(
-                        pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-                    ),
+                    SelectionOutputOptions::default()
+                        .with_analysis(AnalysisOutputOptions::default()),
                 )
                 .unwrap_or_else(|failure| {
                     panic!("roots={roots:?}, builders={builders}: {failure:?}")

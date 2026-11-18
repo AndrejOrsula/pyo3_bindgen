@@ -2,8 +2,8 @@ use pyo3_bindgen_engine::{Codegen, ExternalIrMetadata, GenerationOptions, Schema
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -204,7 +204,7 @@ fn cross_module_c3_and_sync_override_select_the_inherited_async_winner() {
         "[package]\nname=\"async_inheritance_winners_consumer\"\nversion=\"0.0.0\"\nedition=\"2024\"\nrust-version=\"1.85\"\npublish=false\n[workspace]\n[dependencies]\npyo3={{version=\"={}\",default-features=false,features=[\"auto-initialize\",\"macros\"]}}\n",
         env!("PYO3_BINDGEN_PYO3_VERSION")
     )).expect("temporary consumer manifest should be written");
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(consumer.path())

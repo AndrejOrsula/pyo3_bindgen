@@ -2,12 +2,14 @@ use super::*;
 use crate::annotation::{
     AnnotationForm, AnnotationObservation, AnnotationOutcome, PropertyTypeOrigin,
 };
-use crate::bounded_consumer;
+use crate::live_operation::LivePolicy;
+use crate::selection::SelectionOptions;
+use crate::{bounded_consumer, live_operation};
 use pyo3::types::PyAnyMethods;
 use std::ffi::CString;
-use std::fs;
 use std::process::Command;
 use std::sync::Mutex;
+use std::{env, fs};
 
 const INHERITED_SCOPE: &str =
     include_str!("../../tests/fixtures/selection/live_inherited_scope.py");
@@ -62,45 +64,36 @@ fn live_config(inheritance: InheritanceMode) -> Config {
 }
 
 fn execute_fixture(source: &str, module_name: &str) {
-    crate::live_operation::with_attached(
-        crate::live_operation::LivePolicy::from_config(&Config::default()),
-        |py| {
-            let source = CString::new(source).expect("fixture source has no NUL");
-            let module_name = CString::new(module_name).expect("fixture name has no NUL");
-            PyModule::from_code(
-                py,
-                source.as_c_str(),
-                module_name.as_c_str(),
-                module_name.as_c_str(),
-            )?;
-            Ok(())
-        },
-    )
+    live_operation::with_attached(LivePolicy::from_config(&Config::default()), |py| {
+        let source = CString::new(source).expect("fixture source has no NUL");
+        let module_name = CString::new(module_name).expect("fixture name has no NUL");
+        PyModule::from_code(
+            py,
+            source.as_c_str(),
+            module_name.as_c_str(),
+            module_name.as_c_str(),
+        )?;
+        Ok(())
+    })
     .expect("live baseline fixture must install");
 }
 
 fn reset_owner_reads() {
-    crate::live_operation::with_attached(
-        crate::live_operation::LivePolicy::from_config(&Config::default()),
-        |py| {
-            py.import("live_baseline_pkg")?
-                .call_method0("reset_owner_reads")?;
-            Ok(())
-        },
-    )
+    live_operation::with_attached(LivePolicy::from_config(&Config::default()), |py| {
+        py.import("live_baseline_pkg")?
+            .call_method0("reset_owner_reads")?;
+        Ok(())
+    })
     .expect("live baseline fixture must reset its owner counter");
 }
 
 fn owner_read_count() -> usize {
-    crate::live_operation::with_attached(
-        crate::live_operation::LivePolicy::from_config(&Config::default()),
-        |py| {
-            Ok(py
-                .import("live_baseline_pkg")?
-                .getattr("owner_reads")?
-                .len()?)
-        },
-    )
+    live_operation::with_attached(LivePolicy::from_config(&Config::default()), |py| {
+        Ok(py
+            .import("live_baseline_pkg")?
+            .getattr("owner_reads")?
+            .len()?)
+    })
     .expect("live baseline fixture owner counter must be readable")
 }
 
@@ -123,9 +116,7 @@ fn register_inherited_scope(config: Config, with_analysis: bool) -> Codegen {
 fn register_selected_inherited_scope(config: Config) -> Codegen {
     execute_fixture(INHERITED_SCOPE, "live_inherited_scope_selected_setup");
     Codegen::new(config)
-        .with_selection(crate::selection::SelectionOptions::new([
-            "live_baseline_pkg.b.B",
-        ]))
+        .with_selection(SelectionOptions::new(["live_baseline_pkg.b.B"]))
         .expect("selection must activate before live registration")
         .module_names(["live_baseline_pkg.a", "live_baseline_pkg.b"])
         .expect("selected inherited-scope modules must register")
@@ -169,7 +160,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
     )
     .expect("consumer manifest must be written");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(consumer.path())
@@ -219,7 +210,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
     )
     .expect("consumer manifest must be written");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(consumer.path())
@@ -432,7 +423,7 @@ fn mixed_owner_property_fixture_lowers_getter_and_setter_in_their_own_scopes() {
         "live_mixed_owner_property_selected_setup",
     );
     let selected = Codegen::new(live_config(InheritanceMode::Deduplicated))
-        .with_selection(crate::selection::SelectionOptions::new([
+        .with_selection(SelectionOptions::new([
             "live_baseline_property_pkg.b.B.value",
         ]))
         .expect("selected property mode must activate before registration")

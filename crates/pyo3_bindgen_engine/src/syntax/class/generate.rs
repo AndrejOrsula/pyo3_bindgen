@@ -9,6 +9,7 @@ use crate::annotation::AnnotationFacts;
 use crate::report::DomainDiagnostic;
 use crate::syntax::common::function_definition::{BuilderDecision, EmittedSignature};
 use crate::syntax::naming::NameAllocator;
+use crate::syntax::selected::ClassRenderInputs;
 use crate::syntax::{ImportModeView, LocalTypes, Path, SelectedMembers};
 use crate::{Config, Result};
 use std::cell::RefCell;
@@ -119,7 +120,7 @@ impl Class {
         match (selected, observed) {
             (Some(selected), Some((retention, helpers))) => {
                 let (namespace, lookup_scope, declaring_class) = local_types.namespace_key();
-                let inputs = crate::syntax::selected::ClassRenderInputs {
+                let inputs = ClassRenderInputs {
                     namespace: (namespace, lookup_scope, declaring_class),
                     annotation_scope: local_types.annotation_scope().as_deref().cloned(),
                     deduplicated: matches!(prepared.model, PreparedModel::Deduplicated(_)),

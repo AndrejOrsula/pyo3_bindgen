@@ -12,9 +12,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use pyo3_bindgen_engine::{Codegen, Config, GeneratedArtifact, SchemaIr};
 use std::ffi::CString;
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -381,8 +381,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
             ),
         )
         .unwrap();
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["test", "--offline", "--quiet"])
             .current_dir(consumer.path())

@@ -6,14 +6,26 @@
 //! Neither it nor its comparison result enters imported-module serialization, model equality,
 //! or adaptive byte selection.
 
+use crate::overload::{OverloadEmissionGroup, ResolvedOverloadGroup};
+use crate::planning::Path;
+use crate::schema::MethodKindIr;
+use crate::selection::acquisition::LiveSelectionFacts;
+use crate::syntax::common::function_definition::EmittedSignature;
+use crate::syntax::function::ParameterKind;
+use crate::typing::literal_union::FallbackReason;
+use crate::typing::{Type, literal_union};
+use pyo3::types::PyAny;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fmt::Formatter;
 use std::sync::Arc;
 
 #[derive(Clone)]
-struct LiveTypeIdentity(Arc<pyo3::Py<pyo3::types::PyAny>>);
+struct LiveTypeIdentity(Arc<pyo3::Py<PyAny>>);
 
-impl std::fmt::Debug for LiveTypeIdentity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for LiveTypeIdentity {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("LiveTypeIdentity")
     }
 }
@@ -27,13 +39,13 @@ impl PartialEq for LiveTypeIdentity {
 impl Eq for LiveTypeIdentity {}
 
 impl PartialOrd for LiveTypeIdentity {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for LiveTypeIdentity {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         (self.0.as_ptr() as usize).cmp(&(other.0.as_ptr() as usize))
     }
 }
@@ -131,7 +143,7 @@ pub(crate) enum AnnotationObservation {
         /// Static reason retained when exact runtime metadata identifies a family
         /// candidate whose value cannot be rendered as safe annotation text.
         #[serde(skip)]
-        literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
+        literal_union_fallback: Option<FallbackReason>,
         outcome: AnnotationOutcome,
         parse_facts: ParseFacts,
     },
@@ -160,26 +172,26 @@ pub(crate) enum PropertyAccessor {
 pub(crate) enum RetainedAnnotationScope {
     #[default]
     Unproven,
-    Module(crate::planning::Path),
+    Module(Path),
 }
 
 impl RetainedAnnotationScope {
-    pub(crate) fn module(&self) -> Option<&crate::planning::Path> {
+    pub(crate) fn module(&self) -> Option<&Path> {
         match self {
             Self::Unproven => None,
             Self::Module(path) => Some(path),
         }
     }
 
-    pub(crate) fn module_or_builtins(&self) -> crate::planning::Path {
+    pub(crate) fn module_or_builtins(&self) -> Path {
         self.module()
             .cloned()
-            .unwrap_or_else(|| crate::planning::Path::from_py("builtins"))
+            .unwrap_or_else(|| Path::from_py("builtins"))
     }
 }
 
-impl From<Option<crate::planning::Path>> for RetainedAnnotationScope {
-    fn from(scope: Option<crate::planning::Path>) -> Self {
+impl From<Option<Path>> for RetainedAnnotationScope {
+    fn from(scope: Option<Path>) -> Self {
         scope.map_or(Self::Unproven, Self::Module)
     }
 }
@@ -190,7 +202,7 @@ pub(crate) struct AsyncCallableFact {
     pub(crate) source_path: String,
     pub(crate) source_module: String,
     pub(crate) role: AsyncRole,
-    pub(crate) awaited_type: crate::typing::Type,
+    pub(crate) awaited_type: Type,
     pub(crate) observation: AnnotationObservation,
     /// Portable text already obtained safely during annotation inspection.
     pub(crate) source_spelling: Option<String>,
@@ -199,7 +211,7 @@ pub(crate) struct AsyncCallableFact {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ParameterObservation {
     pub(crate) python_name: String,
-    pub(crate) kind: crate::syntax::function::ParameterKind,
+    pub(crate) kind: ParameterKind,
     pub(crate) has_default: bool,
     pub(crate) annotation: AnnotationObservation,
 }
@@ -226,7 +238,7 @@ pub(crate) struct CallableObservations {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OverloadCallableFact {
-    method_kind: Option<crate::schema::MethodKindIr>,
+    method_kind: Option<MethodKindIr>,
     observations: CallableObservations,
 }
 
@@ -237,7 +249,7 @@ pub(crate) struct OverloadIdentityFact<'a> {
     kind: CallableKind,
     ordinal: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    method_kind: Option<crate::schema::MethodKindIr>,
+    method_kind: Option<MethodKindIr>,
     observations: &'a CallableObservations,
 }
 
@@ -375,23 +387,20 @@ pub(crate) struct AnnotationFacts {
     #[serde(skip)]
     capture: Option<CaptureFacts>,
     #[serde(skip)]
-    selection: Option<crate::selection::acquisition::LiveSelectionFacts>,
+    selection: Option<LiveSelectionFacts>,
     /// Canonical class paths observed on distinct live Python type objects. These
     /// operation-local facts prevent another acquired root from resolving a hidden
     /// object to an emitted class that only shares its path.
     #[serde(skip)]
-    ambiguous_live_paths: BTreeSet<crate::planning::Path>,
+    ambiguous_live_paths: BTreeSet<Path>,
     /// Per-observed-class identity contributions. Recovery transfers only the retained
     /// class contribution, so discarded child siblings cannot poison the graph-wide
     /// collision set. Strong references never enter the model or serialized facts.
     #[serde(skip)]
-    live_class_identities: BTreeMap<
-        crate::planning::Path,
-        BTreeMap<crate::planning::Path, BTreeSet<LiveTypeIdentity>>,
-    >,
+    live_class_identities: BTreeMap<Path, BTreeMap<Path, BTreeSet<LiveTypeIdentity>>>,
     /// Incremental union across observer contributions; only recovery removals rebuild it.
     #[serde(skip)]
-    live_identity_index: BTreeMap<crate::planning::Path, BTreeSet<LiveTypeIdentity>>,
+    live_identity_index: BTreeMap<Path, BTreeSet<LiveTypeIdentity>>,
     member_owners: BTreeMap<String, String>,
     #[serde(serialize_with = "serialize_callables")]
     callables: BTreeMap<CallableKey, CallableObservations>,
@@ -404,9 +413,9 @@ pub(crate) struct AnnotationFacts {
     #[serde(skip)]
     overload_callables: BTreeMap<(CallableKey, usize), OverloadCallableFact>,
     #[serde(skip)]
-    overload_emission_groups: Vec<crate::overload::OverloadEmissionGroup>,
+    overload_emission_groups: Vec<OverloadEmissionGroup>,
     #[serde(skip)]
-    selection_overload_groups: Vec<crate::overload::ResolvedOverloadGroup>,
+    selection_overload_groups: Vec<ResolvedOverloadGroup>,
     #[serde(skip)]
     pub(crate) retain_ir_selection: bool,
     /// Whether live parsing may retain exact static `NumPy` generic arguments.
@@ -425,12 +434,12 @@ pub(crate) struct AnnotationFacts {
     #[serde(skip)]
     callable_annotation_scopes: BTreeMap<String, RetainedAnnotationScope>,
     #[serde(skip)]
-    callable_annotation_owners: BTreeMap<String, Option<crate::planning::Path>>,
+    callable_annotation_owners: BTreeMap<String, Option<Path>>,
     /// Getter and setter signatures can come from different declaring modules.
     #[serde(skip)]
     property_annotation_scopes: BTreeMap<(String, PropertyAccessor), RetainedAnnotationScope>,
     #[serde(skip)]
-    property_annotation_owners: BTreeMap<(String, PropertyAccessor), Option<crate::planning::Path>>,
+    property_annotation_owners: BTreeMap<(String, PropertyAccessor), Option<Path>>,
     #[serde(skip)]
     async_normalization: bool,
     /// Whether async dependency edges use canonical identities for imported enums.
@@ -524,7 +533,7 @@ impl AnnotationFacts {
     }
 
     pub(crate) fn overload_source_spelling(
-        annotation: &crate::typing::Type,
+        annotation: &Type,
         observation: &AnnotationObservation,
     ) -> Option<String> {
         match observation {
@@ -537,12 +546,12 @@ impl AnnotationFacts {
                 form: AnnotationForm::RuntimeObject,
                 ..
             } => match annotation {
-                crate::typing::Type::PyBool => Some("builtins.bool".to_owned()),
-                crate::typing::Type::PyByteArray => Some("builtins.bytearray".to_owned()),
-                crate::typing::Type::PyBytes => Some("builtins.bytes".to_owned()),
-                crate::typing::Type::PyFloat => Some("builtins.float".to_owned()),
-                crate::typing::Type::PyInt => Some("builtins.int".to_owned()),
-                crate::typing::Type::PyString => Some("builtins.str".to_owned()),
+                Type::PyBool => Some("builtins.bool".to_owned()),
+                Type::PyByteArray => Some("builtins.bytearray".to_owned()),
+                Type::PyBytes => Some("builtins.bytes".to_owned()),
+                Type::PyFloat => Some("builtins.float".to_owned()),
+                Type::PyInt => Some("builtins.int".to_owned()),
+                Type::PyString => Some("builtins.str".to_owned()),
                 _ => None,
             },
             AnnotationObservation::Declared {
@@ -586,7 +595,7 @@ impl AnnotationFacts {
             let fallback = AnnotationFacts::literal_union_fallback(observation);
             let identity = spelling
                 .and_then(|spelling| {
-                    let plan = crate::typing::literal_union::parse_static(spelling).ok()?;
+                    let plan = literal_union::parse_static(spelling).ok()?;
                     plan.uses_helper().then(|| {
                         format!(
                             "{};optional={};fallback={}",
@@ -796,7 +805,7 @@ impl AnnotationFacts {
 
     pub(crate) fn literal_union_fallback(
         observation: &AnnotationObservation,
-    ) -> Option<crate::typing::literal_union::FallbackReason> {
+    ) -> Option<FallbackReason> {
         match observation {
             AnnotationObservation::Declared {
                 literal_union_fallback,
@@ -930,7 +939,7 @@ impl AnnotationFacts {
         &self,
         path: &str,
         accessor: PropertyAccessor,
-    ) -> Option<crate::typing::literal_union::FallbackReason> {
+    ) -> Option<FallbackReason> {
         self.literal_union_property_observation(path, accessor)
             .and_then(Self::literal_union_fallback)
     }
@@ -975,7 +984,7 @@ impl AnnotationFacts {
     pub(crate) fn enable_selection(&mut self) {
         self.enable_ownership();
         self.selection
-            .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default);
+            .get_or_insert_with(LiveSelectionFacts::default);
     }
 
     pub(crate) fn set_nested_classes_enabled(&mut self, enabled: bool) {
@@ -986,13 +995,11 @@ impl AnnotationFacts {
         self.nested_classes_enabled
     }
 
-    pub(crate) fn selection(&self) -> Option<&crate::selection::acquisition::LiveSelectionFacts> {
+    pub(crate) fn selection(&self) -> Option<&LiveSelectionFacts> {
         self.selection.as_ref()
     }
 
-    pub(crate) fn selection_mut(
-        &mut self,
-    ) -> Option<&mut crate::selection::acquisition::LiveSelectionFacts> {
+    pub(crate) fn selection_mut(&mut self) -> Option<&mut LiveSelectionFacts> {
         self.selection.as_mut()
     }
 
@@ -1025,16 +1032,12 @@ impl AnnotationFacts {
             selection: self
                 .selection
                 .as_ref()
-                .map(|_| crate::selection::acquisition::LiveSelectionFacts::default()),
+                .map(|_| LiveSelectionFacts::default()),
             ..Self::default()
         }
     }
 
-    pub(crate) fn record_owners(
-        &mut self,
-        class: &str,
-        owners: &[(String, crate::planning::Path)],
-    ) {
+    pub(crate) fn record_owners(&mut self, class: &str, owners: &[(String, Path)]) {
         for (name, owner) in owners {
             self.member_owners.insert(
                 format!("{class}.{name}"),
@@ -1045,9 +1048,9 @@ impl AnnotationFacts {
 
     pub(crate) fn record_live_class_identity(
         &mut self,
-        observer: crate::planning::Path,
-        path: crate::planning::Path,
-        typ: &pyo3::Bound<'_, pyo3::types::PyAny>,
+        observer: Path,
+        path: Path,
+        typ: &pyo3::Bound<'_, PyAny>,
     ) {
         let identity = LiveTypeIdentity(Arc::new(typ.clone().unbind()));
         let is_new = {
@@ -1064,7 +1067,7 @@ impl AnnotationFacts {
         }
     }
 
-    fn index_live_identity(&mut self, path: crate::planning::Path, identity: LiveTypeIdentity) {
+    fn index_live_identity(&mut self, path: Path, identity: LiveTypeIdentity) {
         let identities = self.live_identity_index.entry(path.clone()).or_default();
         identities.insert(identity);
         if identities.len() > 1 {
@@ -1074,8 +1077,8 @@ impl AnnotationFacts {
 
     fn merge_live_class_evidence(
         &mut self,
-        observer: crate::planning::Path,
-        evidence: BTreeMap<crate::planning::Path, BTreeSet<LiveTypeIdentity>>,
+        observer: Path,
+        evidence: BTreeMap<Path, BTreeSet<LiveTypeIdentity>>,
     ) {
         for (path, identities) in evidence {
             for identity in identities {
@@ -1118,14 +1121,14 @@ impl AnnotationFacts {
     fn transfer_live_class_evidence(&mut self, source: &mut Self, original: &str, target: &str) {
         if let Some(evidence) = source
             .live_class_identities
-            .remove(&crate::planning::Path::from_py(original))
+            .remove(&Path::from_py(original))
         {
-            self.merge_live_class_evidence(crate::planning::Path::from_py(target), evidence);
+            self.merge_live_class_evidence(Path::from_py(target), evidence);
             source.rebuild_live_identity_index();
         }
     }
 
-    pub(crate) fn ambiguous_live_paths(&self) -> &BTreeSet<crate::planning::Path> {
+    pub(crate) fn ambiguous_live_paths(&self) -> &BTreeSet<Path> {
         &self.ambiguous_live_paths
     }
 
@@ -1140,7 +1143,7 @@ impl AnnotationFacts {
             let Some((owner_class, _)) = owner.rsplit_once('.') else {
                 return true;
             };
-            !ambiguous.contains(&crate::planning::Path::from_py(owner_class))
+            !ambiguous.contains(&Path::from_py(owner_class))
         });
         for owner in self.callable_annotation_owners.values_mut() {
             if owner.as_ref().is_some_and(|path| ambiguous.contains(path)) {
@@ -1197,8 +1200,8 @@ impl AnnotationFacts {
     pub(crate) fn record_callable_annotation_scope(
         &mut self,
         path: String,
-        scope: Option<crate::planning::Path>,
-        owner: Option<crate::planning::Path>,
+        scope: Option<Path>,
+        owner: Option<Path>,
     ) {
         self.callable_annotation_scopes
             .insert(path.clone(), scope.into());
@@ -1209,7 +1212,7 @@ impl AnnotationFacts {
         self.callable_annotation_scopes.get(path)
     }
 
-    pub(crate) fn callable_annotation_owner(&self, path: &str) -> Option<&crate::planning::Path> {
+    pub(crate) fn callable_annotation_owner(&self, path: &str) -> Option<&Path> {
         self.callable_annotation_owners
             .get(path)
             .and_then(Option::as_ref)
@@ -1219,8 +1222,8 @@ impl AnnotationFacts {
         &mut self,
         path: String,
         accessor: PropertyAccessor,
-        scope: Option<crate::planning::Path>,
-        owner: Option<crate::planning::Path>,
+        scope: Option<Path>,
+        owner: Option<Path>,
     ) {
         let key = (path, accessor);
         self.property_annotation_scopes
@@ -1241,7 +1244,7 @@ impl AnnotationFacts {
         &self,
         path: &str,
         accessor: PropertyAccessor,
-    ) -> Option<&crate::planning::Path> {
+    ) -> Option<&Path> {
         self.property_annotation_owners
             .get(&(path.to_owned(), accessor))
             .and_then(Option::as_ref)
@@ -1280,7 +1283,7 @@ impl AnnotationFacts {
         path: &str,
         kind: CallableKind,
         ordinal: usize,
-        method_kind: Option<crate::schema::MethodKindIr>,
+        method_kind: Option<MethodKindIr>,
         observations: CallableObservations,
     ) {
         self.overload_callables.insert(
@@ -1298,25 +1301,19 @@ impl AnnotationFacts {
         );
     }
 
-    pub(crate) fn record_overload_emission_group(
-        &mut self,
-        group: crate::overload::OverloadEmissionGroup,
-    ) {
+    pub(crate) fn record_overload_emission_group(&mut self, group: OverloadEmissionGroup) {
         self.overload_emission_groups.push(group);
     }
 
-    pub(crate) fn record_selection_overload_group(
-        &mut self,
-        group: crate::overload::ResolvedOverloadGroup,
-    ) {
+    pub(crate) fn record_selection_overload_group(&mut self, group: ResolvedOverloadGroup) {
         self.selection_overload_groups.push(group);
     }
 
-    pub(crate) fn overload_emission_groups(&self) -> &[crate::overload::OverloadEmissionGroup] {
+    pub(crate) fn overload_emission_groups(&self) -> &[OverloadEmissionGroup] {
         &self.overload_emission_groups
     }
 
-    pub(crate) fn selection_overload_groups(&self) -> &[crate::overload::ResolvedOverloadGroup] {
+    pub(crate) fn selection_overload_groups(&self) -> &[ResolvedOverloadGroup] {
         &self.selection_overload_groups
     }
 
@@ -1389,7 +1386,7 @@ impl AnnotationFacts {
 
     pub(crate) fn get_emitted_callable(
         &self,
-        member: &crate::syntax::common::function_definition::EmittedSignature,
+        member: &EmittedSignature,
         kind: CallableKind,
     ) -> Option<&CallableObservations> {
         let bound = member.bound_member.to_py();
@@ -1434,7 +1431,7 @@ impl AnnotationFacts {
 
     pub(crate) fn get_emitted_property(
         &self,
-        member: &crate::syntax::common::function_definition::EmittedSignature,
+        member: &EmittedSignature,
     ) -> Option<&PropertyObservations> {
         let bound = member.bound_member.to_py();
         if self.retain_ir_selection {
@@ -1470,10 +1467,7 @@ impl AnnotationFacts {
         self.type_declarations.get(path)
     }
 
-    pub(crate) fn verified_nested_annotation_owner(
-        &self,
-        path: &crate::planning::Path,
-    ) -> Option<crate::planning::Path> {
+    pub(crate) fn verified_nested_annotation_owner(&self, path: &Path) -> Option<Path> {
         (self.nested_classes_enabled
             && self
                 .type_declarations
@@ -1499,7 +1493,7 @@ impl AnnotationFacts {
         }
         if let Some(other) = other.selection {
             self.selection
-                .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default)
+                .get_or_insert_with(LiveSelectionFacts::default)
                 .extend(other);
         }
         for (observer, evidence) in other.live_class_identities {
@@ -1550,11 +1544,7 @@ impl AnnotationFacts {
         self.class_fields.insert(path, observation);
     }
 
-    pub(crate) fn record_class_field_module(
-        &mut self,
-        path: String,
-        module: Option<crate::planning::Path>,
-    ) {
+    pub(crate) fn record_class_field_module(&mut self, path: String, module: Option<Path>) {
         self.class_field_modules.insert(path, module.into());
     }
 
@@ -1838,11 +1828,11 @@ impl AnnotationFacts {
         };
         let selection = self
             .selection
-            .get_or_insert_with(crate::selection::acquisition::LiveSelectionFacts::default);
+            .get_or_insert_with(LiveSelectionFacts::default);
         selection.recover(
             source_selection,
-            &crate::planning::Path::from_py(original),
-            &crate::planning::Path::from_py(target),
+            &Path::from_py(original),
+            &Path::from_py(target),
             descendants,
         );
     }
@@ -1879,7 +1869,8 @@ impl AnnotationFacts {
 mod selection_tests {
     use super::*;
     use crate::planning::Path;
-    use crate::selection::acquisition::BlockedKind;
+    use crate::schema::MethodKindIr;
+    use crate::selection::acquisition::{BlockedKind, DescendantScope};
 
     fn declared(form: AnnotationForm, spelling: Option<&str>) -> AnnotationObservation {
         AnnotationObservation::Declared {
@@ -1968,8 +1959,8 @@ mod selection_tests {
         };
 
         assert_ne!(
-            identity(crate::schema::MethodKindIr::Class),
-            identity(crate::schema::MethodKindIr::Static),
+            identity(MethodKindIr::Class),
+            identity(MethodKindIr::Static),
         );
     }
 
@@ -1984,7 +1975,7 @@ mod selection_tests {
             .record_blocked(
                 Path::from_py("pkg.child"),
                 BlockedKind::Unacquired,
-                crate::selection::acquisition::DescendantScope::Subtree,
+                DescendantScope::Subtree,
             );
         assert!(
             facts
@@ -2125,6 +2116,8 @@ mod selection_tests {
 #[cfg(test)]
 mod live_identity_tests {
     use super::*;
+    use crate::planning::Path;
+    use pyo3::types::PyInt;
 
     #[test]
     fn identity_pins_are_clone_safe_private_and_clearable() {
@@ -2134,10 +2127,10 @@ mod live_identity_tests {
 
         let mut facts = pyo3::Python::attach(|py| {
             let mut facts = AnnotationFacts::default();
-            let int_type = py.get_type::<pyo3::types::PyInt>();
+            let int_type = py.get_type::<PyInt>();
             facts.record_live_class_identity(
-                crate::planning::Path::from_py("builtins.int"),
-                crate::planning::Path::from_py("builtins.int"),
+                Path::from_py("builtins.int"),
+                Path::from_py("builtins.int"),
                 int_type.as_any(),
             );
             facts

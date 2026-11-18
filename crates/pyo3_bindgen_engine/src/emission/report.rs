@@ -16,6 +16,11 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 use super::tests;
+use crate::analysis::SymbolKind;
+use crate::annotation::AnnotationFacts;
+use crate::schema::FunctionKindIr;
+use crate::syntax::common::function_definition::MemberLocation;
+use crate::syntax::function::ParameterKind;
 
 /// One emitted overload signature and the Rust module that contains it.
 pub(super) type EmittedOverload<'a> = (&'a ModuleSignatures, &'a EmittedSignature);
@@ -57,7 +62,7 @@ impl<'a> OverloadSignatures<'a> {
 
 pub(super) fn overload_analysis_decisions(
     modules: &[ModuleSignatures],
-    facts: &crate::annotation::AnnotationFacts,
+    facts: &AnnotationFacts,
 ) -> Vec<OverloadAnalysisGroup> {
     use crate::analysis::RustScope;
 
@@ -65,9 +70,9 @@ pub(super) fn overload_analysis_decisions(
     let mut groups = Vec::new();
     for group in facts.overload_emission_groups() {
         let symbol_kind = match &group.kind {
-            crate::schema::FunctionKindIr::Function => crate::analysis::SymbolKind::Function,
-            crate::schema::FunctionKindIr::Closure => crate::analysis::SymbolKind::Closure,
-            crate::schema::FunctionKindIr::Method { .. } => crate::analysis::SymbolKind::Method,
+            FunctionKindIr::Function => SymbolKind::Function,
+            FunctionKindIr::Closure => SymbolKind::Closure,
+            FunctionKindIr::Method { .. } => SymbolKind::Method,
         };
         let mut signatures = Vec::new();
         for overload in &group.signatures {
@@ -75,28 +80,20 @@ pub(super) fn overload_analysis_decisions(
             for &(module, emitted) in emitted_overloads.get(&group.path, overload.ordinal) {
                 for location in &emitted.locations {
                     let scope = match location {
-                        crate::syntax::common::function_definition::MemberLocation::Module => {
-                            RustScope::Module
-                        }
-                        crate::syntax::common::function_definition::MemberLocation::Inherent {
-                            class,
-                            delegate,
-                        } => RustScope::Inherent {
+                        MemberLocation::Module => RustScope::Module,
+                        MemberLocation::Inherent { class, delegate } => RustScope::Inherent {
                             class: class.to_string(),
                             delegate: delegate.as_ref().map(ToString::to_string),
                         },
-                        crate::syntax::common::function_definition::MemberLocation::Trait(
-                            name,
-                        ) => RustScope::Trait {
+                        MemberLocation::Trait(name) => RustScope::Trait {
                             name: name.to_string(),
                         },
-                        crate::syntax::common::function_definition::MemberLocation::TraitImplementation {
-                            class,
-                            trait_ident,
-                        } => RustScope::TraitImplementation {
-                            class: class.to_string(),
-                            trait_name: trait_ident.to_string(),
-                        },
+                        MemberLocation::TraitImplementation { class, trait_ident } => {
+                            RustScope::TraitImplementation {
+                                class: class.to_string(),
+                                trait_name: trait_ident.to_string(),
+                            }
+                        }
                     };
                     locations.push(OverloadAnalysisLocation {
                         bound_symbol: emitted.bound_member.to_py(),
@@ -118,25 +115,21 @@ pub(super) fn overload_analysis_decisions(
                 .map(|parameter| OverloadAnalysisParameter {
                     name: parameter.python_name.clone(),
                     kind: match parameter.kind {
-                        crate::syntax::function::ParameterKind::PositionalOnly => "positional_only",
-                        crate::syntax::function::ParameterKind::PositionalOrKeyword => {
-                            "positional_or_keyword"
-                        }
-                        crate::syntax::function::ParameterKind::VarPositional => "var_positional",
-                        crate::syntax::function::ParameterKind::KeywordOnly => "keyword_only",
-                        crate::syntax::function::ParameterKind::VarKeyword => "var_keyword",
+                        ParameterKind::PositionalOnly => "positional_only",
+                        ParameterKind::PositionalOrKeyword => "positional_or_keyword",
+                        ParameterKind::VarPositional => "var_positional",
+                        ParameterKind::KeywordOnly => "keyword_only",
+                        ParameterKind::VarKeyword => "var_keyword",
                     },
-                    annotation: crate::annotation::AnnotationFacts::declared_spelling(
-                        &parameter.annotation,
-                    )
-                    .map(str::to_owned),
+                    annotation: AnnotationFacts::declared_spelling(&parameter.annotation)
+                        .map(str::to_owned),
                     has_default: parameter.has_default,
                 })
                 .collect();
             signatures.push(OverloadAnalysisSignature {
                 ordinal: overload.ordinal,
                 parameters,
-                return_annotation: crate::annotation::AnnotationFacts::declared_spelling(
+                return_annotation: AnnotationFacts::declared_spelling(
                     &overload.observations.return_annotation,
                 )
                 .map(str::to_owned),

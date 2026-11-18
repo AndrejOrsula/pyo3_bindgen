@@ -1,7 +1,7 @@
 use super::*;
 
 thread_local! {
-    pub(super) static EDGE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static EDGE_PROBES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The scan `add_edge` replaced: one comparison per existing edge.
@@ -53,7 +53,7 @@ fn edge_insertion_is_one_probe_per_edge_and_keeps_first_seen_order() {
         }
         assert_eq!(declaration.edges, scanned);
         assert_eq!(declaration.edges.len(), count + 1);
-        counts.push((comparisons, EDGE_PROBES.with(std::cell::Cell::get)));
+        counts.push((comparisons, EDGE_PROBES.with(Cell::get)));
     }
     // The scan grows quadratically; the index grows with the insertions.
     assert_eq!(counts, [(8_257, 130), (32_897, 258)]);
@@ -79,7 +79,9 @@ fn edge_insertion_is_one_probe_per_edge_and_keeps_first_seen_order() {
 }
 use crate::annotation::AnnotationFacts;
 use crate::normalized::{AcquisitionFacts, NormalizationInput};
-use crate::resource::{BudgetTracker, GenerationBudget};
+use crate::resource::{
+    BudgetTracker, GenerationBudget, ResourceKind, ResourceLimitExceeded, ResourcePhase,
+};
 use crate::schema::{
     ClassIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ImportIr, MethodKindIr,
     ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
@@ -87,6 +89,8 @@ use crate::schema::{
 use crate::selection::acquisition::{BlockedKind, DescendantScope};
 use crate::selection::{Cause, Extent, Visit};
 use crate::syntax::{IrSchemaAnnotations, Module};
+use crate::{normalized, schema_validation};
+use std::cell::Cell;
 
 fn function(name: &str, kind: FunctionKindIr) -> FunctionIr {
     FunctionIr {
@@ -299,7 +303,7 @@ fn c3_shadow_fixture() -> SchemaIr {
 }
 
 fn prepared(schema: SchemaIr, cfg: &Config) -> (SourceInventory, Vec<Module>) {
-    let validated = crate::schema_validation::validate_schema(&schema, cfg).unwrap();
+    let validated = schema_validation::validate_schema(&schema, cfg).unwrap();
     let inventory = SourceInventory::from_validated(&validated);
     let annotations = IrSchemaAnnotations::new(&schema.modules);
     let mut facts = AnnotationFacts::default();
@@ -309,7 +313,7 @@ fn prepared(schema: SchemaIr, cfg: &Config) -> (SourceInventory, Vec<Module>) {
         .map(|module| Module::from_ir_in_schema(cfg, module, &annotations, &mut facts))
         .collect::<crate::Result<Vec<_>>>()
         .unwrap();
-    let normalized = crate::normalized::normalize(
+    let normalized = normalized::normalize(
         NormalizationInput {
             acquisition: AcquisitionFacts::external_ir(vec!["selection-test".to_owned()], None)
                 .with_annotations(facts),
@@ -1287,17 +1291,15 @@ fn blocked_prefix_lookup_work_is_bounded_by_path_depth() {
         max_model_nodes: 1,
         ..GenerationBudget::default()
     });
-    let mut low_budget = SelectionMeter::new(&tracker, crate::resource::ResourcePhase::Emission);
+    let mut low_budget = SelectionMeter::new(&tracker, ResourcePhase::Emission);
     assert!(matches!(
         live.blocked_availability(&Path::from_py("requested.child"), &mut low_budget),
-        Err(SelectionResourceError::Limit(
-            crate::resource::ResourceLimitExceeded {
-                kind: crate::resource::ResourceKind::ModelNodes,
-                observed: 2,
-                limit: 1,
-                ..
-            }
-        ))
+        Err(SelectionResourceError::Limit(ResourceLimitExceeded {
+            kind: ResourceKind::ModelNodes,
+            observed: 2,
+            limit: 1,
+            ..
+        }))
     ));
 }
 
@@ -1324,7 +1326,7 @@ fn inherited_scope_index_work_is_metered_once() {
     }));
     let (inventory, modules) = prepared(schema, &cfg);
     let tracker = BudgetTracker::new(GenerationBudget::default());
-    let mut meter = SelectionMeter::new(&tracker, crate::resource::ResourcePhase::Emission);
+    let mut meter = SelectionMeter::new(&tracker, ResourcePhase::Emission);
     let projection = inventory
         .project_metered(&modules, &cfg, &mut meter)
         .unwrap();
@@ -1346,12 +1348,12 @@ fn inherited_scope_index_work_is_metered_once() {
         max_model_nodes: 3800,
         ..GenerationBudget::default()
     });
-    let mut low_budget = SelectionMeter::new(&tracker, crate::resource::ResourcePhase::Emission);
+    let mut low_budget = SelectionMeter::new(&tracker, ResourcePhase::Emission);
     assert!(matches!(
         inventory.project_metered(&modules, &cfg, &mut low_budget),
         Err(SourceProjectionError::Resource(
-            SelectionResourceError::Limit(crate::resource::ResourceLimitExceeded {
-                kind: crate::resource::ResourceKind::ModelNodes,
+            SelectionResourceError::Limit(ResourceLimitExceeded {
+                kind: ResourceKind::ModelNodes,
                 observed: 3801,
                 limit: 3800,
                 ..

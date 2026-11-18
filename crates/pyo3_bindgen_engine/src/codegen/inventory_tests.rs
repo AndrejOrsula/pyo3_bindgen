@@ -1,5 +1,6 @@
 use super::*;
-use crate::syntax::common::function_definition::ExportKind;
+use crate::annotation;
+use crate::syntax::common::function_definition::{ExportKind, SignatureResult};
 use quote::ToTokens;
 
 #[test]
@@ -48,7 +49,7 @@ fn parser_branch_facts_distinguish_any_from_dynamic_protocols() {
     else {
         panic!("IR retains the uninspected variadic spelling")
     };
-    assert_eq!(*parse_facts, crate::annotation::ParseFacts::default());
+    assert_eq!(*parse_facts, annotation::ParseFacts::default());
 }
 
 #[test]
@@ -438,9 +439,7 @@ fn ir_declarations_remain_known_when_type_output_is_disabled() {
     assert!(emitted.decisions.modules[0].type_aliases.is_empty());
     let member = &emitted.decisions.modules[0].signatures[0].signature;
     assert!(member.parameters[0].1.decision.contains_py_any);
-    let crate::syntax::common::function_definition::SignatureResult::Lowered(result) =
-        &member.result
-    else {
+    let SignatureResult::Lowered(result) = &member.result else {
         panic!("ordinary function must have a lowered result")
     };
     assert!(result.decision.contains_py_any);

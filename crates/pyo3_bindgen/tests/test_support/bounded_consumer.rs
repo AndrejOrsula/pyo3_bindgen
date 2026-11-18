@@ -1,10 +1,10 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{fmt, io, thread};
+use std::{env, fmt, io, process, thread};
 
 /// Names the environment variable that replaces [`DEFAULT_CARGO_COMMAND_TIMEOUT`] with a whole
 /// number of seconds from 1 to [`MAX_CARGO_COMMAND_TIMEOUT_SECS`]; the engine's consumer tests read the same variable.
@@ -33,7 +33,7 @@ static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 /// Returns the bound for one facade-consumer Cargo command: the default, or the override in
 /// [`CARGO_COMMAND_TIMEOUT_ENV`] for a host too loaded to finish a cold `PyO3` build in time.
 pub fn cargo_command_timeout() -> Duration {
-    cargo_command_timeout_from(std::env::var_os(CARGO_COMMAND_TIMEOUT_ENV).as_deref())
+    cargo_command_timeout_from(env::var_os(CARGO_COMMAND_TIMEOUT_ENV).as_deref())
 }
 
 /// Parses an override value; a malformed or out-of-range value fails the test instead of
@@ -126,7 +126,7 @@ impl Drop for ConsumerWorkspace {
 
 fn allocate_directory(tag: &str) -> PathBuf {
     let tag = sanitize_component(tag);
-    let process_id = std::process::id();
+    let process_id = process::id();
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -134,7 +134,7 @@ fn allocate_directory(tag: &str) -> PathBuf {
 
     for attempt in 0..128_u32 {
         let sequence = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "pyo3_bindgen_facade_consumer_{tag}_{process_id}_{timestamp}_{sequence}_{attempt}"
         ));
         match fs::create_dir(&path) {
@@ -208,7 +208,7 @@ pub fn workspace_root(test_name: &str) -> Option<PathBuf> {
     }
 
     assert!(
-        std::env::var_os(REQUIRE_WORKSPACE_ENV).is_none(),
+        env::var_os(REQUIRE_WORKSPACE_ENV).is_none(),
         "{test_name} requires the source workspace, but no workspace manifest was found; packaged-archive runs may omit the workspace only when {REQUIRE_WORKSPACE_ENV} is unset"
     );
 
@@ -638,23 +638,22 @@ fn run_bounded_command(
 fn run_timeout_child() -> ! {
     use std::io::Write as _;
 
-    let role = std::env::var_os(TIMEOUT_CHILD_ROLE_ENV)
+    let role = env::var_os(TIMEOUT_CHILD_ROLE_ENV)
         .expect("timeout child role is required for the exact child invocation");
     assert_eq!(
         role,
-        std::ffi::OsString::from(TIMEOUT_CHILD_ROLE),
+        OsString::from(TIMEOUT_CHILD_ROLE),
         "timeout child role must be exact"
     );
     let marker_path = PathBuf::from(
-        std::env::var_os(TIMEOUT_CHILD_MARKER_ENV)
-            .expect("timeout child start-marker path is required"),
+        env::var_os(TIMEOUT_CHILD_MARKER_ENV).expect("timeout child start-marker path is required"),
     );
     // A Cargo build owns descendants (rustc, linkers, build scripts). This stand-in descendant
     // must die with the child; its PID is recorded before the start marker.
     #[cfg(unix)]
     {
         let pid_path = PathBuf::from(
-            std::env::var_os(TIMEOUT_DESCENDANT_PID_ENV)
+            env::var_os(TIMEOUT_DESCENDANT_PID_ENV)
                 .expect("timeout child descendant PID path is required"),
         );
         #[expect(
@@ -694,7 +693,7 @@ fn run_timeout_child() -> ! {
 /// Prove exact-child selection, child start, timeout, descendant kill (Unix), direct-child reap,
 /// and retained logs.
 pub fn assert_timeout_regression(test_name: &str) {
-    if std::env::var_os(TIMEOUT_CHILD_ROLE_ENV).is_some() {
+    if env::var_os(TIMEOUT_CHILD_ROLE_ENV).is_some() {
         run_timeout_child();
     }
 
@@ -710,7 +709,7 @@ pub fn assert_timeout_regression(test_name: &str) {
         "timeout child marker must start absent"
     );
 
-    let current_exe = std::env::current_exe().expect("test executable must resolve");
+    let current_exe = env::current_exe().expect("test executable must resolve");
     let mut command = Command::new(current_exe);
     command
         .args(["--exact", test_name, "--nocapture"])

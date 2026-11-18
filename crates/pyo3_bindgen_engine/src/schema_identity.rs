@@ -1,5 +1,7 @@
 use crate::SchemaIr;
 use sha2::{Digest, Sha256};
+use std::io;
+use std::io::Write;
 
 pub(crate) fn serialized_schema_identity(
     schema: &SchemaIr,
@@ -20,19 +22,19 @@ struct SchemaIdentitySink {
     overflow_message: &'static str,
 }
 
-impl std::io::Write for SchemaIdentitySink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl Write for SchemaIdentitySink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count =
-            u64::try_from(bytes.len()).map_err(|_| std::io::Error::other(self.overflow_message))?;
+            u64::try_from(bytes.len()).map_err(|_| io::Error::other(self.overflow_message))?;
         self.bytes = self
             .bytes
             .checked_add(count)
-            .ok_or_else(|| std::io::Error::other(self.overflow_message))?;
+            .ok_or_else(|| io::Error::other(self.overflow_message))?;
         self.hash.update(bytes);
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }

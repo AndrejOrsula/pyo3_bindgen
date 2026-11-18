@@ -22,9 +22,12 @@
 #![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{Codegen, Config};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+use std::{env, fs, panic};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -199,9 +202,9 @@ fn sanitize(module: &str) -> String {
 /// Target directory shared by every throwaway crate of a run, so the pinned pyo3 is built
 /// exactly once instead of once per batch. Overridable so CI can place it on the runner's
 /// temp volume and `scripts/compile-sweep.sh` can keep it warm between runs.
-fn sweep_target_dir() -> std::path::PathBuf {
-    std::env::var_os("PYO3_BINDGEN_SWEEP_TARGET_DIR").map_or_else(
-        || std::env::temp_dir().join("pyo3_bindgen_compile_sweep_target"),
+fn sweep_target_dir() -> PathBuf {
+    env::var_os("PYO3_BINDGEN_SWEEP_TARGET_DIR").map_or_else(
+        || env::temp_dir().join("pyo3_bindgen_compile_sweep_target"),
         Into::into,
     )
 }
@@ -225,8 +228,8 @@ fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
     // them in step). The pyo3 pin must equal the one `build.rs` exposes, so the consumer can
     // never drift from the pyo3 the emitted code targets; one package name and feature set
     // also let every batch reuse the shared target directory.
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/compile_sweep_consumer");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compile_sweep_consumer");
     let manifest = fs::read_to_string(fixture.join("Cargo.toml.fixture")).unwrap();
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
     assert!(
@@ -253,7 +256,7 @@ fn assert_batch_compiles(batch: &str, units: &[(String, String)]) {
     // Deliberately NOT `--offline`: the shared target directory may be cold on a developer
     // machine, and a cold sweep must not fail on a registry that was simply never warmed.
     // The shared target directory is deliberately not task-owned and is never cleaned here.
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("check")
         .arg("--quiet")
@@ -306,8 +309,8 @@ fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
     );
     for (value, seconds) in [("1", 1), ("2700", 2_700), ("86400", 86_400)] {
         assert_eq!(
-            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value))),
-            std::time::Duration::from_secs(seconds),
+            bounded_consumer::cargo_command_timeout_from(Some(OsStr::new(value))),
+            Duration::from_secs(seconds),
         );
     }
     for value in [
@@ -320,8 +323,8 @@ fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
         "86401",
         "18446744073709551616",
     ] {
-        let payload = match std::panic::catch_unwind(|| {
-            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value)))
+        let payload = match panic::catch_unwind(|| {
+            bounded_consumer::cargo_command_timeout_from(Some(OsStr::new(value)))
         }) {
             Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
             Err(payload) => payload,
@@ -414,7 +417,7 @@ fn heavy_traversed_targets_generate_and_compile() {
     for module in HEAVY_TRAVERSED {
         if !importable(module) {
             assert!(
-                std::env::var(REQUIRE_HEAVY_ENV).is_err(),
+                env::var(REQUIRE_HEAVY_ENV).is_err(),
                 "{REQUIRE_HEAVY_ENV} is set but the Python `{module}` package is not importable; \
                  install the pinned heavy set (see scripts/compile-sweep.sh) before running this \
                  test"

@@ -1,8 +1,21 @@
 //! Deterministic operation correlation identity.
 
+use crate::analysis::{PrecisionIdentity, PrecisionPolicy};
+use crate::annotation::{
+    AnnotationFacts, AsyncCallableFact, LiteralUnionIdentityFact, OverloadIdentityFact,
+    TypedNumpyIdentityFact,
+};
+use crate::codegen::GenerationIdentity;
+use crate::enum_metadata::{EnumFamily, EnumStorage, EnumValue, EnumValueEntry, MetadataSupport};
 use crate::normalized::NormalizedGraph;
-use crate::{Config, Result};
+use crate::report::StableFnv1a64;
+use crate::resource::BudgetTracker;
+use crate::selection::{ReferencedTypes, Request};
+use crate::{Config, Result, analysis};
+use std::collections::BTreeMap;
 use std::hash::Hasher;
+use std::io;
+use std::io::Write;
 
 // Reuse the complete graph seed in analysis identities rather than treating the
 // module 64-bit fingerprint as source identity.
@@ -32,21 +45,21 @@ struct AnalysisSeed<'a, 'p> {
     generation: Seed<'a>,
     mode: &'static str,
     effective_features: Vec<&'static str>,
-    observations: &'a crate::annotation::AnnotationFacts,
+    observations: &'a AnnotationFacts,
     #[serde(skip_serializing_if = "Option::is_none")]
-    typed_numpy_observations: Option<Vec<crate::annotation::TypedNumpyIdentityFact>>,
+    typed_numpy_observations: Option<Vec<TypedNumpyIdentityFact>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    literal_union_observations: Option<Vec<crate::annotation::LiteralUnionIdentityFact>>,
+    literal_union_observations: Option<Vec<LiteralUnionIdentityFact>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    overload_observations: Option<Vec<crate::annotation::OverloadIdentityFact<'a>>>,
+    overload_observations: Option<Vec<OverloadIdentityFact<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    async_task_observations: Option<Vec<&'a crate::annotation::AsyncCallableFact>>,
+    async_task_observations: Option<Vec<&'a AsyncCallableFact>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enum_value_facts: Option<EnumValueIdentity<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    precision: Option<crate::analysis::PrecisionIdentity<'p>>,
+    precision: Option<PrecisionIdentity<'p>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    generation_options: Option<crate::codegen::GenerationIdentity>,
+    generation_options: Option<GenerationIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection: Option<SelectionIdentity>,
 }
@@ -62,10 +75,10 @@ struct EnumValueIdentity<'a> {
 #[derive(serde::Serialize)]
 struct EnumEntryIdentity<'a> {
     path: &'a str,
-    family: &'a crate::enum_metadata::EnumFamily,
-    storage: crate::enum_metadata::EnumStorage,
+    family: &'a EnumFamily,
+    storage: EnumStorage,
     members: Vec<EnumMemberIdentity<'a>>,
-    support: crate::enum_metadata::MetadataSupport,
+    support: MetadataSupport,
 }
 
 #[derive(serde::Serialize)]
@@ -86,19 +99,17 @@ impl<'a, 'p> AnalysisSeed<'a, 'p> {
     fn new(
         graph: &'a NormalizedGraph,
         config: &Config,
-        precision: Option<&'p crate::analysis::PrecisionPolicy>,
+        precision: Option<&'p PrecisionPolicy>,
         options: &crate::GenerationOptions,
         selection: Option<SelectionIdentity>,
-        enum_values: Option<
-            &'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        >,
+        enum_values: Option<&'a BTreeMap<String, EnumValueEntry>>,
     ) -> Self {
         let type_families = options.type_families();
         Self {
             algorithm: "pyo3_bindgen.operation",
             generation: Seed::new(graph, config),
             mode: "observed",
-            effective_features: crate::analysis::effective_features(),
+            effective_features: analysis::effective_features(),
             observations: graph.annotations(),
             typed_numpy_observations: type_families
                 .contains_key("numpy_dtype_rank")
@@ -113,7 +124,7 @@ impl<'a, 'p> AnalysisSeed<'a, 'p> {
                 .contains_key("async_tasks")
                 .then(|| graph.annotations().async_identity_facts()),
             enum_value_facts: enum_values_identity(options, enum_values),
-            precision: precision.map(crate::analysis::PrecisionPolicy::identity),
+            precision: precision.map(PrecisionPolicy::identity),
             generation_options: options.identity(),
             selection,
         }
@@ -122,7 +133,7 @@ impl<'a, 'p> AnalysisSeed<'a, 'p> {
 
 fn enum_values_identity<'a>(
     options: &crate::GenerationOptions,
-    entries: Option<&'a std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>>,
+    entries: Option<&'a BTreeMap<String, EnumValueEntry>>,
 ) -> Option<EnumValueIdentity<'a>> {
     if !options.flag_enum_values() && !options.open_enum_values() {
         return None;
@@ -131,12 +142,7 @@ fn enum_values_identity<'a>(
     let flag_enum_values = options.flag_enum_values().then(|| {
         entries
             .clone()
-            .filter(|entry| {
-                matches!(
-                    entry.family,
-                    crate::enum_metadata::EnumFamily::FlagBits { .. }
-                )
-            })
+            .filter(|entry| matches!(entry.family, EnumFamily::FlagBits { .. }))
             .map(enum_entry_identity)
             .collect()
     });
@@ -145,8 +151,7 @@ fn enum_values_identity<'a>(
             .filter(|entry| {
                 matches!(
                     entry.family,
-                    crate::enum_metadata::EnumFamily::OpenInteger
-                        | crate::enum_metadata::EnumFamily::OpenString
+                    EnumFamily::OpenInteger | EnumFamily::OpenString
                 )
             })
             .map(enum_entry_identity)
@@ -158,7 +163,7 @@ fn enum_values_identity<'a>(
     })
 }
 
-fn enum_entry_identity(entry: &crate::enum_metadata::EnumValueEntry) -> EnumEntryIdentity<'_> {
+fn enum_entry_identity(entry: &EnumValueEntry) -> EnumEntryIdentity<'_> {
     EnumEntryIdentity {
         path: &entry.path,
         family: &entry.family,
@@ -169,16 +174,14 @@ fn enum_entry_identity(entry: &crate::enum_metadata::EnumValueEntry) -> EnumEntr
             .map(|member| EnumMemberIdentity {
                 name: &member.name,
                 value: match &member.value {
-                    crate::enum_metadata::EnumValue::Integer {
+                    EnumValue::Integer {
                         negative,
                         magnitude,
                     } => EnumValueIdentityValue::Integer {
                         negative: *negative,
                         magnitude: *magnitude,
                     },
-                    crate::enum_metadata::EnumValue::String(value) => {
-                        EnumValueIdentityValue::String { value }
-                    }
+                    EnumValue::String(value) => EnumValueIdentityValue::String { value },
                 },
                 alias_of: member.alias_of.as_deref(),
             })
@@ -223,12 +226,10 @@ impl OperationId {
     pub(crate) fn for_graph_with_analysis(
         graph: &NormalizedGraph,
         config: &Config,
-        precision: Option<&crate::analysis::PrecisionPolicy>,
+        precision: Option<&PrecisionPolicy>,
         options: &crate::GenerationOptions,
-        budget: &crate::resource::BudgetTracker,
-        enum_values: Option<
-            &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        >,
+        budget: &BudgetTracker,
+        enum_values: Option<&BTreeMap<String, EnumValueEntry>>,
     ) -> Result<Self> {
         let seed = AnalysisSeed::new(graph, config, precision, options, None, enum_values);
         Ok(Self(format!("op:{}", hash_observations(&seed, budget)?)))
@@ -238,13 +239,11 @@ impl OperationId {
     pub(crate) fn for_graph_with_selection(
         graph: &NormalizedGraph,
         config: &Config,
-        precision: Option<&crate::analysis::PrecisionPolicy>,
+        precision: Option<&PrecisionPolicy>,
         options: &crate::GenerationOptions,
-        request: &crate::selection::Request,
-        budget: &crate::resource::BudgetTracker,
-        enum_values: Option<
-            &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        >,
+        request: &Request,
+        budget: &BudgetTracker,
+        enum_values: Option<&BTreeMap<String, EnumValueEntry>>,
     ) -> Result<Self> {
         let selection = selection_identity(request, budget)?;
         let seed = AnalysisSeed::new(
@@ -263,10 +262,7 @@ impl OperationId {
     }
 }
 
-fn selection_identity(
-    request: &crate::selection::Request,
-    budget: &crate::resource::BudgetTracker,
-) -> Result<SelectionIdentity> {
+fn selection_identity(request: &Request, budget: &BudgetTracker) -> Result<SelectionIdentity> {
     use crate::planning::Path;
     use crate::resource::ResourcePhase;
 
@@ -315,26 +311,23 @@ fn selection_identity(
     Ok(SelectionIdentity {
         roots,
         referenced_types: match request.referenced_types {
-            crate::selection::ReferencedTypes::Include => "include",
-            crate::selection::ReferencedTypes::Dynamic => "dynamic",
+            ReferencedTypes::Include => "include",
+            ReferencedTypes::Dynamic => "dynamic",
         },
     })
 }
 
 /// Stream the canonical seed without materializing annotation strings a second time.
-fn hash_observations(
-    value: &impl serde::Serialize,
-    budget: &crate::resource::BudgetTracker,
-) -> Result<String> {
+fn hash_observations(value: &impl serde::Serialize, budget: &BudgetTracker) -> Result<String> {
     use crate::resource::ResourcePhase;
     struct Sink<'a> {
-        hasher: crate::report::StableFnv1a64,
-        budget: &'a crate::resource::BudgetTracker,
+        hasher: StableFnv1a64,
+        budget: &'a BudgetTracker,
         since_checkpoint: usize,
         failure: Option<crate::PyBindgenError>,
     }
     impl Sink<'_> {
-        fn checkpoint(&mut self) -> std::io::Result<()> {
+        fn checkpoint(&mut self) -> io::Result<()> {
             let result = self
                 .budget
                 .checkpoint_wall(ResourcePhase::Normalization)
@@ -344,16 +337,14 @@ fn hash_observations(
                 });
             if let Err(error) = result {
                 self.failure = Some(error);
-                return Err(std::io::Error::other(
-                    "operation identity resource check failed",
-                ));
+                return Err(io::Error::other("operation identity resource check failed"));
             }
             self.since_checkpoint = 0;
             Ok(())
         }
     }
-    impl std::io::Write for Sink<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    impl Write for Sink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             for chunk in bytes.chunks(65_536) {
                 self.hasher.write(chunk);
                 self.since_checkpoint += chunk.len();
@@ -363,14 +354,14 @@ fn hash_observations(
             }
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
     budget.checkpoint_wall(ResourcePhase::Normalization)?;
     budget.checkpoint_peak_rss_delta(ResourcePhase::Normalization)?;
     let mut sink = Sink {
-        hasher: crate::report::StableFnv1a64::default(),
+        hasher: StableFnv1a64::default(),
         budget,
         since_checkpoint: 0,
         failure: None,
@@ -392,6 +383,15 @@ fn hash_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis;
+    use crate::analysis::PrecisionPolicy;
+    use crate::annotation::AnnotationFacts;
+    use crate::enum_metadata::{EnumMember, EnumValueEntry};
+    use crate::external_ir::ExternalIrState;
+    use crate::resource::BudgetTracker;
+    use crate::selection::{ReferencedTypes, Request};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
 
     // These independent DTOs mirror the wire projection and deliberately do not reuse the
     // production seed types, so selection-off parity cannot pass by merely omitting the
@@ -428,7 +428,7 @@ mod tests {
         generation: MirrorSeed<'a>,
         mode: &'static str,
         effective_features: Vec<&'static str>,
-        observations: &'a crate::annotation::AnnotationFacts,
+        observations: &'a AnnotationFacts,
         #[serde(skip_serializing_if = "Option::is_none")]
         precision: Option<HistoricalPrecisionIdentity<'p>>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -457,7 +457,7 @@ mod tests {
     }
 
     fn historical_precision(
-        precision: Option<&crate::analysis::PrecisionPolicy>,
+        precision: Option<&PrecisionPolicy>,
     ) -> Option<HistoricalPrecisionIdentity<'_>> {
         precision.map(|precision| HistoricalPrecisionIdentity {
             maximum: precision.maximum(),
@@ -483,14 +483,14 @@ mod tests {
     fn mirror_analysis_identity(
         graph: &NormalizedGraph,
         config: &Config,
-        precision: Option<&crate::analysis::PrecisionPolicy>,
+        precision: Option<&PrecisionPolicy>,
         options: &crate::GenerationOptions,
     ) -> String {
         let seed = MirrorAnalysisSeed {
             algorithm: "pyo3_bindgen.operation",
             generation: historical_seed(graph, config),
             mode: "observed",
-            effective_features: crate::analysis::effective_features(),
+            effective_features: analysis::effective_features(),
             observations: graph.annotations(),
             precision: historical_precision(precision),
             generation_options: historical_generation(options),
@@ -517,7 +517,7 @@ mod tests {
                 type_vars: Vec::new(),
             }],
         };
-        let finish = crate::external_ir::ExternalIrState::register(None, schema)
+        let finish = ExternalIrState::register(None, schema)
             .finish(&Config::default())
             .unwrap();
         let module = finish.modules.into_iter().next().unwrap();
@@ -534,26 +534,26 @@ mod tests {
 
     fn enum_entry(
         path: &str,
-        family: crate::enum_metadata::EnumFamily,
-        value: crate::enum_metadata::EnumValue,
-        storage: crate::enum_metadata::EnumStorage,
-    ) -> crate::enum_metadata::EnumValueEntry {
-        crate::enum_metadata::EnumValueEntry {
+        family: EnumFamily,
+        value: EnumValue,
+        storage: EnumStorage,
+    ) -> EnumValueEntry {
+        EnumValueEntry {
             path: path.to_owned(),
             family,
             storage,
-            members: vec![crate::enum_metadata::EnumMember {
+            members: vec![EnumMember {
                 name: "VALUE".to_owned(),
                 value,
                 alias_of: None,
             }],
-            support: crate::enum_metadata::MetadataSupport::Supported,
+            support: MetadataSupport::Supported,
         }
     }
 
     fn enum_identity(
         options: &crate::GenerationOptions,
-        entries: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
+        entries: &BTreeMap<String, EnumValueEntry>,
     ) -> String {
         let graph = historical_graph();
         OperationId::for_graph_with_analysis(
@@ -561,7 +561,7 @@ mod tests {
             &Config::default(),
             None,
             options,
-            &crate::resource::BudgetTracker::new(crate::GenerationBudget::default()),
+            &BudgetTracker::new(crate::GenerationBudget::default()),
             Some(entries),
         )
         .unwrap()
@@ -604,7 +604,7 @@ mod tests {
             [flag(flag_value), open("pkg.Open", open_value)]
                 .into_iter()
                 .map(|entry| (entry.path.clone(), entry))
-                .collect::<std::collections::BTreeMap<_, _>>()
+                .collect::<BTreeMap<_, _>>()
         };
 
         let flag_options = crate::GenerationOptions::new().with_flag_enum_values(true);
@@ -669,13 +669,13 @@ mod tests {
     #[test]
     fn streaming_identity_matches_canonical_json_across_chunk_boundaries() {
         let value = serde_json::json!({"unicode":"λ\n\"".repeat(100_000), "ordered":[3, 2, 1]});
-        let tracker = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+        let tracker = BudgetTracker::new(crate::GenerationBudget::default());
         assert_eq!(
             hash_observations(&value, &tracker).unwrap(),
             crate::stable_hash(serde_json::to_vec(&value).unwrap())
         );
-        let exhausted = crate::resource::BudgetTracker::new(crate::GenerationBudget {
-            max_wall_time: std::time::Duration::ZERO,
+        let exhausted = BudgetTracker::new(crate::GenerationBudget {
+            max_wall_time: Duration::ZERO,
             ..crate::GenerationBudget::default()
         });
         assert!(
@@ -685,15 +685,15 @@ mod tests {
 
     #[test]
     fn selection_identity_preserves_exact_canonical_roots_and_policy() {
-        let request = crate::selection::Request {
+        let request = Request {
             roots: vec![
                 "pkg.second".to_owned(),
                 "pkg.first".to_owned(),
                 "pkg.second".to_owned(),
             ],
-            referenced_types: crate::selection::ReferencedTypes::Dynamic,
+            referenced_types: ReferencedTypes::Dynamic,
         };
-        let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
         let identity = selection_identity(&request, &budget).unwrap();
         assert_eq!(
             serde_json::to_value(identity).unwrap(),
@@ -706,22 +706,22 @@ mod tests {
 
     #[test]
     fn selection_identity_rejects_empty_roots_before_hashing() {
-        let request = crate::selection::Request {
+        let request = Request {
             roots: Vec::new(),
-            referenced_types: crate::selection::ReferencedTypes::Include,
+            referenced_types: ReferencedTypes::Include,
         };
-        let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+        let budget = BudgetTracker::new(crate::GenerationBudget::default());
         let error = selection_identity(&request, &budget).unwrap_err();
         assert!(error.to_string().contains("NoRoots"), "{error}");
     }
 
     #[test]
     fn selection_identity_charges_input_root_cardinality() {
-        let request = crate::selection::Request {
+        let request = Request {
             roots: vec!["pkg.first".to_owned(), "pkg.first".to_owned()],
-            referenced_types: crate::selection::ReferencedTypes::Include,
+            referenced_types: ReferencedTypes::Include,
         };
-        let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget {
+        let budget = BudgetTracker::new(crate::GenerationBudget {
             max_model_nodes: 1,
             ..crate::GenerationBudget::default()
         });
@@ -737,11 +737,11 @@ mod tests {
 
     #[test]
     fn selection_identity_accepts_the_inclusive_root_budget() {
-        let request = crate::selection::Request {
+        let request = Request {
             roots: vec!["pkg.first".to_owned(), "pkg.second".to_owned()],
-            referenced_types: crate::selection::ReferencedTypes::Include,
+            referenced_types: ReferencedTypes::Include,
         };
-        let budget = crate::resource::BudgetTracker::new(crate::GenerationBudget {
+        let budget = BudgetTracker::new(crate::GenerationBudget {
             max_model_nodes: request.roots.len(),
             ..crate::GenerationBudget::default()
         });
@@ -750,20 +750,20 @@ mod tests {
 
     #[test]
     fn selection_identity_validates_invalid_roots_in_canonical_order() {
-        let make_request = |roots: &[&str]| crate::selection::Request {
+        let make_request = |roots: &[&str]| Request {
             roots: roots.iter().map(|root| (*root).to_owned()).collect(),
-            referenced_types: crate::selection::ReferencedTypes::Include,
+            referenced_types: ReferencedTypes::Include,
         };
         let budget = crate::GenerationBudget::default();
         let first = selection_identity(
             &make_request(&["pkg.valid", "pkg..invalid"]),
-            &crate::resource::BudgetTracker::new(budget),
+            &BudgetTracker::new(budget),
         )
         .unwrap_err()
         .to_string();
         let second = selection_identity(
             &make_request(&["pkg..invalid", "pkg.valid"]),
-            &crate::resource::BudgetTracker::new(budget),
+            &BudgetTracker::new(budget),
         )
         .unwrap_err()
         .to_string();
@@ -775,8 +775,8 @@ mod tests {
     fn selection_off_identity_matches_the_mirror_seed_for_all_opt_ins() {
         let graph = historical_graph();
         let config = Config::default();
-        let precision_zero = crate::analysis::PrecisionPolicy::new(0);
-        let precision_one = crate::analysis::PrecisionPolicy::new(1);
+        let precision_zero = PrecisionPolicy::new(0);
+        let precision_one = PrecisionPolicy::new(1);
         let policies = [
             ("none", None),
             ("zero", Some(&precision_zero)),
@@ -785,8 +785,7 @@ mod tests {
         for builders in [false, true] {
             let options = crate::GenerationOptions::new().with_call_builders(builders);
             for (precision_label, precision) in policies {
-                let budget =
-                    crate::resource::BudgetTracker::new(crate::GenerationBudget::default());
+                let budget = BudgetTracker::new(crate::GenerationBudget::default());
                 let actual = OperationId::for_graph_with_analysis(
                     &graph, &config, precision, &options, &budget, None,
                 )

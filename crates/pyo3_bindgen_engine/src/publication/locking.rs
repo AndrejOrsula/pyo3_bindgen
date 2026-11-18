@@ -1,11 +1,24 @@
 //! Platform lock keys, lock files, and cross-process locking mechanics.
 
 use super::identity::{ArtifactPath, artifact_identity_key};
+#[cfg(unix)]
+use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::fs::DirBuilder;
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, process};
 
 #[doc(hidden)]
 pub static LOCK_OWNER_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -75,7 +88,7 @@ impl Drop for ArtifactLock {
 
         // A child may inherit this guard across fork. Only its acquiring process
         // may unlock the shared open file description; child drop just closes it.
-        if self.owner_pid != std::process::id() {
+        if self.owner_pid != process::id() {
             return;
         }
         loop {
@@ -107,11 +120,11 @@ impl ArtifactLock {
     pub(super) fn acquire(identity: &Path, identity_key: &[u8]) -> Result<Self, String> {
         use std::io::{Seek, Write};
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let span = tracing::debug_span!("pyo3_bindgen.publication.artifact_lock");
         let _entered = span.enter();
         let path = artifact_lock_path_inner(identity_key)?;
-        let owner_pid = std::process::id();
+        let owner_pid = process::id();
         let owner = format!(
             "pid={}\ncreated_unix_ms={}\ntoken={}\nidentity={}\n",
             owner_pid,
@@ -188,7 +201,7 @@ fn artifact_lock_path_inner(identity_key: &[u8]) -> Result<PathBuf, String> {
             directory.display()
         )
     })?;
-    if std::fs::symlink_metadata(&directory)
+    if fs::symlink_metadata(&directory)
         .map_err(|err| {
             format!(
                 "Failed to inspect artifact lock directory {}: {err}",
@@ -223,7 +236,7 @@ fn artifact_lock_path_inner(identity_key: &[u8]) -> Result<PathBuf, String> {
 pub(super) fn create_artifact_lock_directory(directory: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    std::fs::DirBuilder::new()
+    DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(directory)
@@ -231,7 +244,7 @@ pub(super) fn create_artifact_lock_directory(directory: &Path) -> io::Result<()>
 
 #[cfg(not(unix))]
 fn create_artifact_lock_directory(directory: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(directory)
+    fs::create_dir_all(directory)
 }
 
 /// Test entry point for the lock-file path of one identity key.
@@ -252,11 +265,9 @@ pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
         libc::geteuid()
     };
     artifact_lock_directory_from(
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .as_deref()
-            .map(Path::new),
-        std::env::var_os("XDG_CACHE_HOME").as_deref().map(Path::new),
-        std::env::var_os("HOME").as_deref().map(Path::new),
+        env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new),
+        env::var_os("XDG_CACHE_HOME").as_deref().map(Path::new),
+        env::var_os("HOME").as_deref().map(Path::new),
         effective_uid,
     )
 }
@@ -295,7 +306,7 @@ const LOCK_ROOT_NAME: &str = "pyo3-bindgen";
 fn private_runtime_directory(directory: &Path, effective_uid: u32) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    std::fs::symlink_metadata(directory).is_ok_and(|metadata| {
+    fs::symlink_metadata(directory).is_ok_and(|metadata| {
         metadata.file_type().is_dir()
             && metadata.uid() == effective_uid
             && metadata.permissions().mode() & 0o7777 == 0o700
@@ -313,7 +324,7 @@ pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
 pub(super) fn secure_lock_directory(directory: &Path) -> Result<(), String> {
     if let Some(application) = directory
         .parent()
-        .filter(|parent| parent.file_name() == Some(std::ffi::OsStr::new(LOCK_ROOT_NAME)))
+        .filter(|parent| parent.file_name() == Some(OsStr::new(LOCK_ROOT_NAME)))
     {
         secure_private_directory(application)?;
     }
@@ -329,7 +340,7 @@ fn secure_private_directory(directory: &Path) -> Result<(), String> {
         // preconditions, and this libc binding matches the Unix ABI.
         libc::geteuid()
     };
-    let metadata = std::fs::symlink_metadata(directory).map_err(|err| {
+    let metadata = fs::symlink_metadata(directory).map_err(|err| {
         format!(
             "Failed to inspect artifact lock directory {}: {err}",
             directory.display()
@@ -354,14 +365,12 @@ fn secure_private_directory(directory: &Path) -> Result<(), String> {
         ));
     }
     if metadata.permissions().mode() & 0o077 != 0 {
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(
-            |err| {
-                format!(
-                    "Failed to secure artifact lock directory {}: {err}",
-                    directory.display()
-                )
-            },
-        )?;
+        fs::set_permissions(directory, Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "Failed to secure artifact lock directory {}: {err}",
+                directory.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -372,7 +381,7 @@ pub(super) fn secure_lock_directory(_directory: &Path) -> Result<(), String> {
 }
 
 pub(super) fn lock_owner_pid(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path)
+    fs::read_to_string(path)
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("pid="))?
@@ -493,7 +502,7 @@ pub(super) fn secure_lock_directory(directory: &Path) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let metadata = std::fs::symlink_metadata(directory).map_err(|err| {
+    let metadata = fs::symlink_metadata(directory).map_err(|err| {
         format!(
             "Failed to inspect artifact lock directory {}: {err}",
             directory.display()
@@ -513,7 +522,7 @@ pub(super) fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let file = std::fs::OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -546,7 +555,7 @@ pub(super) fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
     // disposition API, the name stays delete-pending until their last close. Bound
     // retries so real ACL failures and indefinitely retained handles cannot hang.
     for attempt in 0..32 {
-        let opened = std::fs::OpenOptions::new()
+        let opened = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
@@ -578,7 +587,7 @@ pub(super) fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
             Err(error) => return Err(error),
         }
         if attempt != 31 {
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
     Err(io::Error::other(

@@ -1,12 +1,22 @@
 use super::{FunctionImplementation, ImportModeView, Path, TraitMethod};
 use crate::annotation::{
-    AnnotationFacts, AnnotationObservation, DefinitionOwner, PropertyObservations,
-    PropertyTypeOrigin, UninspectedReason,
+    AnnotationFacts, AnnotationObservation, AsyncCallableFact, AsyncRole, CaptureMember,
+    DefinitionOwner, ParseFacts, PropertyAccessor, PropertyObservations, PropertyTypeOrigin,
+    RetainedAnnotationScope, UninspectedReason,
 };
 use crate::report::DomainDiagnostic;
-use crate::typing::Type;
-use crate::{Config, Result};
+use crate::resource::StructuralResources;
+use crate::schema::PropertyIr;
+use crate::typing::into_rs::LoweredType;
+use crate::typing::literal_union::FallbackReason;
+use crate::typing::{Type, into_rs, literal_union};
+use crate::utils::text;
+use crate::{Config, Result, live_operation, report, runtime_sentinels};
+use pyo3::ffi::{PyMemberDescr_Type, PyObject_TypeCheck, PyProperty_Type};
 use pyo3::prelude::*;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::{mem, result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct Property {
@@ -41,10 +51,10 @@ pub(crate) struct PropertyAnnotationPolicy {
     setter_typed_numpy_spelling: Option<String>,
     getter_literal_union_spelling: Option<String>,
     setter_literal_union_spelling: Option<String>,
-    getter_literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
-    setter_literal_union_fallback: Option<crate::typing::literal_union::FallbackReason>,
-    getter_scope: Option<crate::annotation::RetainedAnnotationScope>,
-    setter_scope: Option<crate::annotation::RetainedAnnotationScope>,
+    getter_literal_union_fallback: Option<FallbackReason>,
+    setter_literal_union_fallback: Option<FallbackReason>,
+    getter_scope: Option<RetainedAnnotationScope>,
+    setter_scope: Option<RetainedAnnotationScope>,
     getter_owner: Option<Path>,
     setter_owner: Option<Path>,
 }
@@ -52,7 +62,7 @@ pub(crate) struct PropertyAnnotationPolicy {
 #[derive(Clone, Copy)]
 struct LiteralUnionObservation<'a> {
     spelling: Option<&'a str>,
-    fallback: Option<crate::typing::literal_union::FallbackReason>,
+    fallback: Option<FallbackReason>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,31 +92,25 @@ impl PropertyAnnotationPolicy {
         Self {
             async_getter_handle: false,
             getter_declared: explicit_none
-                && facts.property_annotation_is_declared(
-                    path,
-                    crate::annotation::PropertyAccessor::Getter,
-                ),
+                && facts.property_annotation_is_declared(path, PropertyAccessor::Getter),
             setter_declared: explicit_none
-                && facts.property_annotation_is_declared(
-                    path,
-                    crate::annotation::PropertyAccessor::Setter,
-                ),
+                && facts.property_annotation_is_declared(path, PropertyAccessor::Setter),
             getter_typed_numpy_spelling: facts
-                .typed_numpy_property_spelling(path, crate::annotation::PropertyAccessor::Getter)
+                .typed_numpy_property_spelling(path, PropertyAccessor::Getter)
                 .map(str::to_owned),
             setter_typed_numpy_spelling: facts
-                .typed_numpy_property_spelling(path, crate::annotation::PropertyAccessor::Setter)
+                .typed_numpy_property_spelling(path, PropertyAccessor::Setter)
                 .map(str::to_owned),
             getter_literal_union_spelling: facts
-                .literal_union_property_spelling(path, crate::annotation::PropertyAccessor::Getter)
+                .literal_union_property_spelling(path, PropertyAccessor::Getter)
                 .map(str::to_owned),
             setter_literal_union_spelling: facts
-                .literal_union_property_spelling(path, crate::annotation::PropertyAccessor::Setter)
+                .literal_union_property_spelling(path, PropertyAccessor::Setter)
                 .map(str::to_owned),
             getter_literal_union_fallback: facts
-                .literal_union_property_fallback(path, crate::annotation::PropertyAccessor::Getter),
+                .literal_union_property_fallback(path, PropertyAccessor::Getter),
             setter_literal_union_fallback: facts
-                .literal_union_property_fallback(path, crate::annotation::PropertyAccessor::Setter),
+                .literal_union_property_fallback(path, PropertyAccessor::Setter),
             getter_scope: None,
             setter_scope: None,
             getter_owner: None,
@@ -122,16 +126,16 @@ impl PropertyAnnotationPolicy {
     ) -> Self {
         if let Some(facts) = facts {
             self.getter_scope = facts
-                .property_annotation_scope(path, crate::annotation::PropertyAccessor::Getter)
+                .property_annotation_scope(path, PropertyAccessor::Getter)
                 .cloned();
             self.setter_scope = facts
-                .property_annotation_scope(path, crate::annotation::PropertyAccessor::Setter)
+                .property_annotation_scope(path, PropertyAccessor::Setter)
                 .cloned();
             self.getter_owner = facts
-                .property_annotation_owner(path, crate::annotation::PropertyAccessor::Getter)
+                .property_annotation_owner(path, PropertyAccessor::Getter)
                 .and_then(|owner| facts.verified_nested_annotation_owner(owner));
             self.setter_owner = facts
-                .property_annotation_owner(path, crate::annotation::PropertyAccessor::Setter)
+                .property_annotation_owner(path, PropertyAccessor::Setter)
                 .and_then(|owner| facts.verified_nested_annotation_owner(owner));
             let declaration_scope = facts.class_field_module(path).cloned();
             if let Some(observations) = facts.get_property(path) {
@@ -162,8 +166,8 @@ fn lower_property_literal_union(
     local_types: &super::LocalTypes,
     borrowed: bool,
     declared: bool,
-) -> crate::typing::into_rs::LoweredType {
-    match crate::typing::literal_union::parse_static(spelling) {
+) -> LoweredType {
+    match literal_union::parse_static(spelling) {
         Ok(plan) if plan.uses_helper() => {
             let ident = local_types
                 .literal_union_helper(plan.clone())
@@ -212,8 +216,8 @@ impl Property {
         &self,
         bound_member: &Path,
         facts: &AnnotationFacts,
-        class_modules: &std::collections::BTreeMap<Path, Option<Path>>,
-    ) -> std::result::Result<Option<Path>, &'static str> {
+        class_modules: &BTreeMap<Path, Option<Path>>,
+    ) -> result::Result<Option<Path>, &'static str> {
         const UNPROVEN_SCOPE: &str = "property annotation scope is unproven";
         const DISTINCT_SCOPES: &str = "property accessors require distinct annotation scopes";
 
@@ -271,10 +275,10 @@ impl Property {
         }
     }
 
-    pub(crate) fn resource_shape(&self) -> crate::resource::StructuralResources {
+    pub(crate) fn resource_shape(&self) -> StructuralResources {
         let (getter_nodes, getter_depth) = self.annotation.resource_shape();
         let (setter_nodes, setter_depth) = self.setter_annotation.resource_shape();
-        crate::resource::StructuralResources {
+        StructuralResources {
             definitions: 1,
             recursion_depth: getter_depth.max(setter_depth),
             model_nodes: 1 + getter_nodes + setter_nodes,
@@ -298,10 +302,7 @@ impl Property {
         // `PyProperty_Type` as a valid canonical type object for this check. The
         // C-level check also avoids Python-level instance checks on this input.
         unsafe {
-            pyo3::ffi::PyObject_TypeCheck(
-                property.as_ptr(),
-                std::ptr::addr_of_mut!(pyo3::ffi::PyProperty_Type),
-            ) != 0
+            PyObject_TypeCheck(property.as_ptr(), std::ptr::addr_of_mut!(PyProperty_Type)) != 0
         }
     }
 
@@ -441,7 +442,7 @@ impl Property {
                 docstring.clone_from(&setter_docstring);
             }
             PropertyOwner::Class => {
-                let inspect = crate::runtime_sentinels::inspect_module(py)?;
+                let inspect = runtime_sentinels::inspect_module(py)?;
                 let is_python_property = Self::is_python_property_object(property);
 
                 if is_python_property {
@@ -456,7 +457,7 @@ impl Property {
                         );
                         facts.record_property_annotation_scope(
                             name.to_py(),
-                            crate::annotation::PropertyAccessor::Getter,
+                            PropertyAccessor::Getter,
                             signature_chain
                                 .as_deref()
                                 .and_then(super::Function::signature_annotation_scope),
@@ -528,16 +529,14 @@ impl Property {
                                                     |(module, _)| module.to_owned(),
                                                 ),
                                         };
-                                        facts.record_async_callable(
-                                            crate::annotation::AsyncCallableFact {
-                                                source_path,
-                                                source_module,
-                                                role: crate::annotation::AsyncRole::Getter,
-                                                awaited_type,
-                                                observation,
-                                                source_spelling: spelling,
-                                            },
-                                        );
+                                        facts.record_async_callable(AsyncCallableFact {
+                                            source_path,
+                                            source_module,
+                                            role: AsyncRole::Getter,
+                                            awaited_type,
+                                            observation,
+                                            source_spelling: spelling,
+                                        });
                                     }
                                     observations.getter = AnnotationObservation::Uninspected(
                                         UninspectedReason::AsyncResult,
@@ -606,11 +605,11 @@ impl Property {
                                 }
                             };
                         }
-                        crate::live_operation::observe_capture_callable(
+                        live_operation::observe_capture_callable(
                             &getter,
                             &name,
                             DefinitionOwner::ClassMember,
-                            crate::annotation::CaptureMember::Getter,
+                            CaptureMember::Getter,
                             facts,
                         )?;
                     } else {
@@ -651,7 +650,7 @@ impl Property {
                             setter_annotation = Type::Unknown;
                             observations.setter =
                                 AnnotationObservation::Uninspected(UninspectedReason::AsyncSetter);
-                            crate::report::warn(
+                            report::warn(
                                 diagnostics,
                                 "async_property_setter_skipped",
                                 name.to_py(),
@@ -681,7 +680,7 @@ impl Property {
                                         );
                                     facts.record_property_annotation_scope(
                                         name.to_py(),
-                                        crate::annotation::PropertyAccessor::Setter,
+                                        PropertyAccessor::Setter,
                                         signature_chain
                                             .as_deref()
                                             .and_then(super::Function::signature_annotation_scope),
@@ -764,11 +763,11 @@ impl Property {
                                 setter_docstring.clone_from(&docstring);
                             }
                         }
-                        crate::live_operation::observe_capture_callable(
+                        live_operation::observe_capture_callable(
                             &setter,
                             &name,
                             DefinitionOwner::ClassMember,
-                            crate::annotation::CaptureMember::Setter,
+                            CaptureMember::Setter,
                             facts,
                         )?;
                     }
@@ -815,7 +814,7 @@ impl Property {
     /// `inspect.signature()`, no `fget`/`fset` probing.
     pub(crate) fn from_ir(
         _cfg: &Config,
-        ir: &crate::schema::PropertyIr,
+        ir: &PropertyIr,
         owner: PropertyOwner,
         owner_path: &Path,
         local_annotation_types: &super::IrAnnotationTypes,
@@ -823,8 +822,8 @@ impl Property {
     ) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let is_mutable = !ir.readonly;
-        let mut getter_parse_facts = crate::annotation::ParseFacts::default();
-        let mut setter_parse_facts = crate::annotation::ParseFacts::default();
+        let mut getter_parse_facts = ParseFacts::default();
+        let mut setter_parse_facts = ParseFacts::default();
         let annotation = super::Function::parse_ir_annotation_with_facts(
             &ir.py_type,
             local_annotation_types,
@@ -883,11 +882,11 @@ impl Property {
             owner_path.concat(&property.name)
         };
         if let Some(mut async_fact) = facts
-            .get_async_callable(&qualified.to_py(), crate::annotation::AsyncRole::Getter)
+            .get_async_callable(&qualified.to_py(), AsyncRole::Getter)
             .cloned()
         {
             if let Some(spelling) = async_fact.source_spelling.as_deref() {
-                let mut parse_facts = crate::annotation::ParseFacts::default();
+                let mut parse_facts = ParseFacts::default();
                 let awaited_type = super::Function::parse_ir_annotation_with_facts(
                     spelling,
                     local_annotation_types,
@@ -954,8 +953,7 @@ impl Property {
             setter_owner,
         } = annotations;
         let emitted_owner = self.name.parent().unwrap_or_default();
-        let accessor_types = |scope: Option<crate::annotation::RetainedAnnotationScope>,
-                              owner: Option<Path>| {
+        let accessor_types = |scope: Option<RetainedAnnotationScope>, owner: Option<Path>| {
             scope.map(|scope| {
                 let own_declaration = owner.as_ref() == Some(&emitted_owner)
                     && scope
@@ -1130,7 +1128,7 @@ impl Property {
         // Documentation
         if cfg.generate_docs {
             if let Some(mut docstring) = self.docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
+                text::format_docstring(&mut docstring);
                 impl_fn.extend(quote::quote! {
                     #[doc = #docstring]
                 });
@@ -1205,7 +1203,7 @@ impl Property {
         } else {
             annotation.into_rs_owned_observed(local_types)
         };
-        let signature = std::rc::Rc::new(Signature {
+        let signature = Rc::new(Signature {
             call_builder: None,
             member: self.name.clone(),
             kind: MemberKind::Getter,
@@ -1307,7 +1305,7 @@ impl Property {
                     // Move the (already-emitted) docstring into the trait, then append
                     // the default-bodied method. The newtype gets an inherent forwarder
                     // to it (a no-argument getter), so the name resolves unambiguously.
-                    trait_fn.extend(std::mem::take(&mut impl_fn));
+                    trait_fn.extend(mem::take(&mut impl_fn));
                     trait_fn.extend(method);
                     forwarders.push(super::Forwarder {
                         ident: function_ident.clone(),
@@ -1362,7 +1360,7 @@ impl Property {
         // Documentation
         if cfg.generate_docs {
             if let Some(mut docstring) = self.setter_docstring.clone() {
-                crate::utils::text::format_docstring(&mut docstring);
+                text::format_docstring(&mut docstring);
                 impl_fn.extend(quote::quote! {
                     #[doc = #docstring]
                 });
@@ -1439,7 +1437,7 @@ impl Property {
             &syn::Ident::new("p_value", proc_macro2::Span::call_site()),
             false,
         );
-        let signature = std::rc::Rc::new(Signature {
+        let signature = Rc::new(Signature {
             call_builder: None,
             member: self.name.clone(),
             kind: MemberKind::Setter,
@@ -1496,7 +1494,7 @@ impl Property {
                     }
                 };
                 if uses_dedup_model {
-                    trait_fn.extend(std::mem::take(&mut impl_fn));
+                    trait_fn.extend(mem::take(&mut impl_fn));
                     trait_fn.extend(method);
                     forwarders.push(super::Forwarder {
                         ident: function_ident,
@@ -1542,7 +1540,7 @@ fn class_declaration_scope(
     property_name: &Path,
     observations: &PropertyObservations,
     facts: &AnnotationFacts,
-    class_modules: &std::collections::BTreeMap<Path, Option<Path>>,
+    class_modules: &BTreeMap<Path, Option<Path>>,
 ) -> Option<Path> {
     let source_member = Path::from_py(&observations.source_member);
     [bound_member, property_name, &source_member]
@@ -1603,9 +1601,7 @@ fn type_requires_annotation_scope(ty: &Type) -> bool {
         Type::PyTuple(inner_types) => {
             if inner_types.len() < 2
                 || (inner_types.len() == 2 && inner_types.last() == Some(&Type::PyEllipsis))
-                || inner_types
-                    .iter()
-                    .any(crate::typing::into_rs::is_unpacked_tuple_segment)
+                || inner_types.iter().any(into_rs::is_unpacked_tuple_segment)
             {
                 false
             } else {
@@ -1683,10 +1679,7 @@ fn guaranteed_dynamic_mapping(ty: &Type) -> bool {
                 || (inner_types.len() == 2 && inner_types.last() == Some(&Type::PyEllipsis))
             {
                 false
-            } else if inner_types
-                .iter()
-                .any(crate::typing::into_rs::is_unpacked_tuple_segment)
-            {
+            } else if inner_types.iter().any(into_rs::is_unpacked_tuple_segment) {
                 true
             } else {
                 inner_types.iter().any(guaranteed_dynamic_mapping)
@@ -1732,10 +1725,7 @@ fn is_writable_slot_descriptor(py: Python<'_>, value: &Bound<'_, PyAny>) -> bool
     // SAFETY: `value` is a live PyO3 `Bound` object, and CPython exposes
     // `PyMemberDescr_Type` as a valid canonical type object for this check.
     if unsafe {
-        pyo3::ffi::PyObject_TypeCheck(
-            value.as_ptr(),
-            std::ptr::addr_of_mut!(pyo3::ffi::PyMemberDescr_Type),
-        ) == 0
+        PyObject_TypeCheck(value.as_ptr(), std::ptr::addr_of_mut!(PyMemberDescr_Type)) == 0
     } {
         return false;
     }
@@ -1803,9 +1793,11 @@ fn mangle_slot_name(slot_name: &str, owner_name: &str) -> String {
 mod selection_annotation_scope_tests {
     use super::*;
     use crate::annotation::{AnnotationForm, AnnotationOutcome, ClassFieldObservation, ParseFacts};
+    use std::collections::BTreeMap;
+    use std::iter;
 
-    fn class_modules() -> std::collections::BTreeMap<Path, Option<Path>> {
-        std::iter::once((Path::from_py("pkg.a.A"), Some(Path::from_py("pkg.a")))).collect()
+    fn class_modules() -> BTreeMap<Path, Option<Path>> {
+        iter::once((Path::from_py("pkg.a.A"), Some(Path::from_py("pkg.a")))).collect()
     }
 
     fn property(getter: Type, setter: Type, has_getter: bool, is_mutable: bool) -> Property {
@@ -1951,7 +1943,7 @@ mod selection_annotation_scope_tests {
             property.selection_annotation_scope(
                 &Path::from_py("pkg.B.value"),
                 &facts,
-                &std::collections::BTreeMap::new(),
+                &BTreeMap::new(),
             ),
             Err("property annotation scope is unproven")
         );

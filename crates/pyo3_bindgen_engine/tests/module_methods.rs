@@ -1,3 +1,6 @@
+use std::process::Command;
+use std::{env, fs};
+
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 #[path = "../test_support/generated_text.rs"]
@@ -173,11 +176,11 @@ fn generated_module_bound_methods_compile_and_run() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-bound-method-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             indoc::indoc! { r#"
@@ -196,7 +199,7 @@ fn generated_module_bound_methods_compile_and_run() {
         ),
     )
     .expect("runtime consumer manifest should be written");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             "{generated_code}
@@ -227,8 +230,7 @@ mod tests {{
     )
     .expect("runtime consumer generated source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["test", "--quiet", "--offline"])
         .current_dir(&crate_dir)
@@ -297,11 +299,11 @@ fn partial_callables_use_annotation_source_globals() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-partial-annotations-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             indoc::indoc! { r#"
@@ -320,7 +322,7 @@ fn partial_callables_use_annotation_source_globals() {
         ),
     )
     .expect("runtime consumer manifest should be written");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -356,8 +358,7 @@ mod tests {{
     )
     .expect("runtime consumer generated source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["test", "--quiet", "--offline"])
         .current_dir(&crate_dir)
@@ -628,11 +629,11 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-async-signatureless-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             indoc::indoc! { r#"
@@ -651,7 +652,7 @@ fn async_handles_and_signatureless_method_kinds_compile_and_run() {
         ),
     )
     .expect("runtime consumer manifest should be written");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -995,8 +996,7 @@ mod tests {{
     )
     .expect("runtime consumer generated source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["test", "--quiet", "--offline"])
         .current_dir(&crate_dir)
@@ -1159,11 +1159,11 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         bounded_consumer::OwnedTempDir::allocate("module-methods-postponed-shadow-runtime")
             .expect("runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             indoc::indoc! { r#"
@@ -1182,7 +1182,7 @@ fn postponed_builtin_shadow_annotations_compile_and_run() {
         ),
     )
     .expect("runtime consumer manifest should be written");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -1302,8 +1302,7 @@ mod tests {{
     )
     .expect("runtime consumer generated source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["test", "--quiet", "--offline"])
         .current_dir(&crate_dir)

@@ -4,8 +4,8 @@ use pyo3_bindgen_engine::{
     Codegen, Config, ExternalIrMetadata, GenerationOptions, MetadataFamily, MetadataStatus,
 };
 use quote::ToTokens;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -1008,7 +1008,7 @@ fn run_compile_consumer(generated: &str, edition: &str) {
     )
     .expect("write parity consumer source");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["check", "--offline", "--quiet"])
         .current_dir(&root)
@@ -1076,7 +1076,7 @@ mod tests {{
     );
     fs::write(root.join("src/lib.rs"), consumer_source).expect("write inherited consumer source");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(&root)
@@ -1190,7 +1190,7 @@ mod tests {{
     );
     fs::write(root.join("src/lib.rs"), consumer_source).expect("write method-role consumer source");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(&root)
@@ -1271,7 +1271,7 @@ mod tests {{
     )
     .expect("write selected consumer source");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(&root)
@@ -1432,7 +1432,7 @@ mod tests {{
     )
     .expect("write runtime consumer");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(root)

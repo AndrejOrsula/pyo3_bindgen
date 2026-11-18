@@ -5,6 +5,9 @@ use super::{
     IrSchemaAnnotations, KnownDiagnosticCode, LossReason, MethodKindIr, Module, ParseCause,
     Position, Projector, Result, SchemaIr, Type, async_position, overload_annotation_nodes,
 };
+use crate::annotation::AsyncCallableFact;
+use crate::live_enum_values::{EnumClassShape, LiveEnumValuesResult};
+use crate::{annotation, async_metadata, schema_validation};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
@@ -19,13 +22,13 @@ impl Projector<'_> {
         {
             let budget = self.budget;
             let mut resolver =
-                crate::schema_validation::SchemaPathResolver::new(&schema.modules, cfg, budget)?;
+                schema_validation::SchemaPathResolver::new(&schema.modules, cfg, budget)?;
             let mut pending = schema.modules.iter().collect::<Vec<_>>();
             while let Some(module) = pending.pop() {
                 self.tick()?;
                 // Missing edges may be omitted; malformed paths and duplicate prelude
                 // entries must not disappear before the final validator sees them.
-                crate::schema_validation::validate_capture_edges(module)?;
+                schema_validation::validate_capture_edges(module)?;
                 for import in &module.imports {
                     self.tick()?;
                     if !resolver.resolves(&import.origin)? {
@@ -59,7 +62,7 @@ impl Projector<'_> {
         {
             let budget = self.budget;
             let mut resolver =
-                crate::schema_validation::SchemaPathResolver::new(&schema.modules, cfg, budget)?;
+                schema_validation::SchemaPathResolver::new(&schema.modules, cfg, budget)?;
             let mut pending = schema.modules.iter().collect::<Vec<_>>();
             while let Some(module) = pending.pop() {
                 self.tick()?;
@@ -144,12 +147,9 @@ impl Projector<'_> {
         Ok(())
     }
 
-    fn async_annotation(
-        &mut self,
-        fact: &crate::annotation::AsyncCallableFact,
-    ) -> Result<AsyncAnnotationResult> {
+    fn async_annotation(&mut self, fact: &AsyncCallableFact) -> Result<AsyncAnnotationResult> {
         let safe = |annotation: String| {
-            (annotation.len() <= crate::async_metadata::MAX_ANNOTATION_BYTES).then_some(annotation)
+            (annotation.len() <= async_metadata::MAX_ANNOTATION_BYTES).then_some(annotation)
         };
         let (outcome, parse_facts) = match &fact.observation {
             AnnotationObservation::Absent => {
@@ -254,9 +254,7 @@ impl Projector<'_> {
         Ok(false)
     }
 
-    pub(super) fn project_async_callables(
-        &mut self,
-    ) -> Result<Vec<crate::async_metadata::AsyncCallable>> {
+    pub(super) fn project_async_callables(&mut self) -> Result<Vec<async_metadata::AsyncCallable>> {
         use crate::async_metadata::{AsyncCallable, AsyncRole as MetadataRole};
 
         if !self.facts.async_normalization() {
@@ -273,8 +271,8 @@ impl Projector<'_> {
                 }
             };
             let metadata_role = match source_role {
-                crate::annotation::AsyncRole::Callable => MetadataRole::Callable,
-                crate::annotation::AsyncRole::Getter => MetadataRole::Getter,
+                annotation::AsyncRole::Callable => MetadataRole::Callable,
+                annotation::AsyncRole::Getter => MetadataRole::Getter,
             };
             let metadata_position = async_position(*source_role);
             let metadata_site = (fact.source_path.clone(), metadata_role);
@@ -302,7 +300,7 @@ impl Projector<'_> {
                 });
             for path in bound_paths {
                 self.tick()?;
-                if path.len() > crate::async_metadata::MAX_PATH_BYTES {
+                if path.len() > async_metadata::MAX_PATH_BYTES {
                     self.loss(
                         &fact.source_path,
                         metadata_position.clone(),
@@ -376,7 +374,7 @@ impl Projector<'_> {
     pub(super) fn record_emitted_async_site(
         &mut self,
         path: String,
-        role: crate::annotation::AsyncRole,
+        role: annotation::AsyncRole,
     ) -> Result<()> {
         if !self.facts.async_normalization() {
             return Ok(());
@@ -393,8 +391,8 @@ impl Projector<'_> {
             return Ok(());
         };
         let metadata_role = match role {
-            crate::annotation::AsyncRole::Callable => crate::async_metadata::AsyncRole::Callable,
-            crate::annotation::AsyncRole::Getter => crate::async_metadata::AsyncRole::Getter,
+            annotation::AsyncRole::Callable => async_metadata::AsyncRole::Callable,
+            annotation::AsyncRole::Getter => async_metadata::AsyncRole::Getter,
         };
         let metadata_site = (path.clone(), metadata_role);
         if !self
@@ -424,16 +422,14 @@ impl Projector<'_> {
         for (path, observation) in self.enum_value_observations {
             self.tick()?;
             let reason = match observation {
-                crate::live_enum_values::LiveEnumValuesResult::Recognized { .. } => continue,
-                crate::live_enum_values::LiveEnumValuesResult::Unsupported {
-                    shape: crate::live_enum_values::EnumClassShape::Flag(_),
+                LiveEnumValuesResult::Recognized { .. } => continue,
+                LiveEnumValuesResult::Unsupported {
+                    shape: EnumClassShape::Flag(_),
                     ..
                 } => LossReason::FlagEnum,
-                crate::live_enum_values::LiveEnumValuesResult::Unsupported { .. }
-                | crate::live_enum_values::LiveEnumValuesResult::Unreadable
-                | crate::live_enum_values::LiveEnumValuesResult::OverLimit { .. } => {
-                    LossReason::MissingObservation
-                }
+                LiveEnumValuesResult::Unsupported { .. }
+                | LiveEnumValuesResult::Unreadable
+                | LiveEnumValuesResult::OverLimit { .. } => LossReason::MissingObservation,
             };
             self.loss(path, Position::Definition, reason)?;
         }

@@ -10,6 +10,7 @@ use super::{
     SourceDependency, SourceInventory, SourceProjection, SourceSelection, SourceSelectionError,
 };
 use crate::Config;
+use crate::planning::Ident;
 use crate::syntax::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -363,7 +364,7 @@ fn required_shadow_edges_metered(
                 if !trait_member(ancestor_declaration.kind) {
                     continue;
                 }
-                let lookup = class_path.concat(&Path::from(crate::planning::Ident::from_py(name)));
+                let lookup = class_path.concat(&Path::from(Ident::from_py(name)));
                 let Some(winner) = declarations.get(&lookup) else {
                     continue;
                 };

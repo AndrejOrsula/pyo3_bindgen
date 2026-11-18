@@ -5,7 +5,9 @@ use crate::ExitClass;
 use clap::error::ErrorKind;
 use clap::{Parser, ValueEnum};
 use std::ffi::OsString;
+use std::io;
 use std::io::Write;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,10 +70,7 @@ where
         Err(class) => return class,
     };
     if args.probe {
-        return super::probe::run_child(
-            &args.modules,
-            std::time::Duration::from_secs(args.timeout_seconds),
-        );
+        return super::probe::run_child(&args.modules, Duration::from_secs(args.timeout_seconds));
     }
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.doctor",
@@ -99,7 +98,7 @@ where
             diagnostic.guidance
         );
     }
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = io::stdout().lock();
     if let Err(error) = stdout
         .write_all(output.as_bytes())
         .and_then(|()| stdout.flush())

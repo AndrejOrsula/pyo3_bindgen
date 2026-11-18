@@ -2,10 +2,18 @@
 #[path = "support/owned_temp.rs"]
 mod owned_temp;
 
+use assert_cmd::assert::Assert;
 use assert_cmd::cargo::cargo_bin_cmd;
 use owned_temp::TempDir;
+use pyo3_bindgen::environment;
 use serde_json::Value;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::io;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn command(directory: &TempDir) -> assert_cmd::Command {
@@ -26,7 +34,7 @@ fn command(directory: &TempDir) -> assert_cmd::Command {
     command
 }
 
-fn json(result: &assert_cmd::assert::Assert) -> Value {
+fn json(result: &Assert) -> Value {
     let output = result.get_output();
     assert_eq!(output.stdout.last(), Some(&b'\n'));
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -318,10 +326,7 @@ fn timeout_reaps_the_direct_probe_and_removes_captures() {
         // SAFETY: The direct probe wrote its own PID to this test's private marker. `kill` does
         // not dereference pointers, and signal zero only checks whether that PID still exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
     captures_removed(&directory);
 }
@@ -472,7 +477,7 @@ fn private_probe_mode_without_its_parent_still_stops_at_the_deadline() {
 #[test]
 fn feature_requirements_use_effective_engine_features() {
     let directory = TempDir::create("doctor_features");
-    let info = pyo3_bindgen::environment::build_info();
+    let info = environment::build_info();
     for feature in ["numpy", "num-complex"] {
         let enabled = info.effective_features().contains(&feature);
         let result = command(&directory)
@@ -569,10 +574,7 @@ fn non_unicode_environment_and_probe_bytes_are_explicitly_lossy() {
     )
     .unwrap();
     let result = command(&directory)
-        .env(
-            "VIRTUAL_ENV",
-            std::ffi::OsString::from_vec(b"virtual-\xff".to_vec()),
-        )
+        .env("VIRTUAL_ENV", OsString::from_vec(b"virtual-\xff".to_vec()))
         .args(["--json", "--module-name", "doctor_bytes"])
         .assert()
         .success();
@@ -687,7 +689,7 @@ fn doctor_telemetry_has_no_generation_or_publication_operation() {
 #[test]
 fn stdout_delivery_failure_uses_partial_output_exit_and_completion_event() {
     let directory = TempDir::create("doctor_output_failure");
-    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
         .current_dir(directory.path())
         .args(["doctor", "--json"])
         .env("RUST_LOG", "info")

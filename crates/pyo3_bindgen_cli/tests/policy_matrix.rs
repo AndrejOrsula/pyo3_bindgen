@@ -1,9 +1,9 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, fs, iter, process};
 
 const MATRIX: &str = include_str!("../../../docs/CONFIG_CLI_POLICY_MATRIX.md");
 const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
@@ -58,9 +58,9 @@ impl PolicyTempDir {
     fn new() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "pyo3_bindgen_policy_matrix_{}_{}",
-            std::process::id(),
+            process::id(),
             id
         ));
         fs::create_dir_all(&path).expect("policy test temporary directory should be writable");
@@ -172,7 +172,10 @@ fn config_fields_and_defaults() -> BTreeMap<String, String> {
             default_marker = Some("true".to_owned());
         } else if trimmed.starts_with("#[builder(default = false)]") {
             default_marker = Some("false".to_owned());
-        } else if trimmed.starts_with("#[builder(default)]") {
+        } else if trimmed.starts_with("#[builder(default)]")
+            // An explicit `Vec::new()` keeps the builder's expansion free of absolute paths.
+            || trimmed.starts_with("#[builder(default = Vec::new())]")
+        {
             default_marker = Some("empty".to_owned());
         } else if trimmed.starts_with("#[builder(default =") {
             default_marker = Some("custom".to_owned());
@@ -814,7 +817,7 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     let internal_rows = rows_by_kind(&rows, "workspace-internal");
     assert_eq!(
         internal_rows.keys().cloned().collect::<BTreeSet<_>>(),
-        std::iter::once("feature:__internal-test-hooks")
+        iter::once("feature:__internal-test-hooks")
             .map(str::to_owned)
             .collect(),
         "every workspace-internal control needs exactly one matrix row"

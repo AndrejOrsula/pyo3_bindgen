@@ -3,6 +3,9 @@
 use super::ReferencedTypes;
 use crate::emission::EmittedBindings;
 use crate::{Codegen, Config, GenerationOptions};
+use pyo3::ffi::Py_IsInitialized;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 
 pub(super) fn assert_manifest_artifact(emitted: &EmittedBindings) {
     use sha2::{Digest, Sha256};
@@ -20,10 +23,10 @@ pub(super) fn assert_manifest_artifact(emitted: &EmittedBindings) {
         .causes
         .iter()
         .map(|cause| ((cause.symbol.as_str(), cause.extent.as_str()), cause))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect::<BTreeMap<_, _>>();
     for cause in &manifest.selection.causes {
         let mut current = cause;
-        let mut visited = std::collections::BTreeSet::new();
+        let mut visited = BTreeSet::new();
         while let Some(from) = current.from.as_deref() {
             assert!(
                 visited.insert((current.symbol.as_str(), current.extent.as_str())),
@@ -361,7 +364,7 @@ fn selected_builder_collisions_compile_and_run_in_both_editions() {
             "[package]\nname = \"semantic_builder_names\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"={}\", features = [\"auto-initialize\"] }}\n",
             env!("PYO3_BINDGEN_PYO3_VERSION"),
         )).unwrap();
-        let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())
@@ -725,9 +728,9 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
     use std::process::Command;
 
     const CHILD: &str = "PYO3_BINDGEN_SEMANTIC_IR_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if env::var_os(CHILD).is_none() {
         let mut directory = bounded_consumer::OwnedTempDir::allocate("semantic_ir_child").unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(env::current_exe().unwrap());
         command.args([
             "--exact",
             "selection::semantic_tests::selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior",
@@ -745,7 +748,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
         return;
     }
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
     let roots = [
         "pkg.b.D.foo",
         "pkg.b.B.bar",
@@ -783,7 +786,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
             .generate_selected_fixture()
             .unwrap();
             // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-            assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+            assert_eq!(unsafe { Py_IsInitialized() }, 0);
             assert_eq!(emitted.validation_lowering_passes, 1);
             assert_eq!(emitted.canonical_renders, 1);
             assert!(emitted.selection.is_some());
@@ -799,7 +802,7 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
                     env!("PYO3_BINDGEN_PYO3_VERSION"),
                 )).unwrap();
                 let mut command =
-                    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+                    Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
                 command
                     .args(["run", "--offline", "--quiet"])
                     .current_dir(consumer.path())
@@ -823,5 +826,5 @@ fn selected_ir_terminal_preserves_python_free_generation_and_consumer_behavior()
         }
     }
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
-    assert_eq!(unsafe { pyo3::ffi::Py_IsInitialized() }, 0);
+    assert_eq!(unsafe { Py_IsInitialized() }, 0);
 }

@@ -1,5 +1,6 @@
 use pyo3_bindgen_engine::analysis::{
     AnalysisOutputOptions, AnalyzedEnumFamily, AnalyzedEnumOutcome, AnalyzedEnumReason,
+    PositionKind, RustScope,
 };
 use pyo3_bindgen_engine::selection::{SelectionOptions, SelectionOutputOptions};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions};
@@ -148,7 +149,7 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
             position.identity().symbol() == "enum_analysis_runtime.Base.inherited_set"
                 && matches!(
                     position.identity().kind(),
-                    pyo3_bindgen_engine::analysis::PositionKind::Parameter { ordinal: 1 }
+                    PositionKind::Parameter { ordinal: 1 }
                 )
         })
         .expect("selected inherited parameter has a source position");
@@ -171,7 +172,7 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
         .expect("inherited method mapping has an emitted Rust location");
     assert!(matches!(
         location.scope(),
-        pyo3_bindgen_engine::analysis::RustScope::Inherent { class, delegate }
+        RustScope::Inherent { class, delegate }
             if class == "Base" && delegate.as_deref() == Some("BaseMethods")
     ));
 

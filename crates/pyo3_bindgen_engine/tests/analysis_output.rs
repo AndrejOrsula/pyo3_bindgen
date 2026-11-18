@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use jsonschema::draft202012;
 use pyo3_bindgen_engine::analysis::{
     AnalysisOutputFailureKind, AnalysisOutputOptions, PrecisionPolicy,
 };
@@ -145,7 +146,7 @@ fn accepted_precision_is_serialized_and_rejection_precedes_byte_limit() {
 
 #[test]
 fn strict_schema_accepts_the_corpus_and_rejects_independent_invalid_documents() {
-    let validator = jsonschema::draft202012::new(
+    let validator = draft202012::new(
         &serde_json::from_str::<Value>(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../schemas/analysis.json"

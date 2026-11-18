@@ -1,10 +1,12 @@
+use crate::io_utils;
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyModuleNotFoundError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
+use pyo3::sync::{PyOnceLock, critical_section};
 use pyo3::types::{PyDict, PyDictMethods, PyModule, PyModuleMethods, PyString};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::{iter, mem};
 
 #[derive(Clone, Copy)]
 pub(crate) enum StdlibModule {
@@ -200,7 +202,7 @@ impl Drop for RestoreDepthGuard {
             depth.set(depth.get() - 1);
         });
         if self.outermost {
-            let changes = ACTIVE_CHANGES.with(|changes| std::mem::take(&mut *changes.borrow_mut()));
+            let changes = ACTIVE_CHANGES.with(|changes| mem::take(&mut *changes.borrow_mut()));
             drop(changes);
             INTEGRITY_FAILURE.with(|failure| {
                 failure.borrow_mut().take();
@@ -316,7 +318,7 @@ fn restore_states(py: Python<'_>, states: &[RestoreState]) -> PyResult<()> {
     // Freeze a target only after its source snapshot has been verified and applied.
     // A stale snapshot consumes a pass and is recomputed; accepted targets remain fixed
     // so synchronous finalizers released by cleanup are repaired by later passes.
-    let mut targets = std::iter::repeat_with(RestorationTarget::default)
+    let mut targets = iter::repeat_with(RestorationTarget::default)
         .take(states.len())
         .collect::<Vec<_>>();
     for pass in 1..=MAX_RESTORE_PASSES {
@@ -405,7 +407,7 @@ fn reassert_states<'py>(
             if first_application {
                 // Release superseded journal values only after the accepted target owns
                 // everything it restores, and inside the finalizer stabilization loop.
-                for (key, value) in std::mem::take(&mut state.changes.borrow_mut().values) {
+                for (key, value) in mem::take(&mut state.changes.borrow_mut().values) {
                     displaced.push(key);
                     displaced.extend(value);
                 }
@@ -432,7 +434,7 @@ fn states_match(
 }
 
 fn dictionary_entries(dictionary: &Bound<'_, PyDict>) -> Vec<(Py<PyAny>, Py<PyAny>)> {
-    pyo3::sync::critical_section::with_critical_section(dictionary.as_any(), || {
+    critical_section::with_critical_section(dictionary.as_any(), || {
         dictionary
             .iter()
             .map(|(key, value)| (key.unbind(), value.unbind()))
@@ -577,8 +579,8 @@ fn journal_change(
     // cannot be represented by Rust's UTF-8 String.
     for (previous_key, previous_value) in &mut changes.values {
         if previous_key.bind(py).eq(key.bind(py))? {
-            displaced.push(std::mem::replace(previous_key, key));
-            if let Some(old) = std::mem::replace(previous_value, value) {
+            displaced.push(mem::replace(previous_key, key));
+            if let Some(old) = mem::replace(previous_value, value) {
                 displaced.push(old);
             }
             return Ok(());
@@ -647,7 +649,7 @@ fn reassert_dictionary(
     }
     let mut commit_journal = |displaced: &mut Vec<Py<PyAny>>| {
         if let (Some(changes), Some(pending)) = (changes, pending_changes.take()) {
-            let old = std::mem::replace(&mut *changes.borrow_mut(), pending.into_inner());
+            let old = mem::replace(&mut *changes.borrow_mut(), pending.into_inner());
             for (key, value) in old.values {
                 displaced.push(key);
                 displaced.extend(value);
@@ -658,7 +660,7 @@ fn reassert_dictionary(
         // Verify every key/value identity and length under the same critical section
         // that reconciles. Only exact strings are hashed/compared; retained references
         // prevent finalizers, so no Python code runs and the section is never suspended.
-        pyo3::sync::critical_section::with_critical_section(actual.as_any(), || {
+        critical_section::with_critical_section(actual.as_any(), || {
             if !dictionary_has_entries(actual, current_entries) {
                 return false;
             }
@@ -781,7 +783,7 @@ fn dictionary_matches(actual: &Bound<'_, PyDict>, desired: &Bound<'_, PyDict>) -
     // PyO3 panics when a dictionary changes size during iteration. Traverse it under its
     // critical section, comparing identities only, so no Python code runs inside.
     let desired_entries = desired.iter().collect::<Vec<_>>();
-    pyo3::sync::critical_section::with_critical_section(actual.as_any(), || {
+    critical_section::with_critical_section(actual.as_any(), || {
         actual.len() == desired_entries.len()
             && actual.iter().zip(&desired_entries).all(
                 |((actual_key, actual_value), (desired_key, desired_value))| {
@@ -862,7 +864,7 @@ impl TestAttributeRestore {
 impl Drop for TestAttributeRestore {
     fn drop(&mut self) {
         Python::attach(|py| {
-            let Ok(_runtime_permit) = crate::io_utils::acquire_python_runtime(py) else {
+            let Ok(_runtime_permit) = io_utils::acquire_python_runtime(py) else {
                 return;
             };
             let module = self.module.bind(py);
@@ -984,7 +986,7 @@ fn stdlib(py: Python<'_>) -> PyResult<&RuntimeStdlib> {
 }
 
 pub(crate) fn prime(py: Python<'_>) -> PyResult<()> {
-    let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
+    let _runtime_permit = io_utils::acquire_python_runtime(py)?;
     stdlib(py).map(|_| ())
 }
 
@@ -1108,7 +1110,7 @@ pub(crate) fn attr<'py>(
     module: StdlibModule,
     name: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
+    let _runtime_permit = io_utils::acquire_python_runtime(py)?;
     let stdlib = stdlib(py)?;
     reassert_all(py, stdlib)?;
     module_snapshot(stdlib, module)
@@ -1125,7 +1127,7 @@ pub(crate) fn optional_attr<'py>(
     module: StdlibModule,
     name: &str,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
+    let _runtime_permit = io_utils::acquire_python_runtime(py)?;
     let stdlib = stdlib(py)?;
     reassert_all(py, stdlib)?;
     match module_snapshot(stdlib, module) {
@@ -1135,7 +1137,7 @@ pub(crate) fn optional_attr<'py>(
 }
 
 pub(crate) fn inspect_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
+    let _runtime_permit = io_utils::acquire_python_runtime(py)?;
     let stdlib = stdlib(py)?;
     reassert_all(py, stdlib)?;
     Ok(stdlib.inspect.module.bind(py).clone())
@@ -1159,7 +1161,7 @@ pub(crate) fn with_restored<T, E>(
 where
     E: From<PyErr>,
 {
-    let _runtime_permit = crate::io_utils::acquire_python_runtime(py).map_err(E::from)?;
+    let _runtime_permit = io_utils::acquire_python_runtime(py).map_err(E::from)?;
     let restore_depth = RestoreDepthGuard::enter();
     let stdlib = stdlib(py).map_err(E::from)?;
     let snapshots = module_snapshots(stdlib);
@@ -1303,8 +1305,15 @@ pub(crate) fn inspect_isroutine(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic;
+    use crate::io_utils;
+    #[cfg(not(any(PyPy, GraalPy)))]
+    use crate::typing::Type;
+    #[cfg(not(any(PyPy, GraalPy)))]
+    use pyo3::exceptions::PyValueError;
+    #[cfg(not(any(PyPy, GraalPy)))]
+    use pyo3::types::PyList;
     use std::panic::AssertUnwindSafe;
+    use std::{panic, slice, thread};
 
     #[cfg(not(any(PyPy, GraalPy)))]
     fn unstable_finalizer_globals<'py>(
@@ -1363,7 +1372,7 @@ class Bomb:
     fn type_classification_propagates_canonicalization_failure() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -1385,7 +1394,7 @@ class Bomb:
                 // process-global state and still let outer cleanup succeed.
                 globals.set_item("remaining", 15)?;
 
-                let result: crate::Result<crate::typing::Type> = with_restored(py, || {
+                let result: crate::Result<Type> = with_restored(py, || {
                     py.run(
                         pyo3::ffi::c_str!(
                             "builtins.property = Bomb(); builtins.__dict__[0] = None"
@@ -1393,7 +1402,7 @@ class Bomb:
                         Some(&globals),
                         None,
                     )?;
-                    crate::typing::Type::try_from(alias.clone())
+                    Type::try_from(alias.clone())
                 });
                 disarm_finalizer_chain(
                     &globals,
@@ -1416,11 +1425,11 @@ class Bomb:
                     "unexpected canonicalization failure: {error}",
                 );
 
-                let recovered: crate::Result<crate::typing::Type> =
-                    with_restored(py, || crate::typing::Type::try_from(alias.clone()));
+                let recovered: crate::Result<Type> =
+                    with_restored(py, || Type::try_from(alias.clone()));
                 assert_eq!(
                     recovered?,
-                    crate::typing::Type::PyList(Box::new(crate::typing::Type::PyInt)),
+                    Type::PyList(Box::new(Type::PyInt)),
                     "a completed outer guard must clear its integrity latch",
                 );
                 Ok(())
@@ -1434,7 +1443,7 @@ class Bomb:
     fn discarded_success_value_is_dropped_before_integrity_cleanup() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -1479,7 +1488,7 @@ class ResultBomb:
                         Some(&globals),
                         None,
                     )?;
-                    let _ = crate::typing::Type::try_from(alias.clone())?;
+                    let _ = Type::try_from(alias.clone())?;
                     Ok(py
                         .eval(pyo3::ffi::c_str!("ResultBomb()"), Some(&globals), None)?
                         .unbind())
@@ -1528,7 +1537,7 @@ class ResultBomb:
     fn nested_guard_cannot_hide_a_latched_integrity_failure() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -1547,7 +1556,7 @@ class ResultBomb:
                 globals.set_item("remaining", 15)?;
 
                 let result: crate::Result<()> = with_restored(py, || {
-                    let _swallowed: crate::Result<crate::typing::Type> = with_restored(py, || {
+                    let _swallowed: crate::Result<Type> = with_restored(py, || {
                         py.run(
                             pyo3::ffi::c_str!(
                                 "builtins.property = Bomb(); builtins.__dict__[0] = None"
@@ -1555,7 +1564,7 @@ class ResultBomb:
                             Some(&globals),
                             None,
                         )?;
-                        crate::typing::Type::try_from(alias.clone())
+                        Type::try_from(alias.clone())
                     });
                     Ok(())
                 });
@@ -1591,7 +1600,7 @@ class ResultBomb:
     fn outer_guard_propagates_a_swallowed_nested_cleanup_failure() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -1676,7 +1685,7 @@ class ResultBomb:
     fn restoration_is_unwind_safe() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let _restore = TestAttributeRestore::new(py, &inspect, "signature")?;
@@ -1713,7 +1722,7 @@ class ResultBomb:
     fn cleanup_preserves_operation_changes_to_the_entry_dictionary() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let preserved_name = "__pyo3_bindgen_preexisting_noncanonical";
@@ -1753,7 +1762,7 @@ class ResultBomb:
     fn canonicalization_does_not_invoke_a_non_string_key() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let mutation_name = "__pyo3_bindgen_mutating_key_callback";
@@ -1835,7 +1844,7 @@ key.armed = True
     fn canonicalization_reasserts_after_displaced_value_finalizers() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -1917,7 +1926,7 @@ class Bomb:
     fn cleanup_tolerates_already_missing_keys_and_restores_later_modules() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -1955,7 +1964,7 @@ class Bomb:
     fn cleanup_reasserts_after_displaced_value_finalizers() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -2026,7 +2035,7 @@ builtins.__dict__[0] = None
     fn cleanup_failure_takes_precedence_over_operation_failure() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -2047,7 +2056,7 @@ builtins.__dict__[0] = None
                         Some(&globals),
                         None,
                     )?;
-                    Err(pyo3::exceptions::PyValueError::new_err(
+                    Err(PyValueError::new_err(
                         "ordinary operation failure",
                     ))
                 });
@@ -2075,7 +2084,7 @@ builtins.__dict__[0] = None
     fn panic_cleanup_reports_non_stabilization_as_unraisable() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 prime(py)?;
                 let inspect = py.import(pyo3::intern!(py, "inspect"))?;
                 let builtins = py.import(pyo3::intern!(py, "builtins"))?;
@@ -2090,7 +2099,7 @@ builtins.__dict__[0] = None
                 inspect.setattr("signature", &poison)?;
                 let globals = unstable_finalizer_globals(py, &inspect, &builtins, &marker)?;
 
-                let events = pyo3::types::PyList::empty(py);
+                let events = PyList::empty(py);
                 let hook_globals = PyDict::new(py);
                 hook_globals.set_item("events", &events)?;
                 let hook = py.eval(
@@ -2142,7 +2151,7 @@ builtins.__dict__[0] = None
     fn gettext_builtin_addition_survives_helper_reassertion_and_exit() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let builtins = py.import("builtins")?;
             let _restore = TestAttributeRestore::new(py, &builtins, "_")?;
@@ -2166,7 +2175,7 @@ builtins.__dict__[0] = None
     fn helper_reassertion_journals_latest_replacements_deletions_and_additions() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let inspect = py.import("inspect")?;
             let _signature_restore = TestAttributeRestore::new(py, &inspect, "signature")?;
@@ -2203,7 +2212,7 @@ builtins.__dict__[0] = None
     fn journal_preserves_exact_unicode_key_objects() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let inspect = py.import("inspect")?;
             let key = py.eval(pyo3::ffi::c_str!(r"'pyo3_bindgen_\ud800'"), None, None)?;
@@ -2236,7 +2245,7 @@ builtins.__dict__[0] = None
     fn untouched_installed_key_returns_to_noncanonical_entry_identity() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let inspect = py.import("inspect")?;
             let _restore = TestAttributeRestore::new(py, &inspect, "signature")?;
@@ -2257,7 +2266,7 @@ builtins.__dict__[0] = None
     fn nested_guards_share_outer_changes_and_keep_changes_after_the_last_helper() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let inspect = py.import("inspect")?;
             let _signature_restore = TestAttributeRestore::new(py, &inspect, "signature")?;
@@ -2291,7 +2300,7 @@ builtins.__dict__[0] = None
     fn superseded_journal_values_finalize_inside_cleanup_stabilization() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let inspect = py.import("inspect")?;
             let _signature_restore = TestAttributeRestore::new(py, &inspect, "signature")?;
@@ -2425,7 +2434,7 @@ class Bomb:
             let mut error = None;
             assert!(reassert_states(
                 py,
-                std::slice::from_ref(&state),
+                slice::from_ref(&state),
                 &mut targets,
                 &mut displaced,
                 &mut error
@@ -2441,14 +2450,14 @@ class Bomb:
             }));
             assert!(!reassert_states(
                 py,
-                std::slice::from_ref(&state),
+                slice::from_ref(&state),
                 &mut targets,
                 &mut displaced,
                 &mut error
             ));
             assert!(reassert_states(
                 py,
-                std::slice::from_ref(&state),
+                slice::from_ref(&state),
                 &mut targets,
                 &mut displaced,
                 &mut error
@@ -2553,7 +2562,7 @@ class Bomb:
     fn canonicalization_retries_concurrent_builtin_additions_after_target_snapshot() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _permit = io_utils::acquire_python_runtime(py)?;
             prime(py)?;
             let builtins = py.import("builtins")?;
             let _first_restore =
@@ -2626,7 +2635,7 @@ class Bomb:
     fn private_dictionary_does_not_depend_on_the_mutable_object_builtin() {
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let _runtime_permit = crate::io_utils::acquire_python_runtime(py)?;
+            let _runtime_permit = io_utils::acquire_python_runtime(py)?;
             let builtins = py.import(pyo3::intern!(py, "builtins"))?;
             let _restore = TestAttributeRestore::new(py, &builtins, "object")?;
             builtins.delattr("object")?;
@@ -2730,7 +2739,7 @@ class Bomb:
             let actual = Python::attach(|py| actual.clone_ref(py));
             let stop = Arc::clone(&stop);
             let reading = Arc::clone(&reading);
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let mut misses = 0_usize;
                 while !stop.load(Ordering::Relaxed) {
                     Python::attach(|py| {
@@ -2747,7 +2756,7 @@ class Bomb:
             })
         };
         while !reading.load(Ordering::Relaxed) {
-            std::thread::yield_now();
+            thread::yield_now();
         }
         for round in 0..10_000_usize {
             Python::attach(|py| {

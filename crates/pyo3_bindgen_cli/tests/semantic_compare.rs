@@ -7,6 +7,9 @@ use std::time::Duration;
 #[path = "support/owned_temp.rs"]
 mod owned_temp;
 use owned_temp::TempDir;
+use predicates::str;
+#[cfg(unix)]
+use std::os::unix;
 
 const OLD: &str =
     include_str!("../../pyo3_bindgen_engine/tests/fixtures/semantic_comparison_old.json");
@@ -35,7 +38,7 @@ fn comparison_is_a_separate_command() {
         .args(["compare", "--help"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("--fail-on"));
+        .stdout(str::contains("--fail-on"));
 }
 
 #[test]
@@ -143,7 +146,7 @@ fn comparison_policies_json_and_human_preserve_input_files_without_python() {
     command(&directory)
         .assert()
         .code(1)
-        .stdout(predicates::str::contains("Rust: breaking, Python: none"));
+        .stdout(str::contains("Rust: breaking, Python: none"));
     assert_eq!(
         fs::read_to_string(directory.join("old.json"))
             .expect("old comparison fixture should remain readable"),
@@ -226,7 +229,7 @@ fn symlinks_directories_and_fifo_inputs_fail_without_blocking() {
     let directory = fixture();
     fs::remove_file(directory.join("old.json"))
         .expect("old comparison fixture should be removable");
-    std::os::unix::fs::symlink(directory.join("new.json"), directory.join("old.json"))
+    unix::fs::symlink(directory.join("new.json"), directory.join("old.json"))
         .expect("comparison symlink fixture should be creatable");
     command(&directory).assert().code(2);
     fs::remove_file(directory.join("old.json"))

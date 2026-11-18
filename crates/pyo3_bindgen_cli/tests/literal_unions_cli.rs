@@ -3,6 +3,7 @@
 mod owned_temp;
 
 use assert_cmd::cargo::cargo_bin_cmd;
+use jsonschema::draft202012;
 use owned_temp::TempDir;
 use serde_json::Value;
 use std::fs;
@@ -133,7 +134,7 @@ fn ir_flag_maps_finite_values_and_reports_family_and_fallbacks() {
     assert_eq!(analysis["options"]["type_families"]["literal_unions"], 1);
     let schema: Value =
         serde_json::from_str(include_str!("../../../schemas/analysis.json")).unwrap();
-    jsonschema::draft202012::new(&schema)
+    draft202012::new(&schema)
         .unwrap()
         .validate(&analysis)
         .unwrap();

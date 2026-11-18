@@ -1,6 +1,7 @@
 use super::Path;
 use crate::Result;
 use crate::planning::PathQualification;
+use std::result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct Import {
@@ -46,7 +47,7 @@ impl Import {
         }
 
         // Generate the path to the target module
-        let relative_path: std::result::Result<syn::Path, _> = owner_rust_path
+        let relative_path: result::Result<syn::Path, _> = owner_rust_path
             .relative_to(emitted_origin, PathQualification::FullyUnambiguous)
             .try_into();
         if let Ok(relative_path) = relative_path {

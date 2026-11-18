@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use pyo3::ffi::Py_IsInitialized;
 use pyo3_bindgen_engine::selection::{ReferencedTypes, SelectionOptions};
 use pyo3_bindgen_engine::{Codegen, Config, GenerationOptions, SchemaIr};
 use serde_json::Value;
@@ -45,7 +46,7 @@ fn generator() -> Codegen {
 fn public_selection_returns_bound_manifest_without_initializing_python() {
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
-        unsafe { pyo3::ffi::Py_IsInitialized() },
+        unsafe { Py_IsInitialized() },
         0,
         "external-IR selection must not initialize Python"
     );
@@ -58,7 +59,7 @@ fn public_selection_returns_bound_manifest_without_initializing_python() {
         .unwrap();
     // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
-        unsafe { pyo3::ffi::Py_IsInitialized() },
+        unsafe { Py_IsInitialized() },
         0,
         "external-IR selection must not initialize Python"
     );

@@ -12,6 +12,9 @@ use std::process::Command;
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 use bounded_consumer::{OwnedTempDir, cargo_command_timeout};
+use pyo3::types::PyModule;
+use std::ffi::CString;
+use std::{env, fs, panic};
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
 fn empty_module(name: &str, is_package: bool) -> ModuleIr {
@@ -92,8 +95,8 @@ fn generate_authored_parent_with_dotted_child(
         .expect("valid external IR must generate its report")
 }
 
-fn cstr(value: &str) -> std::ffi::CString {
-    std::ffi::CString::new(value).expect("fixture string must contain no interior NUL byte")
+fn cstr(value: &str) -> CString {
+    CString::new(value).expect("fixture string must contain no interior NUL byte")
 }
 
 #[test]
@@ -850,7 +853,7 @@ fn live_malformed_callable_annotations_retain_best_effort_dynamic_fallback() {
     let generated = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
             .expect("PyO3 runtime must initialize before live generation");
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             cstr(
                 "def callback(value: 'Callable[int]') -> 'Callable[[int], str]':\n    return value\n",
@@ -1099,7 +1102,7 @@ fn live_module_function_named_obj_is_generated() {
     let tokens = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
             .expect("PyO3 runtime must initialize before live generation");
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             cstr("def obj() -> int:\n    return 1\n").as_c_str(),
             cstr("reserved_name.py").as_c_str(),
@@ -1137,7 +1140,7 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
     let live_codegen = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
             .expect("PyO3 runtime must initialize before live generation");
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             cstr("\"\"\"Tiny module.\"\"\"\n\ndef foo(x: int) -> int:\n    return x\n").as_c_str(),
             cstr("tinymod/__init__.py").as_c_str(),
@@ -1761,7 +1764,7 @@ fn malformed_root_module_paths_are_rejected_without_panicking() {
         "pkg::child",
         "pkg\0child",
     ] {
-        let outcome = std::panic::catch_unwind(|| {
+        let outcome = panic::catch_unwind(|| {
             Codegen::new(Config::default())
                 .modules_from_ir(SchemaIr {
                     modules: vec![empty_module(malformed, false)],
@@ -5382,7 +5385,7 @@ fn var_args_ir_matches_live_forced_types() {
     let live_codegen = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
             .expect("PyO3 runtime must initialize before live generation");
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             cstr("def f(value, *args, **kwargs):\n    return None\n").as_c_str(),
             cstr("vmod/__init__.py").as_c_str(),
@@ -6458,7 +6461,7 @@ fn live_class_name_cannot_collide_with_generated_methods_trait() {
     let error = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
             .expect("PyO3 runtime must initialize before live generation");
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             cstr("class Widget:\n    pass\n\nclass WidgetMethods:\n    pass\n").as_c_str(),
             cstr("live_collision.py").as_c_str(),
@@ -6561,7 +6564,7 @@ fn sanitized_live_function_names_cannot_collide() {
     pyo3::Python::initialize();
     let error = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py).expect("PyO3 runtime must initialize before live generation");
-        let module = pyo3::types::PyModule::from_code(
+        let module = PyModule::from_code(
             py,
             cstr(
                 "def original() -> int:\n    return 1\n\nglobals()['not-valid'] = original\n\ndef f_not_valid() -> int:\n    return 2\n",
@@ -6686,14 +6689,14 @@ fn sanitized_live_top_level_module_names_cannot_collide() {
     let error = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
             .expect("PyO3 runtime must initialize before live generation");
-        let first = pyo3::types::PyModule::from_code(
+        let first = PyModule::from_code(
             py,
             cstr("").as_c_str(),
             cstr("Self.py").as_c_str(),
             cstr("Self").as_c_str(),
         )
         .expect("embedded Python module fixture must compile");
-        let second = pyo3::types::PyModule::from_code(
+        let second = PyModule::from_code(
             py,
             cstr("").as_c_str(),
             cstr("m_Self.py").as_c_str(),
@@ -7475,13 +7478,13 @@ fn assert_ir_source_compiles(source: &str, tag: &str) {
         panic!("failed to allocate IR compile fixture directory for `{tag}`: {error}")
     });
     let crate_dir = guard.path().to_owned();
-    std::fs::create_dir_all(crate_dir.join("src"))
+    fs::create_dir_all(crate_dir.join("src"))
         .expect("temporary consumer source directory must be created");
 
     // Minimal consumer manifest. The pyo3 feature set matches the workspace pin so a
     // `cargo check` reuses already-cached crate sources and can run offline.
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -7498,10 +7501,10 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         ),
     )
     .expect("temporary consumer Cargo.toml fixture must be written");
-    std::fs::write(crate_dir.join("src/lib.rs"), source)
+    fs::write(crate_dir.join("src/lib.rs"), source)
         .expect("temporary consumer fixture file must be written");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("check")
         .arg("--quiet")
@@ -7534,11 +7537,11 @@ fn assert_ir_source_runs(source: &str, tag: &str) {
         panic!("failed to allocate IR runtime fixture directory for `{tag}`: {error}")
     });
     let crate_dir = guard.path().to_owned();
-    std::fs::create_dir_all(crate_dir.join("src"))
+    fs::create_dir_all(crate_dir.join("src"))
         .expect("temporary consumer source directory must be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -7555,10 +7558,10 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         ),
     )
     .expect("temporary consumer Cargo.toml fixture must be written");
-    std::fs::write(crate_dir.join("src/lib.rs"), source)
+    fs::write(crate_dir.join("src/lib.rs"), source)
         .expect("temporary consumer fixture file must be written");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")

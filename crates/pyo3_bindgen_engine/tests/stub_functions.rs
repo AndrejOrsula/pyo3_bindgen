@@ -6,13 +6,14 @@ use pyo3_bindgen_engine::{
     StubTargetProfile, produce_stubs,
 };
 use std::fmt::Write as _;
+use std::fs;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
 fn produce(source: &str, partial: bool) -> Result<StubOutput, StubFailure> {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_functions").unwrap();
-    std::fs::write(root.path().join("sample.pyi"), source).unwrap();
+    fs::write(root.path().join("sample.pyi"), source).unwrap();
     produce_stubs(
         StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
             .with_source_root(root.path())

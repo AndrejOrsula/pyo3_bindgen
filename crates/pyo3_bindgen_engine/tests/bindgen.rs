@@ -1,4 +1,8 @@
+use pyo3::types;
+use std::ffi::CString;
 use std::fmt::Write as _;
+use std::process::Command;
+use std::{env, fs};
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
@@ -190,9 +194,9 @@ fn live_free_keyword_only_self_keeps_typed_public_api_and_dispatches_kwargs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("keyword_only_self")
         .expect("generated keyword-only self consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated consumer source directory should be created");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -207,7 +211,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         ),
     )
     .expect("generated runtime consumer manifest should be written");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -236,8 +240,7 @@ mod tests {{
     )
     .expect("generated runtime consumer source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -947,14 +950,14 @@ fn imported_module_input_hash_tracks_inspected_api_shape() {
     let ((first_hash, first_tokens), (second_hash, second_tokens)) = pyo3::Python::attach(|py| {
         pyo3_bindgen_engine::Codegen::prime_live_runtime(py)
             .expect("imported-module fixture should initialize the embedded Python runtime");
-        let first = pyo3::types::PyModule::from_code(
+        let first = types::PyModule::from_code(
             py,
             pyo3::ffi::c_str!("def alpha(value: int) -> int:\n    return value\n"),
             pyo3::ffi::c_str!("hash_probe.py"),
             pyo3::ffi::c_str!("hash_probe"),
         )
         .expect("first imported-module fixture should be created from valid Python source");
-        let hash = |module: &pyo3::Bound<'_, pyo3::types::PyModule>| {
+        let hash = |module: &pyo3::Bound<'_, types::PyModule>| {
             let generated = pyo3_bindgen_engine::Codegen::default()
                 .module(module)
                 .expect("first imported-module fixture should be accepted by Codegen")
@@ -966,7 +969,7 @@ fn imported_module_input_hash_tracks_inspected_api_shape() {
             )
         };
         let first = hash(&first);
-        let second = pyo3::types::PyModule::from_code(
+        let second = types::PyModule::from_code(
             py,
             pyo3::ffi::c_str!("def beta(value: str) -> str:\n    return value\n"),
             pyo3::ffi::c_str!("hash_probe.py"),
@@ -1907,11 +1910,11 @@ fn generated_fixture_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_runtime")
         .expect("generated runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated bindgen runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -1927,7 +1930,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
     )
     .expect("generated runtime smoke consumer manifest should be written");
 
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -1998,8 +2001,7 @@ mod tests {{
     )
     .expect("generated runtime smoke consumer source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -2062,11 +2064,11 @@ fn generated_enum_fixture_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_enum_runtime")
         .expect("generated enum runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated enum runtime consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -2082,7 +2084,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
     )
     .expect("generated enum consumer manifest should be written");
 
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -2141,8 +2143,7 @@ mod tests {{
     )
     .expect("generated enum consumer Rust source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -2199,11 +2200,11 @@ fn generated_flag_enum_fixture_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("bindgen_flag_runtime")
         .expect("generated flag runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated flag consumer source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -2219,7 +2220,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
     )
     .expect("generated flag consumer Rust source should be written");
 
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -2297,8 +2298,7 @@ mod tests {{
     )
     .expect("generated flag consumer Rust source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -2469,7 +2469,7 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             None,
         )
         .expect("live-owner fixture Token class should execute in its module");
-        let a_source = std::ffi::CString::new(format!(
+        let a_source = CString::new(format!(
             "from __future__ import annotations\n\
              from {package_name}.types import Token\n\
              class A:\n\
@@ -2507,7 +2507,7 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
             None,
         )
         .expect("live-owner fixture B class should execute in its module");
-        let c_source = std::ffi::CString::new(format!(
+        let c_source = CString::new(format!(
             "from {package_name}.a import A\n\
              from {package_name}.b import B\n\
              class Token:\n\
@@ -2579,10 +2579,10 @@ fn live_cross_module_collision_wrappers_compile_with_owner_local_annotations() {
         bounded_consumer::OwnedTempDir::allocate("live_owner_local_forwarder")
             .expect("generated forwarder consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated live-owner consumer source directory should be created");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -2599,10 +2599,9 @@ pyo3 = {{ version = "={pyo3_version}", default-features = false, features = ["py
         ),
     )
     .expect("generated live-owner consumer manifest should be written");
-    std::fs::write(crate_dir.join("src/lib.rs"), generated)
+    fs::write(crate_dir.join("src/lib.rs"), generated)
         .expect("generated live-owner consumer source should be written");
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("check")
         .arg("--quiet")
@@ -2747,7 +2746,7 @@ fn live_dedup_does_not_mutate_imported_module_fingerprints() {
         pyo3_bindgen_engine::Codegen::prime_live_runtime(py)
             .expect("dedup fingerprint fixture should initialize the embedded Python runtime");
 
-        let source = std::ffi::CString::new(format!(
+        let source = CString::new(format!(
             "class Base:\n{}class Derived(Base):\n    def own(self): ...\n",
             documented_methods(20)
         ))
@@ -2822,9 +2821,8 @@ fn live_dedup_ignores_submodules_disabled_for_emission() {
         modules
             .set_item("mod_dedup_pkg.sub", &submodule)
             .expect("dedup fixture submodule should be registered in sys.modules");
-        let base_source =
-            std::ffi::CString::new(format!("class Base:\n{}", documented_methods(20)))
-                .expect("generated dedup Python source should not contain interior NUL bytes");
+        let base_source = CString::new(format!("class Base:\n{}", documented_methods(20)))
+            .expect("generated dedup Python source should not contain interior NUL bytes");
         py.run(base_source.as_c_str(), Some(&submodule.dict()), None)
             .expect("dedup fixture Base class should execute in its submodule");
         package
@@ -3256,11 +3254,11 @@ fn dedup_wrapper_api_compiles_and_runs_with_into_py_object_ext_in_scope() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("dedup_oracle")
         .expect("generated dedup consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated dedup oracle source directory should be created");
 
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -3276,7 +3274,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
     )
     .expect("generated dedup oracle consumer manifest should be written");
 
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -3355,8 +3353,7 @@ mod tests {{
     )
     .expect("generated wrapper-boilerplate Rust consumer source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")
@@ -3457,10 +3454,10 @@ fn live_dedup_hierarchy_compiles_and_runs() {
     let mut working_directory = bounded_consumer::OwnedTempDir::allocate("dedup_runtime")
         .expect("generated dedup runtime consumer directory must be allocated exclusively");
     let crate_dir = working_directory.path().to_owned();
-    std::fs::create_dir(crate_dir.join("src"))
+    fs::create_dir(crate_dir.join("src"))
         .expect("generated dedup runtime consumer source directory should be created");
     let pyo3_version = env!("PYO3_BINDGEN_PYO3_VERSION");
-    std::fs::write(
+    fs::write(
         crate_dir.join("Cargo.toml"),
         format!(
             r#"[package]
@@ -3475,7 +3472,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
         ),
     )
     .expect("generated dedup runtime consumer manifest should be written");
-    std::fs::write(
+    fs::write(
         crate_dir.join("src/lib.rs"),
         format!(
             r#"{generated_code}
@@ -3514,8 +3511,7 @@ mod tests {{
     )
     .expect("generated deduplicated-hierarchy Rust consumer source should be written");
 
-    let mut command =
-        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .arg("test")
         .arg("--quiet")

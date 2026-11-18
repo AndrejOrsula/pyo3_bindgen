@@ -8,17 +8,35 @@ use super::locking::*;
 use super::outcome::*;
 use super::session::*;
 use super::writers::*;
+use crate::artifact;
 #[cfg(any(windows, all(feature = "__internal-test-hooks", unix)))]
 use crate::artifact::ArtifactUpdate;
 #[cfg(target_os = "linux")]
 use crate::artifact::TextArtifact;
-use crate::artifact::{ArtifactDurability, RustArtifact};
+use crate::artifact::{ArtifactDurability, ArtifactWriteReceipt, RustArtifact};
 use crate::report::GenerationReport;
-use std::io;
+#[cfg(any(unix, windows))]
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(any(unix, windows))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+#[cfg(any(target_os = "linux", unix))]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+use std::{env, fs, io, process};
+use tracing::subscriber;
 
 #[cfg(unix)]
 #[test]
@@ -28,7 +46,7 @@ fn artifact_lock_directory_is_private_at_creation() {
     const TEST_NAME: &str =
         "publication::interface_tests::artifact_lock_directory_is_private_at_creation";
 
-    if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         use std::os::unix::fs::PermissionsExt;
 
         // SAFETY: This exact test is rerun in its own subprocess, so changing
@@ -38,32 +56,31 @@ fn artifact_lock_directory_is_private_at_creation() {
         let directory = parent.join("locks");
         let creation = create_artifact_lock_directory(&directory);
         if creation.is_err() {
-            std::fs::remove_dir_all(&parent).unwrap();
+            fs::remove_dir_all(&parent).unwrap();
         }
         creation.unwrap();
-        let mode =
-            std::fs::metadata(&directory).map(|metadata| metadata.permissions().mode() & 0o777);
-        std::fs::remove_dir_all(&parent).unwrap();
+        let mode = fs::metadata(&directory).map(|metadata| metadata.permissions().mode() & 0o777);
+        fs::remove_dir_all(&parent).unwrap();
         let mode = mode.unwrap();
         println!("private-lock-directory-child-executed mode={mode:04o}");
         assert_eq!(mode, 0o700, "new lock directory mode before repair");
         return;
     }
 
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap())
         .args(["--exact", TEST_NAME, "--nocapture"])
         .env(CHILD_ENV, CHILD_ROLE)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let timeout = Duration::from_secs(10);
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
                 let kill = child.kill();
@@ -112,8 +129,8 @@ fn artifact_lock_directory_uses_private_per_user_root() {
     let directory = test_directory();
     let runtime = directory.join("runtime");
     let cache = directory.join("cache");
-    std::fs::create_dir(&runtime).unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, Permissions::from_mode(0o700)).unwrap();
 
     // A user-owned mode-0700 runtime directory wins.
     assert_eq!(
@@ -123,10 +140,10 @@ fn artifact_lock_directory_uses_private_per_user_root() {
     // Another owner, a missing, group/other-accessible, symlinked, or relative runtime
     // directory falls back to the cache directory.
     let invalid_runtime = directory.join("invalid-runtime");
-    std::fs::create_dir(&invalid_runtime).unwrap();
-    std::fs::set_permissions(&invalid_runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(&invalid_runtime).unwrap();
+    fs::set_permissions(&invalid_runtime, Permissions::from_mode(0o755)).unwrap();
     let runtime_link = directory.join("runtime-link");
-    std::os::unix::fs::symlink(&runtime, &runtime_link).unwrap();
+    unix::fs::symlink(&runtime, &runtime_link).unwrap();
     for (candidate, candidate_uid) in [
         (runtime.as_path(), uid ^ 1),
         (directory.join("absent-runtime").as_path(), uid),
@@ -147,7 +164,7 @@ fn artifact_lock_directory_uses_private_per_user_root() {
         );
     }
     assert!(artifact_lock_directory_from(None, None, None, uid).is_err());
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]
@@ -159,18 +176,18 @@ fn secure_lock_directory_checks_the_application_directory() {
     let application = directory.join("pyo3-bindgen");
     let locks = application.join("artifact-locks");
     create_artifact_lock_directory(&locks).unwrap();
-    std::fs::set_permissions(&application, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&application, Permissions::from_mode(0o755)).unwrap();
     secure_lock_directory(&locks).unwrap();
-    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&application), 0o700);
     assert_eq!(mode(&locks), 0o700);
 
     let elsewhere = directory.join("elsewhere");
-    std::fs::rename(&application, &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &application).unwrap();
+    fs::rename(&application, &elsewhere).unwrap();
+    unix::fs::symlink(&elsewhere, &application).unwrap();
     let error = secure_lock_directory(&locks).unwrap_err();
     assert!(error.contains("must not be a symbolic link"), "{error}");
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(windows)]
@@ -186,7 +203,7 @@ fn windows_lock_rechecks_identity_and_keeps_exclusive_access() {
 
     // FILE_SHARE_DELETE permits a rename after the exclusive open, before its
     // identity check. The acquisition check must reject that obsolete handle.
-    std::fs::rename(&path, &moved).unwrap();
+    fs::rename(&path, &moved).unwrap();
     assert!(!windows_lock_matches_path(&old, &path).unwrap());
     let current = open_artifact_lock_inner(&path).unwrap();
     assert!(!windows_lock_matches_path(&old, &path).unwrap());
@@ -194,7 +211,7 @@ fn windows_lock_rechecks_identity_and_keeps_exclusive_access() {
     let error = open_artifact_lock_inner(&path).unwrap_err();
     assert!(lock_is_contended(&error), "{error}");
     drop((old, current));
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(windows)]
@@ -218,7 +235,7 @@ fn windows_legacy_retirement_retries_pending_deletion_and_recovers() {
     retire_windows_artifact_lock(&current).unwrap();
     drop(current);
     assert!(!path.exists(), "retired lock must be deleted on close");
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(any(unix, windows))]
@@ -227,14 +244,14 @@ fn replaced_target_with_hard_link_keeps_its_identity_lock() {
     let directory = test_directory();
     let output = directory.join("bindings.rs");
     let alias = directory.join("alias.rs");
-    std::fs::write(&output, "initial").unwrap();
+    fs::write(&output, "initial").unwrap();
     let session =
         PublicationPlan::snapshot(PublicationPolicy::codegen(), None, Some(&output), None)
             .unwrap()
             .acquire()
             .unwrap();
     // A link added after acquisition must prevent retirement too.
-    std::fs::hard_link(&output, &alias).unwrap();
+    fs::hard_link(&output, &alias).unwrap();
     let path = ArtifactPath::snapshot(ArtifactPathKind::Output, &alias, &directory).unwrap();
     let key = artifact_lock_keys(&path)
         .unwrap()
@@ -246,7 +263,7 @@ fn replaced_target_with_hard_link_keeps_its_identity_lock() {
     let attempt = session.publish_output(&artifact);
     assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
     drop(session);
-    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "initial");
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "initial");
     assert!(
         lock_path.exists(),
         "a live alias must retain its identity lock"
@@ -255,7 +272,7 @@ fn replaced_target_with_hard_link_keeps_its_identity_lock() {
     let error = ArtifactLock::acquire(&alias, &key).unwrap_err();
     assert!(error.contains("is locked by active process"), "{error}");
     drop(holder);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(any(unix, windows))]
@@ -263,8 +280,8 @@ fn replaced_target_with_hard_link_keeps_its_identity_lock() {
 fn replaced_single_link_target_leaves_bounded_lock_files() {
     let directory = test_directory();
     let output = directory.join("bindings.rs");
-    std::fs::write(&output, "initial").unwrap();
-    let mut lock_files = std::collections::BTreeSet::new();
+    fs::write(&output, "initial").unwrap();
+    let mut lock_files = BTreeSet::new();
     // Keep every replaced inode open so the filesystem cannot reuse its number; a
     // reused number would hide lock-file growth.
     let mut replaced_inodes = Vec::new();
@@ -299,7 +316,7 @@ fn replaced_single_link_target_leaves_bounded_lock_files() {
         "lock files of this target per publication"
     );
     drop(replaced_inodes);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(any(unix, windows))]
@@ -308,13 +325,13 @@ fn hard_link_created_after_lock_acquisition_still_conflicts() {
     let directory = test_directory();
     let output = directory.join("bindings.rs");
     let alias = directory.join("alias.rs");
-    std::fs::write(&output, "single link").unwrap();
+    fs::write(&output, "single link").unwrap();
     let first = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
         .unwrap()
         .acquire()
         .unwrap();
 
-    std::fs::hard_link(&output, &alias).unwrap();
+    fs::hard_link(&output, &alias).unwrap();
     let second = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&alias), None)
         .unwrap()
         .acquire();
@@ -322,14 +339,14 @@ fn hard_link_created_after_lock_acquisition_still_conflicts() {
     let error = second.expect_err("a later hard-link alias must share the inode lock");
     assert!(error.contains("is locked by active process"), "{error}");
     drop(first);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn open_ir_handles_have_independent_offsets() {
     let directory = test_directory();
     let input = directory.join("schema.json");
-    std::fs::write(&input, "0123456789").unwrap();
+    fs::write(&input, "0123456789").unwrap();
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&input), None, None)
         .unwrap()
         .acquire()
@@ -348,14 +365,14 @@ fn open_ir_handles_have_independent_offsets() {
     assert_eq!(whole, "0123456789");
     assert_eq!(rest, "456789");
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn open_ir_fails_closed_when_the_snapshot_was_not_pinned() {
     let directory = test_directory();
     let input = directory.join("schema.json");
-    std::fs::write(&input, "{}").unwrap();
+    fs::write(&input, "{}").unwrap();
     let mut session = PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&input), None, None)
         .unwrap()
         .acquire()
@@ -384,7 +401,7 @@ fn open_ir_fails_closed_when_the_snapshot_was_not_pinned() {
         .expect_err("identity revalidation must not trust an unpinned snapshot");
     assert!(message.contains("could not be pinned"), "{message}");
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]
@@ -394,9 +411,9 @@ fn open_ir_follows_an_unchanged_symlink_and_rejects_a_retargeted_one() {
     let target = directory.join("schema.json");
     let other = directory.join("other.json");
     let link = directory.join("link.json");
-    std::fs::write(&target, "snapshot").unwrap();
-    std::fs::write(&other, "other").unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    fs::write(&target, "snapshot").unwrap();
+    fs::write(&other, "other").unwrap();
+    unix::fs::symlink(&target, &link).unwrap();
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&link), None, None)
         .unwrap()
         .acquire()
@@ -406,14 +423,14 @@ fn open_ir_follows_an_unchanged_symlink_and_rejects_a_retargeted_one() {
     io::Read::read_to_string(&mut session.open_ir().unwrap(), &mut contents).unwrap();
     assert_eq!(contents, "snapshot");
 
-    std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&other, &link).unwrap();
+    fs::remove_file(&link).unwrap();
+    unix::fs::symlink(&other, &link).unwrap();
     assert!(matches!(
         session.open_ir(),
         Err(IrArtifactOpenError::Revalidation(_))
     ));
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(any(unix, windows))]
@@ -421,18 +438,18 @@ fn open_ir_follows_an_unchanged_symlink_and_rejects_a_retargeted_one() {
 fn session_publication_sweeps_stale_staging_file_of_killed_writer() {
     let directory = test_directory();
     let output = directory.join("bindings.rs");
-    std::fs::write(&output, "old").unwrap();
+    fs::write(&output, "old").unwrap();
     let namespace = locked_staging_namespace().unwrap();
-    let stale = directory.join(crate::artifact::staging_file_name(
-        crate::artifact::StagingScope::Locked {
+    let stale = directory.join(artifact::staging_file_name(
+        artifact::StagingScope::Locked {
             namespace: &namespace,
         },
-        std::ffi::OsStr::new("bindings.rs"),
+        OsStr::new("bindings.rs"),
         0xdead,
         1,
         1,
     ));
-    std::fs::write(&stale, "partial staging from a killed writer").unwrap();
+    fs::write(&stale, "partial staging from a killed writer").unwrap();
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
         .unwrap()
         .acquire()
@@ -444,7 +461,7 @@ fn session_publication_sweeps_stale_staging_file_of_killed_writer() {
     assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
     assert!(!stale.exists(), "stale staging file survived publication");
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -454,15 +471,15 @@ fn session_publication_sweeps_staging_file_left_by_an_aborted_writer() {
     const DIRECTORY_ENV: &str = "PYO3_BINDGEN_ABORTED_WRITER_DIRECTORY";
     const TEST_NAME: &str = "publication::interface_tests::session_publication_sweeps_staging_file_left_by_an_aborted_writer";
 
-    if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
-        let directory = std::env::var_os(DIRECTORY_ENV).unwrap();
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+        let directory = env::var_os(DIRECTORY_ENV).unwrap();
         let output = PathBuf::from(directory).join("bindings.rs");
         let session =
             PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
                 .unwrap()
                 .acquire()
                 .unwrap();
-        crate::artifact::inject_staging_abort();
+        artifact::inject_staging_abort();
         let artifact = RustArtifact::from_tokens(quote::quote! { pub fn lost() {} }).unwrap();
         let attempt = session.publish_output(&artifact);
         panic!("the staged write was expected to abort the process: {attempt:?}");
@@ -470,18 +487,18 @@ fn session_publication_sweeps_staging_file_left_by_an_aborted_writer() {
 
     let directory = test_directory();
     let output = directory.join("bindings.rs");
-    std::fs::write(&output, "old").unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    fs::write(&output, "old").unwrap();
+    let status = Command::new(env::current_exe().unwrap())
         .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, CHILD_ROLE)
         .env(DIRECTORY_ENV, &directory)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .unwrap();
     assert!(!status.success(), "the writer was expected to abort");
     let names = |directory: &Path| {
-        let mut names = std::fs::read_dir(directory)
+        let mut names = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
@@ -490,7 +507,7 @@ fn session_publication_sweeps_staging_file_left_by_an_aborted_writer() {
     };
     let left = names(&directory);
     assert_eq!(left.len(), 2, "aborted writer left {left:?}");
-    assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    assert_eq!(fs::read(&output).unwrap(), b"old");
 
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
         .unwrap()
@@ -500,9 +517,9 @@ fn session_publication_sweeps_staging_file_left_by_an_aborted_writer() {
     let attempt = session.publish_output(&artifact);
 
     assert!(attempt.failure.is_none(), "{:?}", attempt.failure);
-    assert_eq!(names(&directory), [std::ffi::OsString::from("bindings.rs")]);
+    assert_eq!(names(&directory), [OsString::from("bindings.rs")]);
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]
@@ -512,16 +529,16 @@ fn open_ir_rejects_fifo_replaced_after_snapshot_without_blocking() {
     const CHILD_ROLE: &str = "ir-fifo-replacement-child-v1";
     const TEST_NAME: &str = "publication::interface_tests::open_ir_rejects_fifo_replaced_after_snapshot_without_blocking";
 
-    if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         let directory = test_directory();
         let input = directory.join("schema.json");
-        std::fs::write(&input, "snapshot").unwrap();
+        fs::write(&input, "snapshot").unwrap();
         let session = PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&input), None, None)
             .unwrap()
             .acquire()
             .unwrap();
-        std::fs::remove_file(&input).unwrap();
-        let path = std::ffi::CString::new(input.as_os_str().as_encoded_bytes()).unwrap();
+        fs::remove_file(&input).unwrap();
+        let path = CString::new(input.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: `path` owns a NUL-terminated CString that remains alive through this
         // synchronous call, and `0o600` passes the FIFO permission bits to mkfifo.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
@@ -530,24 +547,24 @@ fn open_ir_rejects_fifo_replaced_after_snapshot_without_blocking() {
             Err(IrArtifactOpenError::Revalidation(_))
         ));
         drop(session);
-        std::fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(directory).unwrap();
         return;
     }
 
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap())
         .args(["--exact", TEST_NAME, "--nocapture"])
         .env(CHILD_ENV, CHILD_ROLE)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let timeout = Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
                 let kill = child.kill();
@@ -590,7 +607,7 @@ fn session_release_unlocks_despite_duplicated_descriptors() {
     );
     drop(next);
     drop(acquire().unwrap());
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]
@@ -604,19 +621,19 @@ fn inherited_guard_does_not_unlock_the_acquiring_process() {
     // acquiring PID differs from the process dropping the inherited copy.
     let inherited = ArtifactLock {
         file: parent.file.try_clone().unwrap(),
-        owner_pid: std::process::id().wrapping_add(1),
+        owner_pid: process::id().wrapping_add(1),
         path: parent.path.clone(),
     };
     drop(inherited);
     assert!(ArtifactLock::acquire(&output, key).is_err());
     drop(parent);
     drop(ArtifactLock::acquire(&output, key).unwrap());
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(target_os = "linux")]
 fn retained_reference_count(identity: &[u8]) -> usize {
-    std::fs::read_dir("/proc/self/fd")
+    fs::read_dir("/proc/self/fd")
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -637,7 +654,7 @@ fn identity_lock_retains_replaced_object_until_session_release() {
     let analysis = directory.join("analysis.json");
     let mut identities = Vec::new();
     for path in [&output, &report, &analysis] {
-        std::fs::write(path, "old contents").unwrap();
+        fs::write(path, "old contents").unwrap();
         identities.push(existing_file_identity(path).unwrap().unwrap());
     }
     identities.push(existing_file_identity(&directory).unwrap().unwrap());
@@ -677,14 +694,14 @@ fn identity_lock_retains_replaced_object_until_session_release() {
             .is_none()
     );
     let unrelated = directory.join("unrelated.rs");
-    std::fs::write(&unrelated, "unrelated contents").unwrap();
+    fs::write(&unrelated, "unrelated contents").unwrap();
     let independent =
         PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&unrelated), None)
             .unwrap()
             .acquire()
             .unwrap();
     drop(independent);
-    std::fs::remove_dir_all(&directory).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
     for identity in &identities {
         assert!(
             retained_reference_count(identity) > 1,
@@ -708,8 +725,8 @@ fn identity_reference_does_not_require_destination_read_permission() {
     use std::os::unix::fs::PermissionsExt;
     let directory = test_directory();
     let output = directory.join("unreadable.rs");
-    std::fs::write(&output, "old contents").unwrap();
-    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(&output, "old contents").unwrap();
+    fs::set_permissions(&output, Permissions::from_mode(0o000)).unwrap();
     let old_identity = existing_file_identity(&output).unwrap().unwrap();
     let witness = open_identity_reference(&output).unwrap();
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
@@ -732,13 +749,13 @@ fn identity_reference_does_not_require_destination_read_permission() {
         assert_eq!(current_identity, old_identity);
     }
     assert_eq!(
-        std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
         0
     );
     drop(session);
     assert_eq!(retained_reference_count(&old_identity), 1);
     drop(witness);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -746,7 +763,7 @@ fn identity_reference_does_not_require_destination_read_permission() {
 fn failed_lock_acquisition_releases_references_and_partial_locks() {
     let directory = test_directory();
     let output = directory.join("contended.rs");
-    std::fs::write(&output, "old contents").unwrap();
+    fs::write(&output, "old contents").unwrap();
     let old_identity = existing_file_identity(&output).unwrap().unwrap();
     let parent_identity = existing_file_identity(&directory).unwrap().unwrap();
     let plan =
@@ -764,18 +781,18 @@ fn failed_lock_acquisition_releases_references_and_partial_locks() {
         .acquire()
         .unwrap();
     drop(released);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 static DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn test_directory() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
+    let path = env::temp_dir().join(format!(
         "pyo3_bindgen_publication_interface_{}_{}",
-        std::process::id(),
+        process::id(),
         DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    std::fs::create_dir_all(&path).unwrap();
+    fs::create_dir_all(&path).unwrap();
     path
 }
 
@@ -800,15 +817,15 @@ fn codegen_policy_rejects_non_output_artifacts() {
 fn unchanged_comparison_rejects_a_replaced_open_handle() {
     let directory = test_directory();
     let output = directory.join("bindings.rs");
-    std::fs::write(&output, b"same bytes").unwrap();
+    fs::write(&output, b"same bytes").unwrap();
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
         .unwrap()
         .acquire()
         .unwrap();
-    let file = crate::artifact::open_regular_file(&output, true).unwrap();
+    let file = artifact::open_regular_file(&output, true).unwrap();
     session.revalidate_output_handle(&file, &output).unwrap();
-    std::fs::rename(&output, directory.join("old.rs")).unwrap();
-    std::fs::write(&output, b"same bytes").unwrap();
+    fs::rename(&output, directory.join("old.rs")).unwrap();
+    fs::write(&output, b"same bytes").unwrap();
     assert!(
         session
             .revalidate_output_handle(&file, &output)
@@ -817,7 +834,7 @@ fn unchanged_comparison_rejects_a_replaced_open_handle() {
     );
     drop(file);
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(windows)]
@@ -830,9 +847,9 @@ fn unchanged_read_only_output_is_accepted() {
     ))
     .unwrap();
     artifact.write(&output).unwrap();
-    let mut permissions = std::fs::metadata(&output).unwrap().permissions();
+    let mut permissions = fs::metadata(&output).unwrap().permissions();
     permissions.set_readonly(true);
-    std::fs::set_permissions(&output, permissions).unwrap();
+    fs::set_permissions(&output, permissions).unwrap();
     let session = PublicationPlan::snapshot(PublicationPolicy::cli(), None, Some(&output), None)
         .unwrap()
         .acquire()
@@ -847,7 +864,7 @@ fn unchanged_read_only_output_is_accepted() {
         Some(OperationCode::OutputCheckFailed)
     );
     drop(session);
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(all(feature = "__internal-test-hooks", any(unix, windows)))]
@@ -860,7 +877,7 @@ fn unchanged_publication_keeps_each_callers_durability_policy() {
     ))
     .unwrap();
     artifact.write(&output).unwrap();
-    let before = std::fs::metadata(&output).unwrap().modified().unwrap();
+    let before = fs::metadata(&output).unwrap().modified().unwrap();
     for policy in [PublicationPolicy::Cli, PublicationPolicy::Codegen] {
         for fault in [
             TestPublicationFailure::NotPublished,
@@ -913,14 +930,11 @@ fn unchanged_publication_keeps_each_callers_durability_policy() {
                     ));
                 }
             }
-            assert_eq!(std::fs::read(&output).unwrap(), artifact.bytes());
-            assert_eq!(
-                std::fs::metadata(&output).unwrap().modified().unwrap(),
-                before
-            );
+            assert_eq!(fs::read(&output).unwrap(), artifact.bytes());
+            assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), before);
         }
     }
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -988,13 +1002,13 @@ fn session_owns_locked_output_and_report_delivery() {
     assert_eq!(report_receipt.durability, expected_durability);
     drop(session);
 
-    assert_eq!(std::fs::read(&output).unwrap(), artifact.bytes());
-    let report_bytes = std::fs::read(&report_path).unwrap();
+    assert_eq!(fs::read(&output).unwrap(), artifact.bytes());
+    let report_bytes = fs::read(&report_path).unwrap();
     assert_eq!(report_receipt.bytes, report_bytes.len());
     assert_eq!(report_receipt.hash, crate::stable_hash(&report_bytes));
     let decoded: GenerationReport = serde_json::from_slice(&report_bytes).unwrap();
     assert_eq!(decoded, report);
-    std::fs::remove_dir_all(&directory).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
@@ -1004,7 +1018,7 @@ fn artifact_lock_set_emits_aggregate_counts() {
     const TEST_NAME: &str =
         "publication::interface_tests::artifact_lock_set_emits_aggregate_counts";
 
-    if std::env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
+    if env::var(CHILD_ENV).as_deref() == Ok(CHILD_ROLE) {
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .without_time()
@@ -1014,7 +1028,7 @@ fn artifact_lock_set_emits_aggregate_counts() {
             .with_ansi(false)
             .with_writer(io::stderr)
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _subscriber = subscriber::set_default(subscriber);
         let directory = test_directory();
         let output = directory.join("bindings.rs");
         let report = directory.join("report.json");
@@ -1024,11 +1038,11 @@ fn artifact_lock_set_emits_aggregate_counts() {
                 .acquire()
                 .unwrap();
         drop(session);
-        std::fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(directory).unwrap();
         return;
     }
 
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", TEST_NAME, "--nocapture"])
         .env(CHILD_ENV, CHILD_ROLE)
         .output()
@@ -1061,7 +1075,7 @@ fn session_exposes_owned_target_descriptors_and_opens_owned_ir() {
     let ir_path = directory.join("schema.json");
     let output_path = directory.join("bindings.rs");
     let report_path = directory.join("report.json");
-    std::fs::write(&ir_path, "{\"modules\":[]}").unwrap();
+    fs::write(&ir_path, "{\"modules\":[]}").unwrap();
 
     let plan = PublicationPlan::snapshot(
         PublicationPolicy::cli(),
@@ -1089,7 +1103,7 @@ fn session_exposes_owned_target_descriptors_and_opens_owned_ir() {
     assert_eq!(session_targets.output().unwrap().path(), output_path);
     assert_eq!(session_targets.report().unwrap().path(), report_path);
 
-    std::fs::remove_dir_all(&directory).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
@@ -1102,7 +1116,7 @@ fn cli_output_platform_unsupported_is_a_typed_durability_failure() {
         PublicationPolicy::Cli,
         Path::new("bindings.rs"),
         artifact.as_text(),
-        Ok(crate::artifact::ArtifactWriteReceipt {
+        Ok(ArtifactWriteReceipt {
             durability: ArtifactDurability::PlatformUnsupported,
         }),
         OperationCode::OutputWriteFailed,
@@ -1194,5 +1208,5 @@ fn codegen_policy_keeps_platform_unsupported_as_success() {
         })
     ));
     assert!(output.exists());
-    let _ = std::fs::remove_dir_all(directory);
+    let _ = fs::remove_dir_all(directory);
 }

@@ -2,13 +2,29 @@
 //! shadowed builtin rewrites, and `numpy` alias token rewriting.
 
 use super::Function;
-use crate::Result;
 use crate::annotation::{AnnotationForm, AnnotationObservation, AnnotationOutcome, ParseFacts};
 use crate::report::DomainDiagnostic;
 use crate::syntax::Path;
-use crate::typing::Type;
+use crate::typing::literal_union::FallbackReason;
+use crate::typing::{Type, literal_union};
+use crate::{Result, lexical, report};
+use pyo3::ffi::PyImport_GetModuleDict;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule, PyString, PyTuple, PyType};
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyCode;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyDelta;
+#[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
+use pyo3::types::PyFrame;
+#[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+use pyo3::types::PyFunction;
+#[cfg(not(PyPy))]
+use pyo3::types::PySuper;
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyCFunction, PyCapsule, PyComplex, PyDict, PyEllipsis, PyFloat,
+    PyFrozenSet, PyInt, PyList, PyModule, PyNone, PySet, PySlice, PyString, PyTraceback, PyTuple,
+    PyType,
+};
 
 impl Function {
     /// Observe an already-fetched annotation using concrete C-level value checks only.
@@ -105,10 +121,7 @@ impl Function {
         annotation: &Bound<'_, PyAny>,
         globals: Option<&Bound<'_, PyDict>>,
         enabled: bool,
-    ) -> (
-        Option<String>,
-        Option<crate::typing::literal_union::FallbackReason>,
-    ) {
+    ) -> (Option<String>, Option<FallbackReason>) {
         if !enabled {
             return (None, None);
         }
@@ -126,9 +139,9 @@ impl Function {
         } else {
             return Type::static_literal_union_observation(annotation, true);
         };
-        match crate::typing::literal_union::parse_static(&spelling) {
+        match literal_union::parse_static(&spelling) {
             Ok(plan) if plan.uses_helper() => (Some(spelling), None),
-            Err(reason) if crate::typing::literal_union::is_candidate_spelling(&spelling) => {
+            Err(reason) if literal_union::is_candidate_spelling(&spelling) => {
                 (Some(spelling), Some(reason))
             }
             Ok(_) | Err(_) => (None, None),
@@ -147,7 +160,7 @@ impl Function {
         typed_numpy: bool,
     ) -> Type {
         let Some(signature_chain) = signature_chain else {
-            crate::report::warn(
+            report::warn(
                 diagnostics,
                 "signature_annotation_source_untrusted",
                 diagnostic_path.to_py(),
@@ -160,7 +173,7 @@ impl Function {
         };
         let globals = Self::signature_annotation_globals(signature_chain);
         if annotation.is_instance_of::<PyString>() && globals.is_none() {
-            crate::report::warn(
+            report::warn(
                 diagnostics,
                 "signature_annotation_source_untrusted",
                 diagnostic_path.to_py(),
@@ -202,7 +215,7 @@ impl Function {
             Ok(annotation) => annotation,
             Err(error) => {
                 *parse_facts = ParseFacts::default();
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "live_annotation_parse_fallback",
                     diagnostic_path.to_py(),
@@ -321,7 +334,7 @@ impl Function {
             character == '_' || character.is_alphanumeric() || !character.is_ascii()
         };
         while index < bytes.len() {
-            if let Some(end) = crate::lexical::quoted_span_end(annotation, index) {
+            if let Some(end) = lexical::quoted_span_end(annotation, index) {
                 rewritten.push_str(&annotation[index..end]);
                 previous_character = annotation[index..end].chars().last();
                 previous_non_whitespace = previous_character;
@@ -442,36 +455,36 @@ impl Function {
                 }
             };
         }
-        exact!(pyo3::types::PyBool, "bool");
-        exact!(pyo3::types::PyByteArray, "bytearray");
-        exact!(pyo3::types::PyBytes, "bytes");
-        exact!(pyo3::types::PyComplex, "complex");
+        exact!(PyBool, "bool");
+        exact!(PyByteArray, "bytearray");
+        exact!(PyBytes, "bytes");
+        exact!(PyComplex, "complex");
         exact!(PyDict, "dict");
-        exact!(pyo3::types::PyEllipsis, "Ellipsis");
-        exact!(pyo3::types::PyFloat, "float");
-        exact!(pyo3::types::PyFrozenSet, "frozenset");
-        exact!(pyo3::types::PyInt, "int");
-        exact!(pyo3::types::PyList, "list");
-        exact!(pyo3::types::PyNone, "NoneType");
-        exact!(pyo3::types::PySet, "set");
-        exact!(pyo3::types::PySlice, "slice");
+        exact!(PyEllipsis, "Ellipsis");
+        exact!(PyFloat, "float");
+        exact!(PyFrozenSet, "frozenset");
+        exact!(PyInt, "int");
+        exact!(PyList, "list");
+        exact!(PyNone, "NoneType");
+        exact!(PySet, "set");
+        exact!(PySlice, "slice");
         exact!(PyString, "str");
         exact!(PyTuple, "tuple");
         exact!(PyType, "type");
-        exact!(pyo3::types::PyCapsule, "capsule");
-        exact!(pyo3::types::PyCFunction, "cfunction");
+        exact!(PyCapsule, "capsule");
+        exact!(PyCFunction, "cfunction");
         #[cfg(not(Py_LIMITED_API))]
-        exact!(pyo3::types::PyCode, "code");
+        exact!(PyCode, "code");
         #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
-        exact!(pyo3::types::PyFrame, "frame");
+        exact!(PyFrame, "frame");
         #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
-        exact!(pyo3::types::PyFunction, "function");
+        exact!(PyFunction, "function");
         exact!(PyModule, "module");
         #[cfg(not(PyPy))]
-        exact!(pyo3::types::PySuper, "super");
-        exact!(pyo3::types::PyTraceback, "traceback");
+        exact!(PySuper, "super");
+        exact!(PyTraceback, "traceback");
         #[cfg(not(Py_LIMITED_API))]
-        exact!(pyo3::types::PyDelta, "timedelta");
+        exact!(PyDelta, "timedelta");
         None
     }
 
@@ -505,7 +518,7 @@ impl Function {
         // reference, and the checked casts protect both concrete wrappers. Reading
         // this C-level dictionary lets identity verification avoid a replaceable
         // Python-level `sys.modules` attribute.
-        let modules = unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) };
+        let modules = unsafe { Bound::from_borrowed_ptr(py, PyImport_GetModuleDict()) };
         let modules = modules.cast_into::<PyDict>().ok()?;
         let canonical_module = modules.get_item(&module).ok().flatten()?;
         let canonical_module = canonical_module.cast_into::<PyModule>().ok()?;

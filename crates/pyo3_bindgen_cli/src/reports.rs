@@ -1,4 +1,5 @@
 use crate::args::Args;
+use crate::input::BareWarningSummary;
 use pyo3_bindgen::publication::Session;
 use pyo3_bindgen::{
     ArtifactStatus, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, RustArtifact,
@@ -40,7 +41,7 @@ const BARE_WARNING_SUMMARY_CODE: &str = "ir_bare_unknown_field_summary";
 
 pub(crate) fn attach_external_ir_warning_summary(
     report: &mut GenerationReport,
-    summary: &crate::input::BareWarningSummary,
+    summary: &BareWarningSummary,
 ) {
     attach_external_ir_warnings(report, &summary.paths);
     // Untruncated inputs keep their pre-cap report bytes; only a truncated warning set
@@ -233,17 +234,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{env, fs, process};
 
     static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn test_directory(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = env::temp_dir().join(format!(
             "pyo3_bindgen_report_recovery_{name}_{}_{}",
-            std::process::id(),
+            process::id(),
             TEST_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("create report recovery test directory");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create report recovery test directory");
         directory
     }
 
@@ -251,7 +253,7 @@ mod tests {
     fn recovery_without_report_path_is_a_noop() {
         let directory = test_directory("no_report");
         let ir = directory.join("schema.json");
-        std::fs::write(&ir, "schema").expect("write report recovery IR fixture");
+        fs::write(&ir, "schema").expect("write report recovery IR fixture");
         let publication =
             PublicationPlan::snapshot(PublicationPolicy::cli(), Some(&ir), None, None)
                 .expect("snapshot report recovery publication targets")
@@ -260,7 +262,7 @@ mod tests {
 
         write_report_recovery(&publication, &GenerationReport::empty())
             .expect("report recovery without a path succeeds");
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -268,7 +270,7 @@ mod tests {
         let directory = test_directory("shape");
         let ir = directory.join("schema.json");
         let report_path = directory.join("report.json");
-        std::fs::write(&ir, "schema").expect("write report recovery IR fixture");
+        fs::write(&ir, "schema").expect("write report recovery IR fixture");
         let publication = PublicationPlan::snapshot(
             PublicationPolicy::cli(),
             Some(&ir),
@@ -297,12 +299,12 @@ mod tests {
                 )
             );
         }
-        let report_text = std::fs::read_to_string(&report_path)
+        let report_text = fs::read_to_string(&report_path)
             .expect("recovery report is written to the requested path");
         let report: serde_json::Value =
             serde_json::from_str(&report_text).expect("recovery report is valid JSON");
         assert_eq!(report["outputs"], serde_json::json!([]));
         assert_eq!(report["diagnostics"][0]["code"], "ir_read_failed");
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 }

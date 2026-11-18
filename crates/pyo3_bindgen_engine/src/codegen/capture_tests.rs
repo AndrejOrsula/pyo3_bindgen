@@ -9,7 +9,21 @@ const SHADOW: &str = include_str!("../../tests/fixtures/capture/shadow.py");
 const GRAPH_DEFINITIONS: &str = include_str!("../../tests/fixtures/capture/graph_definitions.py");
 const GRAPH_EXPORTS: &str = include_str!("../../tests/fixtures/capture/graph_exports.py");
 
-use crate::bounded_consumer;
+use crate::annotation::AnnotationFacts;
+use crate::capture::{CaptureFailureKind, CaptureOptions};
+use crate::live_operation::LivePolicy;
+use crate::runtime_sentinels::TestAttributeRestore;
+use crate::schema::ImportIr;
+use crate::selection::SelectionOptions;
+use crate::typing::Type;
+use crate::{
+    bounded_consumer, enum_metadata, io_utils, live_operation, nested_metadata, runtime_sentinels,
+};
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::panic::AssertUnwindSafe;
+use std::time::Duration;
+use std::{env, fs, panic, str};
 
 fn config() -> Config {
     Config::builder()
@@ -41,7 +55,7 @@ fn capture_preparation_checks_structural_and_wall_limits() {
             ..GenerationBudget::default()
         },
         GenerationBudget {
-            max_wall_time: std::time::Duration::ZERO,
+            max_wall_time: Duration::ZERO,
             ..GenerationBudget::default()
         },
     ] {
@@ -78,14 +92,14 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
     });
     let failure = capture::project_metered(
         &[module],
-        &crate::annotation::AnnotationFacts::default(),
+        &AnnotationFacts::default(),
         &cfg,
         &[],
         &budget,
         false,
         false,
-        &std::collections::BTreeMap::new(),
-        &std::collections::BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
         false,
         false,
         false,
@@ -110,14 +124,14 @@ fn capture_projection_bounds_losses_and_guarded_module_depth() {
     });
     let failure = capture::project_metered(
         &[module],
-        &crate::annotation::AnnotationFacts::default(),
+        &AnnotationFacts::default(),
         &cfg,
         &[],
         &budget,
         false,
         false,
-        &std::collections::BTreeMap::new(),
-        &std::collections::BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
         false,
         false,
         false,
@@ -170,25 +184,22 @@ fn capture_hierarchy_iterator_failure_cannot_claim_complete_discovery() {
 fn capture_public_metadata_is_selected_bounded_and_preserves_mutations() {
     Python::initialize();
     let _stdlib_restore = Python::attach(|py| {
-        let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
-        crate::runtime_sentinels::prime(py).unwrap();
+        let permit = io_utils::acquire_python_runtime(py).unwrap();
+        runtime_sentinels::prime(py).unwrap();
         let inspect = py.import("inspect").unwrap();
-        let restore =
-            crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature").unwrap();
+        let restore = TestAttributeRestore::new(py, &inspect, "signature").unwrap();
         (restore, permit)
     });
     let cfg = config();
-    crate::live_operation::with_session(
-        crate::live_operation::LivePolicy::from_config(&cfg),
-        |_| {
-            Python::attach(|py| {
-                let metadata = py.import("importlib.metadata")?;
-                let original = metadata.getattr("version")?;
-                let inspect = py.import("inspect")?;
-                let fixture = PyModule::from_code(
-                    py,
-                    pyo3::ffi::c_str!(
-                        r#"
+    live_operation::with_session(LivePolicy::from_config(&cfg), |_| {
+        Python::attach(|py| {
+            let metadata = py.import("importlib.metadata")?;
+            let original = metadata.getattr("version")?;
+            let inspect = py.import("inspect")?;
+            let fixture = PyModule::from_code(
+                py,
+                pyo3::ffi::c_str!(
+                    r#"
 import inspect
 reads = []
 def version(name):
@@ -201,67 +212,66 @@ def version(name):
         raise RuntimeError('private package exception /secret/path')
     return '/private/package/path'
 "#
-                    ),
-                    pyo3::ffi::c_str!("capture_distribution_metadata.py"),
-                    pyo3::ffi::c_str!("capture_distribution_metadata"),
-                )?;
-                metadata.setattr("version", fixture.getattr("version")?)?;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let options = crate::capture::CaptureOptions::default()
-                        .with_distributions([
-                            "Capture_Good",
-                            "capture-long",
-                            "capture-nonstring",
-                            "capture-private",
-                            "capture-bad",
-                            "capture-good",
-                        ])
-                        .unwrap();
-                    let output = Codegen::new(cfg.clone())
-                        .with_capture(options)
+                ),
+                pyo3::ffi::c_str!("capture_distribution_metadata.py"),
+                pyo3::ffi::c_str!("capture_distribution_metadata"),
+            )?;
+            metadata.setattr("version", fixture.getattr("version")?)?;
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let options = CaptureOptions::default()
+                    .with_distributions([
+                        "Capture_Good",
+                        "capture-long",
+                        "capture-nonstring",
+                        "capture-private",
+                        "capture-bad",
+                        "capture-good",
+                    ])
+                    .unwrap();
+                let output = Codegen::new(cfg.clone())
+                    .with_capture(options)
+                    .unwrap()
+                    .module_from_str("", "capture_metadata_source")
+                    .unwrap()
+                    .capture()
+                    .unwrap();
+                assert_eq!(
+                    fixture
+                        .getattr("reads")
                         .unwrap()
-                        .module_from_str("", "capture_metadata_source")
-                        .unwrap()
-                        .capture()
-                        .unwrap();
+                        .extract::<Vec<String>>()
+                        .unwrap(),
+                    [
+                        "capture-bad",
+                        "capture-good",
+                        "capture-long",
+                        "capture-nonstring",
+                        "capture-private"
+                    ]
+                );
+                for package in output.manifest().packages() {
                     assert_eq!(
-                        fixture
-                            .getattr("reads")
-                            .unwrap()
-                            .extract::<Vec<String>>()
-                            .unwrap(),
-                        [
-                            "capture-bad",
-                            "capture-good",
-                            "capture-long",
-                            "capture-nonstring",
-                            "capture-private"
-                        ]
+                        package.version(),
+                        (package.distribution() == "capture-good").then_some("1.2.3+local")
                     );
-                    for package in output.manifest().packages() {
-                        assert_eq!(
-                            package.version(),
-                            (package.distribution() == "capture-good").then_some("1.2.3+local")
-                        );
-                    }
-                    let text = std::str::from_utf8(output.artifact().bytes()).unwrap();
-                    assert!(!text.contains("private package exception"));
-                    assert!(!text.contains("/private/"));
-                    assert!(!text.contains("/secret/"));
-                    assert!(!inspect.getattr("signature").unwrap().is_callable());
-                    assert_eq!(output.manifest().runtime().version(), {
-                        let version = py.version_info();
-                        (version.major, version.minor, version.patch)
-                    });
-                }));
-                metadata.setattr("version", original)?;
-                if let Err(panic) = result {
-                    std::panic::resume_unwind(panic);
                 }
-                Ok(())
-            })
-        },
-    )
+                let text = str::from_utf8(output.artifact().bytes()).unwrap();
+                assert!(!text.contains("private package exception"));
+                assert!(!text.contains("/private/"));
+                assert!(!text.contains("/secret/"));
+                assert!(!inspect.getattr("signature").unwrap().is_callable());
+                assert_eq!(output.manifest().runtime().version(), {
+                    let version = py.version_info();
+                    (version.major, version.minor, version.patch)
+                });
+            }));
+            metadata.setattr("version", original)?;
+            if let Err(panic) = result {
+                panic::resume_unwind(panic);
+            }
+            Ok(())
+        })
+    })
     .unwrap();
 }
 
@@ -300,11 +310,10 @@ fn capture_acquisition_records_omitted_nested_members() {
 fn capture_preparation_finishes_only_the_selected_dependency_pass() {
     Python::initialize();
     let _stdlib_restore = Python::attach(|py| {
-        let permit = crate::io_utils::acquire_python_runtime(py).unwrap();
-        crate::runtime_sentinels::prime(py).unwrap();
+        let permit = io_utils::acquire_python_runtime(py).unwrap();
+        runtime_sentinels::prime(py).unwrap();
         let inspect = py.import("inspect").unwrap();
-        let restore =
-            crate::runtime_sentinels::TestAttributeRestore::new(py, &inspect, "signature").unwrap();
+        let restore = TestAttributeRestore::new(py, &inspect, "signature").unwrap();
         (restore, permit)
     });
     for (dependencies, missing, fail_dependency) in [
@@ -317,164 +326,161 @@ fn capture_preparation_finishes_only_the_selected_dependency_pass() {
             generate_dependencies: dependencies,
             ..config()
         };
-        crate::live_operation::with_session(
-            crate::live_operation::LivePolicy::from_config(&cfg),
-            |_| {
-                Python::attach(|py| {
-                    let fixture = PyModule::from_code(
-                        py,
-                        &std::ffi::CString::new(include_str!(
-                            "../../tests/fixtures/capture/preparation.py"
-                        ))
+        live_operation::with_session(LivePolicy::from_config(&cfg), |_| {
+            Python::attach(|py| {
+                let fixture = PyModule::from_code(
+                    py,
+                    &CString::new(include_str!("../../tests/fixtures/capture/preparation.py"))
                         .unwrap(),
-                        pyo3::ffi::c_str!("capture_preparation.py"),
-                        pyo3::ffi::c_str!("capture_preparation"),
-                    )?;
-                    let context = fixture
-                        .getattr("modules")?
-                        .call1((missing, fail_dependency))?;
-                    let values = context.call_method0("__enter__")?;
-                    let module = values
-                        .get_item(0)?
-                        .cast_into::<PyModule>()
-                        .map_err(PyErr::from)?;
-                    let dependency = values.get_item(1)?;
-                    let signature = values.get_item(2)?;
-                    let inspect = py.import("inspect")?;
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
-                            assert_eq!(
-                                module
-                                    .getattr("_reads")
-                                    .unwrap()
-                                    .extract::<usize>()
-                                    .unwrap(),
-                                1
-                            );
-                            assert_eq!(
-                                dependency
-                                    .getattr("_reads")
-                                    .unwrap()
-                                    .extract::<usize>()
-                                    .unwrap(),
-                                0
-                            );
-                            let projected = codegen.prepare_capture().unwrap();
-                            assert_eq!(
-                                module
-                                    .getattr("_reads")
-                                    .unwrap()
-                                    .extract::<usize>()
-                                    .unwrap(),
-                                1
-                            );
-                            assert_eq!(
-                                dependency
-                                    .getattr("_reads")
-                                    .unwrap()
-                                    .extract::<usize>()
-                                    .unwrap(),
-                                usize::from(dependencies)
-                            );
-                            let event = |code: &str, path: &str| {
-                                projected.discovery.observations.iter().any(|observation| {
-                                    observation.code == code
-                                        && observation.path.as_deref() == Some(path)
-                                })
-                            };
-                            if dependencies {
-                                assert!(event(
-                                    "discovery_dependency_attempted",
-                                    "capture_preparation_dep.Item"
-                                ));
-                                assert!(event(
-                                    if fail_dependency {
-                                        "discovery_dependency_failed"
-                                    } else {
-                                        "discovery_dependency_emitted"
-                                    },
-                                    "capture_preparation_dep.Item",
-                                ));
-                            } else {
-                                assert_eq!((projected.discovery.observations).len(), 0);
-                                assert!(projected.discovery.complete);
-                            }
-                            if missing {
-                                assert!(event(
-                                    "discovery_dependency_failed",
-                                    "capture_preparation_absent.Missing"
-                                ));
-                            }
-                            if missing || fail_dependency {
-                                assert!(!projected.discovery.complete);
-                            }
-                            assert_eq!(
-                                projected.schema.modules.len(),
-                                if dependencies && !fail_dependency {
-                                    2
-                                } else {
-                                    1
-                                }
-                            );
-                            assert_eq!(
-                                projected.schema.modules[0].imports.len(),
-                                usize::from(dependencies && !fail_dependency)
-                            );
-                            if !dependencies || fail_dependency {
-                                assert!(
-                                    projected.losses.iter().any(|loss| loss.symbol
-                                        == "capture_preparation_root.Alias"
-                                        && loss.reason == LossReason::MissingImport)
-                                );
-                            }
+                    pyo3::ffi::c_str!("capture_preparation.py"),
+                    pyo3::ffi::c_str!("capture_preparation"),
+                )?;
+                let context = fixture
+                    .getattr("modules")?
+                    .call1((missing, fail_dependency))?;
+                let values = context.call_method0("__enter__")?;
+                let module = values
+                    .get_item(0)?
+                    .cast_into::<PyModule>()
+                    .map_err(PyErr::from)?;
+                let dependency = values.get_item(1)?;
+                let signature = values.get_item(2)?;
+                let inspect = py.import("inspect")?;
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
+                    assert_eq!(
+                        module
+                            .getattr("_reads")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        1
+                    );
+                    assert_eq!(
+                        dependency
+                            .getattr("_reads")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        0
+                    );
+                    let projected = codegen.prepare_capture().unwrap();
+                    assert_eq!(
+                        module
+                            .getattr("_reads")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        1
+                    );
+                    assert_eq!(
+                        dependency
+                            .getattr("_reads")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        usize::from(dependencies)
+                    );
+                    let event = |code: &str, path: &str| {
+                        projected.discovery.observations.iter().any(|observation| {
+                            observation.code == code && observation.path.as_deref() == Some(path)
+                        })
+                    };
+                    if dependencies {
+                        assert!(event(
+                            "discovery_dependency_attempted",
+                            "capture_preparation_dep.Item"
+                        ));
+                        assert!(event(
                             if fail_dependency {
-                                // A dependency that failed after inspecting its class must
-                                // not publish any of that class's observation facts.
-                                assert!(!projected.losses.iter().any(|loss| {
-                                    loss.symbol.starts_with("capture_preparation_dep.")
-                                }));
-                            }
-                            let portable = format!("{projected:?}");
-                            assert!(!portable.contains("private-diagnostic-value"));
-                            assert!(!portable.contains("/private/checkout"));
-                            let _serialized = serde_json::to_vec(&projected.schema).unwrap();
-                            Codegen::new(config())
-                                .modules_from_ir(projected.schema)
-                                .unwrap()
-                                .generate_artifact_with_report()
-                                .unwrap();
-                            assert_eq!(
-                                module
-                                    .getattr("_reads")
-                                    .unwrap()
-                                    .extract::<usize>()
-                                    .unwrap(),
-                                1
-                            );
-                            assert_eq!(
-                                dependency
-                                    .getattr("_reads")
-                                    .unwrap()
-                                    .extract::<usize>()
-                                    .unwrap(),
-                                usize::from(dependencies)
-                            );
-                            // Raw readback under the outer permit: no helper can restore
-                            // sentinels and hide the target's mutation before this assertion.
-                            assert_eq!(
-                                inspect.getattr("signature").unwrap().is(&signature),
-                                !fail_dependency,
-                            );
-                        }));
-                    context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                    if let Err(panic) = result {
-                        std::panic::resume_unwind(panic);
+                                "discovery_dependency_failed"
+                            } else {
+                                "discovery_dependency_emitted"
+                            },
+                            "capture_preparation_dep.Item",
+                        ));
+                    } else {
+                        assert_eq!((projected.discovery.observations).len(), 0);
+                        assert!(projected.discovery.complete);
                     }
-                    Ok(())
-                })
-            },
-        )
+                    if missing {
+                        assert!(event(
+                            "discovery_dependency_failed",
+                            "capture_preparation_absent.Missing"
+                        ));
+                    }
+                    if missing || fail_dependency {
+                        assert!(!projected.discovery.complete);
+                    }
+                    assert_eq!(
+                        projected.schema.modules.len(),
+                        if dependencies && !fail_dependency {
+                            2
+                        } else {
+                            1
+                        }
+                    );
+                    assert_eq!(
+                        projected.schema.modules[0].imports.len(),
+                        usize::from(dependencies && !fail_dependency)
+                    );
+                    if !dependencies || fail_dependency {
+                        assert!(
+                            projected
+                                .losses
+                                .iter()
+                                .any(|loss| loss.symbol == "capture_preparation_root.Alias"
+                                    && loss.reason == LossReason::MissingImport)
+                        );
+                    }
+                    if fail_dependency {
+                        // A dependency that failed after inspecting its class must
+                        // not publish any of that class's observation facts.
+                        assert!(
+                            !projected.losses.iter().any(|loss| {
+                                loss.symbol.starts_with("capture_preparation_dep.")
+                            })
+                        );
+                    }
+                    let portable = format!("{projected:?}");
+                    assert!(!portable.contains("private-diagnostic-value"));
+                    assert!(!portable.contains("/private/checkout"));
+                    let _serialized = serde_json::to_vec(&projected.schema).unwrap();
+                    Codegen::new(config())
+                        .modules_from_ir(projected.schema)
+                        .unwrap()
+                        .generate_artifact_with_report()
+                        .unwrap();
+                    assert_eq!(
+                        module
+                            .getattr("_reads")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        1
+                    );
+                    assert_eq!(
+                        dependency
+                            .getattr("_reads")
+                            .unwrap()
+                            .extract::<usize>()
+                            .unwrap(),
+                        usize::from(dependencies)
+                    );
+                    // Raw readback under the outer permit: no helper can restore
+                    // sentinels and hide the target's mutation before this assertion.
+                    assert_eq!(
+                        inspect.getattr("signature").unwrap().is(&signature),
+                        !fail_dependency,
+                    );
+                }));
+                context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+                if let Err(panic) = result {
+                    panic::resume_unwind(panic);
+                }
+                Ok(())
+            })
+        })
         .unwrap();
     }
 }
@@ -554,16 +560,16 @@ fn live_option_timing_compares_against_registration_snapshot() {
 #[test]
 fn capture_rejects_semantic_selection_before_capture_acquisition() {
     let codegen = Codegen::new(config())
-        .with_capture(crate::capture::CaptureOptions::default())
+        .with_capture(CaptureOptions::default())
         .unwrap()
-        .with_selection(crate::selection::SelectionOptions::new(["value"]))
+        .with_selection(SelectionOptions::new(["value"]))
         .unwrap()
         .module_from_str("def value(): return 1\n", "capture_selected")
         .unwrap();
     let failure = codegen
         .capture()
         .expect_err("capture cannot encode configured semantic selection");
-    assert_eq!(failure.kind(), crate::capture::CaptureFailureKind::Engine);
+    assert_eq!(failure.kind(), CaptureFailureKind::Engine);
     assert_eq!(failure.code(), "capture_failed");
     assert!(matches!(
         failure.error(),
@@ -677,7 +683,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
     assert_eq!(exports.prelude, ["Renamed", "echo"]);
     assert_eq!(
         exports.imports,
-        [crate::schema::ImportIr {
+        [ImportIr {
             origin: "capture_graph_definitions.Item".into(),
             target: "capture_graph_exports.Renamed".into(),
         }]
@@ -727,7 +733,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
         .unwrap();
     let mut consumer = bounded_consumer::OwnedTempDir::allocate("capture_graph").unwrap();
     let src = consumer.path().join("src");
-    std::fs::create_dir(&src).unwrap();
+    fs::create_dir(&src).unwrap();
     for (name, contents) in [
         ("replay.rs", replay.artifact.contents()),
         ("definitions.py", GRAPH_DEFINITIONS),
@@ -737,7 +743,7 @@ fn capture_graph_removes_missing_imports_and_prelude_exports() {
             include_str!("../../tests/fixtures/capture/graph_consumer.rs"),
         ),
     ] {
-        std::fs::write(src.join(name), contents).unwrap();
+        fs::write(src.join(name), contents).unwrap();
     }
     run_capture_consumer(&mut consumer, "capture-graph-consumer-ok");
 }
@@ -797,7 +803,7 @@ fn capture_graph_keeps_alias_chains_and_synthetic_parents() {
         generate_preludes: false,
         ..Config::default()
     };
-    let mut facts = crate::annotation::AnnotationFacts::default();
+    let mut facts = AnnotationFacts::default();
     let shared = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
     let modules = schema
         .modules
@@ -878,12 +884,7 @@ fn capture_graph_refuses_cyclic_and_ambiguous_aliases() {
             .into_iter()
             .map(|(origin, target)| Import::new(Path::from_py(origin), Path::from_py(target)))
             .collect();
-        let error = capture::project(
-            &[module],
-            &crate::annotation::AnnotationFacts::default(),
-            &cfg,
-        )
-        .unwrap_err();
+        let error = capture::project(&[module], &AnnotationFacts::default(), &cfg).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
 }
@@ -922,12 +923,7 @@ fn capture_graph_refuses_malformed_missing_edges_before_repair() {
             .imports
             .push(Import::new(Path::from_py(origin), Path::from_py(target)));
         module.prelude = prelude.into_iter().map(Ident::from_py).collect();
-        let error = capture::project(
-            &[module],
-            &crate::annotation::AnnotationFacts::default(),
-            &cfg,
-        )
-        .unwrap_err();
+        let error = capture::project(&[module], &AnnotationFacts::default(), &cfg).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
 }
@@ -1075,136 +1071,128 @@ fn capture_metadata_follows_recovered_exports_and_discards_failed_children() {
         traverse_submodules: true,
         ..config()
     };
-    crate::live_operation::with_session(
-        crate::live_operation::LivePolicy::from_config(&cfg),
-        |_| {
-            Python::attach(|py| {
-                let fixture = PyModule::from_code(
-                    py,
-                    &std::ffi::CString::new(include_str!(
-                        "../../tests/fixtures/capture/acquisition.py"
-                    ))
-                    .unwrap(),
-                    pyo3::ffi::c_str!("capture_acquisition_setup.py"),
-                    pyo3::ffi::c_str!("capture_acquisition_setup"),
-                )?;
-                let context = fixture.getattr("package")?.call0()?;
-                let module = context
-                    .call_method0("__enter__")?
-                    .cast_into::<PyModule>()
-                    .map_err(PyErr::from)?;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
-                    let facts = codegen.annotation_facts.capture().unwrap();
-                    for (path, member) in [
-                        ("wrapped", CaptureMember::Definition),
-                        ("wrapped.echo", CaptureMember::Callable),
-                        ("wrapped.value", CaptureMember::Getter),
-                        ("wrapped.value", CaptureMember::Setter),
-                        ("function", CaptureMember::Callable),
-                        ("enumeration", CaptureMember::Definition),
-                    ] {
-                        let key = CaptureKey {
-                            path: format!("capture_recovery.{path}"),
-                            member,
-                        };
-                        assert_eq!(
-                            facts.observations[&key].ownership,
-                            QualifiedOwnership::FitsBinding
-                        );
-                    }
-                    assert!(
-                        facts
-                            .observations
-                            .keys()
-                            .all(|key| !key.path.contains(".broken.")
-                                && !key.path.contains(".Unrecovered")
-                                && !key.path.contains(".unrecovered")
-                                && !key.path.contains(".Holder"))
+    live_operation::with_session(LivePolicy::from_config(&cfg), |_| {
+        Python::attach(|py| {
+            let fixture = PyModule::from_code(
+                py,
+                &CString::new(include_str!("../../tests/fixtures/capture/acquisition.py")).unwrap(),
+                pyo3::ffi::c_str!("capture_acquisition_setup.py"),
+                pyo3::ffi::c_str!("capture_acquisition_setup"),
+            )?;
+            let context = fixture.getattr("package")?.call0()?;
+            let module = context
+                .call_method0("__enter__")?
+                .cast_into::<PyModule>()
+                .map_err(PyErr::from)?;
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let codegen = capture_codegen(cfg.clone()).module(&module).unwrap();
+                let facts = codegen.annotation_facts.capture().unwrap();
+                for (path, member) in [
+                    ("wrapped", CaptureMember::Definition),
+                    ("wrapped.echo", CaptureMember::Callable),
+                    ("wrapped.value", CaptureMember::Getter),
+                    ("wrapped.value", CaptureMember::Setter),
+                    ("function", CaptureMember::Callable),
+                    ("enumeration", CaptureMember::Definition),
+                ] {
+                    let key = CaptureKey {
+                        path: format!("capture_recovery.{path}"),
+                        member,
+                    };
+                    assert_eq!(
+                        facts.observations[&key].ownership,
+                        QualifiedOwnership::FitsBinding
                     );
-                    assert!(
-                        codegen.modules[0]
-                            .diagnostics
-                            .iter()
-                            .any(|diagnostic| diagnostic.code.as_str()
-                                == "discovery_submodule_failed")
-                    );
-                    let projected =
-                        capture::project(&codegen.modules, &codegen.annotation_facts, &cfg)
-                            .unwrap();
-                    assert!(!projected.discovery.complete);
-                    for (code, path) in [
-                        ("discovery_submodule_failed", "capture_recovery.broken"),
-                        ("discovery_submodule_truncated", "capture_recovery.wrapped"),
-                    ] {
-                        assert!(projected.discovery.observations.iter().any(|event| {
-                            event.code == code && event.path.as_deref() == Some(path)
-                        }));
-                    }
-                    let recovered = projected.schema.modules[0]
-                        .classes
-                        .iter()
-                        .find(|class| class.name == "capture_recovery.wrapped")
-                        .unwrap();
-                    assert!(
-                        recovered
-                            .methods
-                            .iter()
-                            .any(|method| method.name == "capture_recovery.wrapped.echo")
-                    );
-                    assert!(
-                        recovered
-                            .properties
-                            .iter()
-                            .any(|property| property.name == "capture_recovery.wrapped.value")
-                    );
-                    // The recovered callable's unqualified Token belongs to
-                    // its original module, whose other definitions were omitted.
-                    // A different Token in the destination must not capture it.
-                    let function = projected.schema.modules[0]
-                        .functions
-                        .iter()
-                        .find(|function| function.name == "capture_recovery.function")
-                        .unwrap();
-                    assert_eq!(function.params[0].annotation, "typing.Any");
-                    assert_eq!(function.return_type, "typing.Any");
-                    assert!(projected.losses.contains(&Loss {
-                        symbol: "capture_recovery.function".into(),
-                        position: Position::Return,
-                        reason: LossReason::AnnotationNotRepresentable
-                    }));
-                    let replay = Codegen::new(cfg.clone())
-                        .with_generation_options(GenerationOptions::new().with_call_builders(true))
-                        .modules_from_ir(projected.schema)
-                        .unwrap()
-                        .generate_artifact_with_report()
-                        .unwrap();
-                    let mut consumer =
-                        bounded_consumer::OwnedTempDir::allocate("capture_recovery").unwrap();
-                    std::fs::create_dir(consumer.path().join("src")).unwrap();
-                    for (name, source) in [
-                        ("replay.rs", replay.artifact.contents()),
-                        (
-                            "acquisition.py",
-                            include_str!("../../tests/fixtures/capture/acquisition.py"),
-                        ),
-                        (
-                            "main.rs",
-                            include_str!("../../tests/fixtures/capture/recovery_consumer.rs"),
-                        ),
-                    ] {
-                        std::fs::write(consumer.path().join("src").join(name), source).unwrap();
-                    }
-                    run_capture_consumer(&mut consumer, "capture-recovery-consumer-ok");
-                }));
-                context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                if let Err(panic) = result {
-                    std::panic::resume_unwind(panic);
                 }
-                Ok(())
-            })
-        },
-    )
+                assert!(
+                    facts
+                        .observations
+                        .keys()
+                        .all(|key| !key.path.contains(".broken.")
+                            && !key.path.contains(".Unrecovered")
+                            && !key.path.contains(".unrecovered")
+                            && !key.path.contains(".Holder"))
+                );
+                assert!(
+                    codegen.modules[0]
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.code.as_str() == "discovery_submodule_failed")
+                );
+                let projected =
+                    capture::project(&codegen.modules, &codegen.annotation_facts, &cfg).unwrap();
+                assert!(!projected.discovery.complete);
+                for (code, path) in [
+                    ("discovery_submodule_failed", "capture_recovery.broken"),
+                    ("discovery_submodule_truncated", "capture_recovery.wrapped"),
+                ] {
+                    assert!(projected.discovery.observations.iter().any(|event| {
+                        event.code == code && event.path.as_deref() == Some(path)
+                    }));
+                }
+                let recovered = projected.schema.modules[0]
+                    .classes
+                    .iter()
+                    .find(|class| class.name == "capture_recovery.wrapped")
+                    .unwrap();
+                assert!(
+                    recovered
+                        .methods
+                        .iter()
+                        .any(|method| method.name == "capture_recovery.wrapped.echo")
+                );
+                assert!(
+                    recovered
+                        .properties
+                        .iter()
+                        .any(|property| property.name == "capture_recovery.wrapped.value")
+                );
+                // The recovered callable's unqualified Token belongs to
+                // its original module, whose other definitions were omitted.
+                // A different Token in the destination must not capture it.
+                let function = projected.schema.modules[0]
+                    .functions
+                    .iter()
+                    .find(|function| function.name == "capture_recovery.function")
+                    .unwrap();
+                assert_eq!(function.params[0].annotation, "typing.Any");
+                assert_eq!(function.return_type, "typing.Any");
+                assert!(projected.losses.contains(&Loss {
+                    symbol: "capture_recovery.function".into(),
+                    position: Position::Return,
+                    reason: LossReason::AnnotationNotRepresentable
+                }));
+                let replay = Codegen::new(cfg.clone())
+                    .with_generation_options(GenerationOptions::new().with_call_builders(true))
+                    .modules_from_ir(projected.schema)
+                    .unwrap()
+                    .generate_artifact_with_report()
+                    .unwrap();
+                let mut consumer =
+                    bounded_consumer::OwnedTempDir::allocate("capture_recovery").unwrap();
+                fs::create_dir(consumer.path().join("src")).unwrap();
+                for (name, source) in [
+                    ("replay.rs", replay.artifact.contents()),
+                    (
+                        "acquisition.py",
+                        include_str!("../../tests/fixtures/capture/acquisition.py"),
+                    ),
+                    (
+                        "main.rs",
+                        include_str!("../../tests/fixtures/capture/recovery_consumer.rs"),
+                    ),
+                ] {
+                    fs::write(consumer.path().join("src").join(name), source).unwrap();
+                }
+                run_capture_consumer(&mut consumer, "capture-recovery-consumer-ok");
+            }));
+            context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
+            if let Err(panic) = result {
+                panic::resume_unwind(panic);
+            }
+            Ok(())
+        })
+    })
     .unwrap();
 }
 
@@ -1496,7 +1484,7 @@ fn capture_replay_runs_in_both_consumer_editions() {
         let module = format!("capture_runtime_{tag}");
         let cfg = config();
         let codegen = Codegen::new(cfg.clone())
-            .with_capture(crate::capture::CaptureOptions::default().with_allow_partial(true))
+            .with_capture(CaptureOptions::default().with_allow_partial(true))
             .unwrap()
             .module_from_str(source, &module)
             .unwrap();
@@ -1562,8 +1550,7 @@ pyo3 = {{ version = "={}", default-features = false, features = ["auto-initializ
             ),
         )
         .unwrap();
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["run", "--offline", "--quiet"])
             .current_dir(consumer.path())
@@ -1726,11 +1713,11 @@ fn capture_native_handle_types_cannot_be_shadowed_by_local_classes() {
     let callback = Function::parse_ir_annotation(&function.params[0].annotation, &scope).unwrap();
     let namespace = Function::parse_ir_annotation(&function.params[1].annotation, &scope).unwrap();
     if cfg!(Py_3_14) {
-        assert_eq!(callback, crate::typing::Type::PyAny);
-        assert_eq!(namespace, crate::typing::Type::PyAny);
+        assert_eq!(callback, Type::PyAny);
+        assert_eq!(namespace, Type::PyAny);
     } else {
-        assert!(matches!(callback, crate::typing::Type::PyFunction { .. }));
-        assert_eq!(namespace, crate::typing::Type::PyModule);
+        assert!(matches!(callback, Type::PyFunction { .. }));
+        assert_eq!(namespace, Type::PyModule);
     }
 }
 
@@ -1821,11 +1808,11 @@ impl Codegen {
             &budget,
         )?;
         if self.cfg.generate_dependencies {
-            let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
+            let policy = LivePolicy::from_config(&self.cfg);
             let mut observations = Vec::new();
             let mut remaining_members =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
-            let acquired = crate::live_operation::with_session(policy, |session| {
+                enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
+            let acquired = live_operation::with_session(policy, |session| {
                 session.discover_dependencies_with_enum_values(
                     &self.cfg,
                     &self.modules,
@@ -1836,7 +1823,7 @@ impl Codegen {
                 )
             })?;
             self.enum_value_members_acquired =
-                crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
             self.retain_live_enum_observations(observations)?;
             self.modules.extend(acquired.modules);
             self.dependency_diagnostics.extend(acquired.diagnostics);
@@ -1844,7 +1831,7 @@ impl Codegen {
         let nested_owners = self
             .nested_classes_active()
             .then(|| {
-                crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
+                nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
                     PyBindgenError::CodegenError(format!(
                         "live nested class ownership is invalid: {error}"
                     ))

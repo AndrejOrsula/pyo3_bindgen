@@ -11,13 +11,17 @@ use super::{
 };
 use crate::Result;
 use crate::annotation::{self as acquired, AnnotationFacts, AnnotationObservation};
-use crate::emission::EmissionDecisions;
+use crate::emission::{
+    AsyncTaskAnalysisDecision, EmissionDecisions, EnumMappingDecision, OverloadAnalysisGroup,
+};
 use crate::resource::{BudgetTracker, ResourceKind, ResourcePhase};
+use crate::syntax::common::function_definition;
 use crate::syntax::common::function_definition::{
     EmittedSignature, MemberKind, MemberLocation, SignatureResult,
 };
 use crate::typing::Type;
 use crate::typing::into_rs::{LoweredType, Mapping, Resolution};
+use crate::typing::literal_union::FallbackReason;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -101,12 +105,8 @@ impl GenerationAnalysis {
                     origin: export.origin.to_rs(),
                     target: export.target.to_rs(),
                     kind: match export.kind {
-                        crate::syntax::common::function_definition::ExportKind::Import => {
-                            ExportKind::Import
-                        }
-                        crate::syntax::common::function_definition::ExportKind::Prelude => {
-                            ExportKind::Prelude
-                        }
+                        function_definition::ExportKind::Import => ExportKind::Import,
+                        function_definition::ExportKind::Prelude => ExportKind::Prelude,
                     },
                 });
             }
@@ -139,7 +139,7 @@ impl GenerationAnalysis {
 }
 
 fn project_enum_mappings(
-    mappings: Option<&[crate::emission::EnumMappingDecision]>,
+    mappings: Option<&[EnumMappingDecision]>,
     meter: &mut Meter<'_>,
 ) -> Result<Option<Vec<AnalyzedEnumMapping>>> {
     let Some(mappings) = mappings else {
@@ -210,7 +210,7 @@ fn project_enum_mappings(
 }
 
 fn project_overloads(
-    groups: Option<&[crate::emission::OverloadAnalysisGroup]>,
+    groups: Option<&[OverloadAnalysisGroup]>,
     meter: &mut Meter<'_>,
 ) -> Result<Option<Vec<AnalyzedOverloadGroup>>> {
     let Some(groups) = groups else {
@@ -554,7 +554,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn async_tasks(&mut self, tasks: &[crate::emission::AsyncTaskAnalysisDecision]) -> Result<()> {
+    fn async_tasks(&mut self, tasks: &[AsyncTaskAnalysisDecision]) -> Result<()> {
         for task in tasks {
             if !self.selection.matches(&task.source)? {
                 continue;
@@ -1092,7 +1092,7 @@ mod async_task_tests {
     use super::*;
 
     thread_local! {
-        static POSITION_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static POSITION_PROBES: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(super) fn count_position_probe() {
@@ -1104,6 +1104,8 @@ mod async_task_tests {
         AsyncTaskAnalysisDecision, AsyncTaskAnalysisLocation, AsyncTaskAnalysisParameter,
     };
     use crate::planning::LocalTypes;
+    use std::cell::Cell;
+    use std::iter;
 
     fn mapping(
         bound_symbol: &str,
@@ -1160,8 +1162,8 @@ mod async_task_tests {
             .unwrap()
             .with_definition(canonical_enum);
         let enum_types = LocalTypes::from_maps(
-            Rc::new(std::iter::once((Path::from_py("PublicMode"), enum_alias.clone())).collect()),
-            Rc::new(std::iter::once((Path::from_py("consumer.PublicMode"), enum_alias)).collect()),
+            Rc::new(iter::once((Path::from_py("PublicMode"), enum_alias.clone())).collect()),
+            Rc::new(iter::once((Path::from_py("consumer.PublicMode"), enum_alias)).collect()),
             None,
         )
         .in_module(Path::from_py("consumer"))
@@ -1504,7 +1506,7 @@ mod async_task_tests {
                             == Some(format!("value{ordinal}").as_str()))
                 );
             }
-            counts.push((scanned_visits, POSITION_PROBES.with(std::cell::Cell::get)));
+            counts.push((scanned_visits, POSITION_PROBES.with(Cell::get)));
         }
         assert_eq!(counts, [(64 * 129, 64), (128 * 257, 128)]);
     }
@@ -1790,17 +1792,13 @@ fn reasons(
         Mapping::MissingCollectionWrapper => Reason::CollectionWrapperUnavailable,
         Mapping::LiteralUnion => Reason::Mapped,
         Mapping::LiteralUnionFallback(reason) => match reason {
-            crate::typing::literal_union::FallbackReason::Overlapping => {
-                Reason::LiteralUnionAmbiguous
-            }
-            crate::typing::literal_union::FallbackReason::TooManyBranches
-            | crate::typing::literal_union::FallbackReason::TooManyLiteralValues
-            | crate::typing::literal_union::FallbackReason::TooDeep => Reason::LiteralUnionLimit,
-            crate::typing::literal_union::FallbackReason::Empty
-            | crate::typing::literal_union::FallbackReason::UnsupportedSyntax
-            | crate::typing::literal_union::FallbackReason::UnsupportedScalar => {
-                Reason::LiteralUnionUnsupported
-            }
+            FallbackReason::Overlapping => Reason::LiteralUnionAmbiguous,
+            FallbackReason::TooManyBranches
+            | FallbackReason::TooManyLiteralValues
+            | FallbackReason::TooDeep => Reason::LiteralUnionLimit,
+            FallbackReason::Empty
+            | FallbackReason::UnsupportedSyntax
+            | FallbackReason::UnsupportedScalar => Reason::LiteralUnionUnsupported,
         },
         #[cfg(feature = "numpy")]
         Mapping::Numpy => Reason::NumpyUntyped,

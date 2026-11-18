@@ -3,7 +3,9 @@
 mod owned_temp;
 
 use assert_cmd::cargo::cargo_bin_cmd;
+use jsonschema::draft202012;
 use owned_temp::TempDir;
+use predicates::str;
 use serde_json::Value;
 use std::fs;
 use std::time::Duration;
@@ -59,9 +61,7 @@ fn typed_numpy_flag_is_gated_by_the_existing_cargo_feature() {
             .args(["--ir", "schema.json", "--typed-numpy"])
             .assert()
             .code(2)
-            .stderr(predicates::str::contains(
-                "unexpected argument '--typed-numpy'",
-            ));
+            .stderr(str::contains("unexpected argument '--typed-numpy'"));
         command(&directory)
             .args([
                 "capture",
@@ -71,9 +71,7 @@ fn typed_numpy_flag_is_gated_by_the_existing_cargo_feature() {
             ])
             .assert()
             .code(2)
-            .stderr(predicates::str::contains(
-                "unexpected argument '--typed-numpy'",
-            ));
+            .stderr(str::contains("unexpected argument '--typed-numpy'"));
         assert!(!baseline.contains("::numpy::PyArray2<"));
     }
 }
@@ -101,9 +99,10 @@ fn typed_numpy_analysis_uses_type_family_only_with_numpy_feature() {
         "analysis.json",
     ]);
     if !cfg!(feature = "numpy") {
-        typed.assert().code(2).stderr(predicates::str::contains(
-            "unexpected argument '--typed-numpy'",
-        ));
+        typed
+            .assert()
+            .code(2)
+            .stderr(str::contains("unexpected argument '--typed-numpy'"));
         return;
     }
     let result = typed.assert().code(if cfg!(unix) { 0 } else { 3 });
@@ -118,8 +117,7 @@ fn typed_numpy_analysis_uses_type_family_only_with_numpy_feature() {
         assert_eq!(analysis["options"]["type_families"]["numpy_dtype_rank"], 1);
         let schema: Value = serde_json::from_str(include_str!("../../../schemas/analysis.json"))
             .expect("analysis schema fixture must be valid JSON");
-        let validator =
-            jsonschema::draft202012::new(&schema).expect("analysis schema fixture must compile");
+        let validator = draft202012::new(&schema).expect("analysis schema fixture must compile");
         validator
             .validate(&analysis)
             .expect("typed analysis output must satisfy the schema");
@@ -138,9 +136,7 @@ fn typed_numpy_flag_reaches_live_registration() {
             .args(["--module-name", "typed_numpy_live", "--typed-numpy"])
             .assert()
             .code(2)
-            .stderr(predicates::str::contains(
-                "unexpected argument '--typed-numpy'",
-            ));
+            .stderr(str::contains("unexpected argument '--typed-numpy'"));
         return;
     }
     let directory = fixture();

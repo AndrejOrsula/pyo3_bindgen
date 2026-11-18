@@ -7,11 +7,11 @@ use super::{
     SelectionCause, SelectionFallback, SelectionProfile, SelectionSurface, SemanticManifest,
     SourceIdentity, SourceInputHash, TypeAliasSurface, WrapperSurface,
 };
-use crate::Config;
 use crate::annotation::{CallableKind, CallableObservations};
-use crate::emission::{EmissionDecisions, EmittedBindings};
+use crate::emission::{EmissionDecisions, EmissionPolicy, EmittedBindings};
 use crate::normalized::NormalizedGraph;
-use crate::planning::Path;
+use crate::planning::{Ident, Path};
+use crate::report::{EnumReport, GenerationReport};
 use crate::resource::{BudgetTracker, ResourcePhase};
 use crate::selection::enum_source_facts::EnumSourceFacts;
 use crate::selection::meter::SelectionMeter;
@@ -20,9 +20,13 @@ use crate::selection::source::{
 };
 use crate::selection::{Cause, Extent, FallbackReason, ReferencedTypes, Request};
 use crate::syntax::{self, PyEnum};
+use crate::{Config, analysis};
 use quote::ToTokens;
 use sha2::{Digest, Sha256};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
+use syn::punctuated::Punctuated;
 
 pub(super) fn from_selected(
     emitted: &EmittedBindings,
@@ -30,7 +34,7 @@ pub(super) fn from_selected(
     config: &Config,
     graph: &NormalizedGraph,
     enum_sources: &[EnumSourceFacts],
-    policy: &crate::emission::EmissionPolicy,
+    policy: &EmissionPolicy,
     budget: &BudgetTracker,
 ) -> crate::Result<SemanticManifest> {
     let mut meter = ManifestMeter::new(budget);
@@ -82,7 +86,7 @@ pub(super) fn from_selected(
             referenced_types: referenced_types_name(request.referenced_types).to_owned(),
             config: config_copy,
             call_builders,
-            type_families: has_type_families.then(|| std::mem::take(&mut type_families)),
+            type_families: has_type_families.then(|| mem::take(&mut type_families)),
         };
 
         let mut interfaces = Vec::new();
@@ -144,7 +148,7 @@ pub(super) fn from_selected(
         }
         source_hashes.sort_by(|left, right| left.path.cmp(&right.path));
         let mut effective_features = Vec::new();
-        for feature in crate::analysis::effective_features() {
+        for feature in analysis::effective_features() {
             meter.node()?;
             effective_features.push(feature.to_owned());
         }
@@ -1091,7 +1095,7 @@ fn collect_builders(
                 decision
                     .rust_module_segments
                     .iter()
-                    .map(|segment| crate::planning::Ident::from_rs(segment))
+                    .map(|segment| Ident::from_rs(segment))
                     .collect::<Vec<_>>()
                     .as_slice(),
             ));
@@ -1142,10 +1146,10 @@ fn collect_builders(
                 parameters,
             };
             match builders.entry(path.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
+                Entry::Vacant(entry) => {
                     entry.insert(surface);
                 }
-                std::collections::btree_map::Entry::Occupied(entry) => {
+                Entry::Occupied(entry) => {
                     if entry.get() != &surface {
                         return Err(missing_surface(&format!("conflicting builder {path}")));
                     }
@@ -1333,7 +1337,7 @@ fn collect_callables(
                 parameters: Vec::new(),
                 rust_paths: Vec::new(),
                 source_member: observation.map(|value| {
-                    crate::analysis::canonical_member(facts, observed, &value.source_member).0
+                    analysis::canonical_member(facts, observed, &value.source_member).0
                 }),
                 exposures: Vec::new(),
             });
@@ -1341,7 +1345,7 @@ fn collect_callables(
             entry.exposures.extend(exposures);
             if entry.source_member.is_none() {
                 entry.source_member = observation.map(|value| {
-                    crate::analysis::canonical_member(facts, observed, &value.source_member).0
+                    analysis::canonical_member(facts, observed, &value.source_member).0
                 });
             }
             if signature.signature_ordinal.is_none() {
@@ -1475,7 +1479,7 @@ fn collect_wrappers(
 
 fn collect_enums(
     graph: &NormalizedGraph,
-    report: &crate::report::GenerationReport,
+    report: &GenerationReport,
     items: &AstIndex<'_>,
     source: &SourceSelection,
     enum_sources: &[EnumSourceFacts],
@@ -1569,7 +1573,7 @@ fn enum_source(
 
 fn enum_surface(
     py_enum: &PyEnum,
-    report: &crate::report::EnumReport,
+    report: &EnumReport,
     items: &AstIndex<'_>,
     source_facts: &BTreeMap<&str, &EnumSourceFacts>,
     meter: &mut ManifestMeter<'_>,
@@ -1892,9 +1896,9 @@ fn derives(attrs: &[syn::Attribute]) -> Vec<String> {
         if !attribute.path().is_ident("derive") {
             continue;
         }
-        let Ok(values) = attribute.parse_args_with(
-            syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-        ) else {
+        let Ok(values) =
+            attribute.parse_args_with(Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+        else {
             continue;
         };
         output.extend(values.into_iter().map(|value| tokens(&value)));

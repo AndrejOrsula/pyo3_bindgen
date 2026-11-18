@@ -1,8 +1,8 @@
 //! Runtime coverage for identity-preserving Python dictionary arguments.
 
 use pyo3_bindgen_engine::{Codegen, Config};
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -121,7 +121,7 @@ fn main() -> pyo3::PyResult<()> {
 "#,
     )
     .expect("write consumer main");
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(root)

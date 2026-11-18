@@ -21,6 +21,7 @@ use bindings::{
 };
 pub(super) use guards::selected_branch;
 use inheritance::materialize_inherited_special_methods;
+use std::mem;
 
 pub(super) fn lower_all(
     files: &BTreeMap<String, AcquiredFile>,
@@ -219,7 +220,7 @@ impl ModuleContext<'_> {
         &mut self,
         module_collisions: &BTreeMap<String, bindings::ModuleDefinitionCollision<'_>>,
     ) {
-        let top_overloads = std::mem::take(&mut self.top_overloads);
+        let top_overloads = mem::take(&mut self.top_overloads);
         let overloaded_paths = top_overloads.keys().cloned().collect::<BTreeSet<_>>();
         self.finish_overloads(top_overloads);
         self.module

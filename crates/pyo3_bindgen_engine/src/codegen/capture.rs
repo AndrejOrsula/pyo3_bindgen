@@ -1,6 +1,9 @@
 use super::{Codegen, SourceMode};
-use crate::PyBindgenError;
+use crate::capture::{self as ir_capture, CaptureFailure, CaptureOutput};
+use crate::live_operation::LivePolicy;
 use crate::resource::{BudgetTracker, ResourcePhase};
+use crate::syntax::capture;
+use crate::{PyBindgenError, enum_metadata, live_operation, nested_metadata};
 
 impl Codegen {
     /// Consume live input as bounded external IR with its capture manifest.
@@ -16,9 +19,7 @@ impl Codegen {
     /// # Errors
     ///
     /// The error reports a source, configuration, acquisition, generation, or output failure.
-    pub fn capture(
-        mut self,
-    ) -> Result<crate::capture::CaptureOutput, crate::capture::CaptureFailure> {
+    pub fn capture(mut self) -> Result<CaptureOutput, CaptureFailure> {
         let span = tracing::info_span!("pyo3_bindgen.capture");
         let _entered = span.enter();
         let result = (|| {
@@ -41,7 +42,7 @@ impl Codegen {
                 )
             })?;
             let budget = BudgetTracker::new(self.budget);
-            crate::syntax::capture::check_input(
+            capture::check_input(
                 &self.modules,
                 &self.annotation_facts,
                 &self.dependency_diagnostics,
@@ -57,12 +58,12 @@ impl Codegen {
                     .saturating_add(self.cfg.blocklist_names.len())
                     .saturating_add(self.cfg.enum_raw_fallback_paths.len()) as u128,
             )?;
-            let policy = crate::live_operation::LivePolicy::from_config(&self.cfg);
-            let (runtime, packages) = crate::live_operation::with_session(policy, |session| {
+            let policy = LivePolicy::from_config(&self.cfg);
+            let (runtime, packages) = live_operation::with_session(policy, |session| {
                 if self.cfg.generate_dependencies {
                     let mut observations = Vec::new();
-                    let mut remaining_members = crate::enum_metadata::MAX_MEMBERS
-                        .saturating_sub(self.enum_value_members_acquired);
+                    let mut remaining_members =
+                        enum_metadata::MAX_MEMBERS.saturating_sub(self.enum_value_members_acquired);
                     let acquired = session.discover_dependencies_with_enum_values(
                         &self.cfg,
                         &self.modules,
@@ -72,12 +73,12 @@ impl Codegen {
                         &mut remaining_members,
                     )?;
                     self.enum_value_members_acquired =
-                        crate::enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
+                        enum_metadata::MAX_MEMBERS.saturating_sub(remaining_members);
                     self.retain_live_enum_observations(observations)?;
                     self.modules.extend(acquired.modules);
                     self.dependency_diagnostics.extend(acquired.diagnostics);
                 }
-                crate::syntax::capture::checkpoint(&budget)?;
+                capture::checkpoint(&budget)?;
                 session.capture_environment(options.distributions(), &budget)
             })?;
             Self::sanitize_ambiguous_live_hierarchies(
@@ -87,20 +88,20 @@ impl Codegen {
             let nested_owners = self
                 .nested_classes_active()
                 .then(|| {
-                    crate::nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
+                    nested_metadata::derive_live_owner_map(&self.modules).map_err(|error| {
                         PyBindgenError::CodegenError(format!(
                             "live nested class ownership is invalid: {error}"
                         ))
                     })
                 })
                 .transpose()?;
-            let projection = crate::syntax::capture::project_metered_with_nested(
+            let projection = capture::project_metered_with_nested(
                 &self.modules,
                 &self.annotation_facts,
                 &self.cfg,
                 &self.dependency_diagnostics,
                 &budget,
-                crate::syntax::capture::ProjectionSettings {
+                capture::ProjectionSettings {
                     typed_numpy: cfg!(feature = "numpy") && self.generation_options.typed_numpy(),
                     include_overloads: self.generation_options.overloads(),
                     enum_value_entries: &self.enum_value_entries,
@@ -111,7 +112,7 @@ impl Codegen {
                     nested_owners: nested_owners.as_ref(),
                 },
             )?;
-            crate::capture::finish(
+            ir_capture::finish(
                 projection,
                 self.cfg,
                 options,

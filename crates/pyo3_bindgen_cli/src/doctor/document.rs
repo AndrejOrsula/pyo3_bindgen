@@ -1,11 +1,12 @@
 use super::dispatch::DoctorArgs;
 use super::probe;
+use pyo3_bindgen::environment;
 use pyo3_bindgen::environment::BuildInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fmt;
 use std::path::{Path, PathBuf};
+use std::{env, fmt, str};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +28,7 @@ impl From<&[u8]> for EncodedString {
     fn from(value: &[u8]) -> Self {
         Self {
             value: String::from_utf8_lossy(value).into_owned(),
-            lossy: std::str::from_utf8(value).is_err(),
+            lossy: str::from_utf8(value).is_err(),
         }
     }
 }
@@ -61,7 +62,7 @@ struct LinkedRuntime {
 }
 
 fn linked_runtime() -> LinkedRuntime {
-    if let Some(metadata) = pyo3_bindgen::environment::linked_python_metadata() {
+    if let Some(metadata) = environment::linked_python_metadata() {
         LinkedRuntime {
             version: metadata.version,
             build: metadata.build,
@@ -150,8 +151,8 @@ struct PathCandidate {
 }
 
 fn path_candidate(name: &'static str) -> PathCandidate {
-    let path = std::env::var_os("PATH").and_then(|value| {
-        std::env::split_paths(&value).find_map(|directory| {
+    let path = env::var_os("PATH").and_then(|value| {
+        env::split_paths(&value).find_map(|directory| {
             let path = directory.join(name);
             let metadata = path.metadata().ok()?;
             if !metadata.is_file() {
@@ -167,7 +168,7 @@ fn path_candidate(name: &'static str) -> PathCandidate {
             let absolute = if path.is_absolute() {
                 path
             } else {
-                std::env::current_dir().ok()?.join(path)
+                env::current_dir().ok()?.join(path)
             };
             Some(EncodedString::from(absolute.as_os_str()))
         })
@@ -211,14 +212,14 @@ pub(super) struct DoctorDocument {
 }
 
 pub(super) fn inspect(args: &DoctorArgs) -> DoctorDocument {
-    let info = pyo3_bindgen::environment::build_info();
+    let info = environment::build_info();
     let linked = linked_runtime();
     let environment = ["PYO3_PYTHON", "PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"]
         .into_iter()
         .map(|name| {
             (
                 name,
-                std::env::var_os(name).map(|value| EncodedString::from(value.as_os_str())),
+                env::var_os(name).map(|value| EncodedString::from(value.as_os_str())),
             )
         })
         .collect();
@@ -252,7 +253,7 @@ pub(super) fn inspect(args: &DoctorArgs) -> DoctorDocument {
                 guidance: "A relocated binary need not retain its build interpreter path; inspect the linked runtime separately." });
         }
     }
-    if let Some(requested) = std::env::var_os("PYO3_PYTHON") {
+    if let Some(requested) = env::var_os("PYO3_PYTHON") {
         let same = info.python().executable().is_some_and(|built| {
             let requested = PathBuf::from(&requested);
             requested == Path::new(built)

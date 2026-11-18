@@ -1,13 +1,16 @@
 use super::secure;
+use crate::overload::OverloadMetadata;
 use crate::stub::syntax::ParsedStub;
 use crate::stub::{
     StubDiagnostic, StubDiagnostics, StubFailure, StubLimits, StubOptions, StubOutput,
-    StubOverload, StubSource, lower,
+    StubOverload, StubSource, StubTargetProfile, lower, syntax,
 };
+use crate::{overload, stub_manifest};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::Read;
+use std::io;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
@@ -267,7 +270,7 @@ fn read_source(
     String::from_utf8(bytes).map_err(|_| StubFailure::InvalidUtf8(relative_path.to_owned()))
 }
 
-fn open_failure(relative_path: &str, error: &std::io::Error) -> StubFailure {
+fn open_failure(relative_path: &str, error: &io::Error) -> StubFailure {
     #[cfg(unix)]
     if error.raw_os_error() == Some(libc::ELOOP) {
         return StubFailure::Symlink(relative_path.to_owned());
@@ -275,7 +278,7 @@ fn open_failure(relative_path: &str, error: &std::io::Error) -> StubFailure {
     read_failure(relative_path, error)
 }
 
-fn read_failure(relative_path: &str, error: &std::io::Error) -> StubFailure {
+fn read_failure(relative_path: &str, error: &io::Error) -> StubFailure {
     StubFailure::Read {
         path: relative_path.to_owned(),
         message: error.to_string(),
@@ -310,28 +313,27 @@ fn retain_overloads(
     overloads: Vec<StubOverload>,
     diagnostics: &mut StubDiagnostics,
 ) -> Vec<StubOverload> {
-    let mut retained_overloads =
-        Vec::with_capacity(overloads.len().min(crate::overload::MAX_GROUPS));
+    let mut retained_overloads = Vec::with_capacity(overloads.len().min(overload::MAX_GROUPS));
     let mut signatures_total = 0usize;
     for group in overloads {
-        let failure = crate::overload::OverloadMetadata::validate_stub_group(&group)
+        let failure = OverloadMetadata::validate_stub_group(&group)
             .err()
             .map(|error| error.to_string())
             .or_else(|| {
-                (retained_overloads.len() >= crate::overload::MAX_GROUPS)
+                (retained_overloads.len() >= overload::MAX_GROUPS)
                     .then(|| "overload group count limit exceeded".to_owned())
             })
             .or_else(|| {
                 signatures_total
                     .checked_add(group.signatures().len())
-                    .filter(|total| *total <= crate::overload::MAX_SIGNATURES_TOTAL)
+                    .filter(|total| *total <= overload::MAX_SIGNATURES_TOTAL)
                     .map(|total| signatures_total = total)
                     .is_none()
                     .then(|| "total overload signature limit exceeded".to_owned())
             });
         if let Some(message) = failure {
             let prefix = "overload group omitted: ";
-            let message = if prefix.len() + message.len() <= crate::stub_manifest::MAX_TEXT_BYTES {
+            let message = if prefix.len() + message.len() <= stub_manifest::MAX_TEXT_BYTES {
                 format!("{prefix}{message}")
             } else {
                 "overload group omitted because it exceeds a reader limit".to_owned()
@@ -350,9 +352,8 @@ fn retain_overloads(
     retained_overloads
 }
 
-fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> std::io::Result<()> {
-    let read_cap = u64::try_from(read_cap)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
+    let read_cap = u64::try_from(read_cap).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
     reader.take(read_cap).read_to_end(bytes).map(|_| ())
 }
 
@@ -363,7 +364,7 @@ fn read_bounded<R: Read>(reader: R, read_cap: usize, bytes: &mut Vec<u8>) -> std
 /// identifiers throughout lowering, which stays ASCII-only. Requested names outside
 /// the subset fail with `InvalidModuleName`; imported ones are diagnosed by `produce`.
 fn valid_module_name(name: &str) -> bool {
-    name.split('.').all(crate::stub::syntax::is_identifier)
+    name.split('.').all(syntax::is_identifier)
 }
 
 fn checked_roots(roots: &[PathBuf], max_files: usize) -> Result<Vec<StubRoot>, StubFailure> {
@@ -375,7 +376,7 @@ fn checked_roots(roots: &[PathBuf], max_files: usize) -> Result<Vec<StubRoot>, S
     let mut result = Vec::with_capacity(roots.len());
     for root in roots {
         let directory = secure::open_directory_nofollow(root).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::Unsupported {
+            if error.kind() == ErrorKind::Unsupported {
                 return StubFailure::SecureTraversalUnavailable;
             }
             #[cfg(unix)]
@@ -434,12 +435,12 @@ fn root_stub_match(
 fn checked_regular_file_at(directory: &File, relative: &Path) -> Result<bool, StubFailure> {
     match secure::open_regular_at(directory, relative) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotADirectory => Ok(false),
         Err(error) if secure::is_nofollow_symlink(&error) => {
             Err(StubFailure::Symlink(relative.display().to_string()))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(false),
+        Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(false),
         Err(error) => Err(StubFailure::Read {
             path: relative.display().to_string(),
             message: error.to_string(),
@@ -454,7 +455,7 @@ fn local_imports(
     source: &str,
     module: &str,
     package: bool,
-    profile: &crate::stub::StubTargetProfile,
+    profile: &StubTargetProfile,
     roots: &[StubRoot],
 ) -> Result<Vec<String>, StubFailure> {
     let mut imports = BTreeSet::new();
@@ -656,11 +657,11 @@ mod tests {
     };
     use crate::stub::syntax::ParsedStub;
     use crate::stub::{StubLimits, StubTargetProfile};
-    use std::fs;
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{env, fs, io, process, slice};
 
     static TEMP_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -670,13 +671,11 @@ mod tests {
         fn new() -> Self {
             for _ in 0..1000 {
                 let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!(
-                    "pyo3-bindgen-stub-root-pin-{}-{id}",
-                    std::process::id()
-                ));
+                let path = env::temp_dir()
+                    .join(format!("pyo3-bindgen-stub-root-pin-{}-{id}", process::id()));
                 match fs::create_dir(&path) {
                     Ok(()) => return Self(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("could not create test directory: {error}"),
                 }
             }
@@ -743,7 +742,7 @@ mod tests {
         fs::write(outside.join("victim.pyi"), "def value() -> str: ...\n").unwrap();
         fs::write(outside.join("linked.pyi"), "def value() -> str: ...\n").unwrap();
 
-        let roots = checked_roots(std::slice::from_ref(&root), 1).unwrap();
+        let roots = checked_roots(slice::from_ref(&root), 1).unwrap();
         fs::rename(&root, &moved).unwrap();
         symlink(&outside, &root).unwrap();
 
@@ -753,13 +752,10 @@ mod tests {
         assert_eq!(relative_path, "victim.pyi");
         assert!(!is_package);
         let mut source = Vec::new();
-        secure::open_regular_at(
-            &roots[root_index].directory,
-            std::path::Path::new(&relative_path),
-        )
-        .unwrap()
-        .read_to_end(&mut source)
-        .unwrap();
+        secure::open_regular_at(&roots[root_index].directory, Path::new(&relative_path))
+            .unwrap()
+            .read_to_end(&mut source)
+            .unwrap();
         assert_eq!(source, b"def value() -> int: ...\n");
 
         symlink(outside.join("linked.pyi"), moved.join("linked.pyi")).unwrap();
@@ -768,7 +764,7 @@ mod tests {
             Err(StubFailure::Symlink(path)) if path == "linked.pyi"
         ));
         assert!(matches!(
-            checked_roots(std::slice::from_ref(&root), 1),
+            checked_roots(slice::from_ref(&root), 1),
             Err(StubFailure::Symlink(_))
         ));
     }
@@ -976,7 +972,7 @@ mod tests {
         }
 
         impl Read for CountingReader {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
                 let count = buffer.len().min(self.remaining);
                 buffer[..count].fill(b'x');
                 self.remaining -= count;

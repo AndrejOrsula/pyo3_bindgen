@@ -1,5 +1,6 @@
 //! A handwritten application API around an owning generated Python class.
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::types::PyAny;
 use pyo3::{Bound, IntoPyObject, PyErr, Python};
 use std::error::Error;
@@ -216,7 +217,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         match &error {
             WalletError::Python { operation, source } => {
                 assert_eq!(*operation, "wrapping");
-                assert!(source.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+                assert!(source.is_instance_of::<PyTypeError>(py));
                 assert_eq!(
                     source.to_string(),
                     "TypeError: expected Python instance of 'typed_wrapper.Wallet'"
@@ -267,7 +268,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         match &error {
             WalletError::Python { operation, source } => {
                 assert_eq!(*operation, "withdrawal");
-                assert!(source.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+                assert!(source.is_instance_of::<PyValueError>(py));
                 assert_eq!(source.to_string(), "ValueError: insufficient funds");
             }
             other => panic!("expected contextual Python error, got {other}"),

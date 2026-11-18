@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used)]
 use pyo3::types::PyAnyMethods;
+use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
+use pyo3_bindgen_engine::capture::{CaptureLossReason, CaptureOptions};
+use pyo3_bindgen_engine::selection::SelectionOptions;
 use pyo3_bindgen_engine::{Codegen, GenerationOptions, SchemaIr};
 use serde_json::Value;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -52,14 +55,10 @@ fn codegen(options: GenerationOptions) -> Codegen {
 #[test]
 fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
     let baseline = codegen(GenerationOptions::new())
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     let disabled = codegen(GenerationOptions::new().with_literal_unions(false))
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     assert_eq!(
         disabled.analyzed().generated().artifact.bytes(),
@@ -68,9 +67,7 @@ fn literal_union_policy_is_opt_in_and_preserves_plain_scalar_surface() {
     assert_eq!(disabled.sidecar().bytes(), baseline.sidecar().bytes());
 
     let enabled = codegen(GenerationOptions::new().with_literal_unions(true))
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     let rust = enabled.analyzed().generated().artifact.contents();
     assert!(
@@ -276,9 +273,7 @@ fn zero_only_decimal_literals_lower_at_the_external_ir_codegen_seam() {
         .with_generation_options(GenerationOptions::new().with_literal_unions(true))
         .modules_from_ir(schema)
         .unwrap()
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     let rust = generated.analyzed().generated().artifact.contents();
     assert_eq!(
@@ -401,7 +396,7 @@ fn capture_keeps_static_literal_annotation_for_ir_replay() {
     let captured = Codegen::default()
         .with_generation_options(options.clone())
         .with_capture(
-            pyo3_bindgen_engine::capture::CaptureOptions::default().with_allow_partial(true),
+            CaptureOptions::default().with_allow_partial(true),
         )
         .unwrap()
         .module_from_str(
@@ -446,7 +441,7 @@ fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
         )
         .unwrap()
         .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
+            AnalysisOutputOptions::default(),
         )
         .unwrap();
     let wire = String::from_utf8_lossy(generated.sidecar().bytes());
@@ -463,7 +458,7 @@ fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
     let captured = Codegen::default()
         .with_generation_options(options)
         .with_capture(
-            pyo3_bindgen_engine::capture::CaptureOptions::default().with_allow_partial(true),
+            CaptureOptions::default().with_allow_partial(true),
         )
         .unwrap()
         .module_from_str(
@@ -496,10 +491,7 @@ fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
         .assessment()
         .losses()
         .iter()
-        .any(|loss| {
-            loss.reason()
-                == pyo3_bindgen_engine::capture::CaptureLossReason::AnnotationNotRepresentable
-        });
+        .any(|loss| loss.reason() == CaptureLossReason::AnnotationNotRepresentable);
     assert_eq!(
         runtime_value_was_lost, !captured_textually,
         "capture loss must reflect whether live introspection supplied representable annotation text: {captured_function:?}"
@@ -508,7 +500,7 @@ fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
     let string_captured = Codegen::default()
         .with_generation_options(GenerationOptions::new().with_literal_unions(true))
         .with_capture(
-            pyo3_bindgen_engine::capture::CaptureOptions::default().with_allow_partial(true),
+            CaptureOptions::default().with_allow_partial(true),
         )
         .unwrap()
         .module_from_str(
@@ -528,10 +520,7 @@ fn unsupported_runtime_literal_reports_fallback_and_capture_loss() {
             .assessment()
             .losses()
             .iter()
-            .any(|loss| {
-                loss.reason()
-                    == pyo3_bindgen_engine::capture::CaptureLossReason::AnnotationNotRepresentable
-            }),
+            .any(|loss| { loss.reason() == CaptureLossReason::AnnotationNotRepresentable }),
         "unsupported spelling is still lossless capture text"
     );
 }
@@ -545,9 +534,7 @@ fn unsupported_nested_and_inherited_property_literals_keep_fallback_reasons() {
         .with_generation_options(options.clone())
         .module_from_str(evaluated_source, "literal_fallbacks")
         .unwrap()
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     pyo3::Python::attach(|py| {
         py.run(
@@ -561,9 +548,7 @@ fn unsupported_nested_and_inherited_property_literals_keep_fallback_reasons() {
         .with_generation_options(options.clone())
         .module_from_str(&future_source, "literal_fallbacks")
         .unwrap()
-        .generate_artifact_with_analysis_output(
-            pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-        )
+        .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
         .unwrap();
     let ir_schema = r#"{"modules":[{"name":"literal_fallbacks","is_package":false,
         "classes":[{"name":"literal_fallbacks.Box","properties":[
@@ -580,9 +565,7 @@ fn unsupported_nested_and_inherited_property_literals_keep_fallback_reasons() {
                     .unwrap(),
             )
             .unwrap()
-            .generate_artifact_with_analysis_output(
-                pyo3_bindgen_engine::analysis::AnalysisOutputOptions::default(),
-            )
+            .generate_artifact_with_analysis_output(AnalysisOutputOptions::default())
             .unwrap()
     };
     let ir_local_name = ir_artifact("value");
@@ -691,9 +674,7 @@ fn property_builder_and_selected_paths_share_literal_helpers() {
 
     let selected = Codegen::default()
         .with_generation_options(options)
-        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
-            "literal_probe.echo",
-        ]))
+        .with_selection(SelectionOptions::new(["literal_probe.echo"]))
         .unwrap()
         .modules_from_ir(serde_json::from_str::<SchemaIr>(IR).unwrap())
         .unwrap()
@@ -728,7 +709,7 @@ fn selected_literal_union_artifact() -> String {
                 .with_literal_unions(true)
                 .with_call_builders(true),
         )
-        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
+        .with_selection(SelectionOptions::new([
             "literal_selection.f",
             "literal_selection.Box.value",
         ]))
@@ -872,7 +853,7 @@ fn selected_literal_name_shift_artifact(with_property: bool) -> String {
     let schema = SELECTED_LITERAL_NAME_SHIFT_IR.replace("$PROPERTIES", properties);
     Codegen::default()
         .with_generation_options(GenerationOptions::new().with_literal_unions(true))
-        .with_selection(pyo3_bindgen_engine::selection::SelectionOptions::new([
+        .with_selection(SelectionOptions::new([
             "literal_name_shift.Base.value",
             "literal_name_shift.ZCached.cached",
             "literal_name_shift.z_make",
@@ -1111,7 +1092,7 @@ fn assert_runtime_consumer(source: &str, edition: &str) {
     )
     .unwrap();
     fs::write(root.join("src/lib.rs"), source).unwrap();
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .args(["test", "--offline", "--quiet"])
         .current_dir(root)

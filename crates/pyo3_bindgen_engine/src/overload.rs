@@ -8,11 +8,27 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::annotation::{AnnotationFacts, CallableObservations};
+use crate::planning::Path;
 use crate::schema::{
-    ClassIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
+    ClassIr, FunctionIr, FunctionKindIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr,
+    SchemaIr,
 };
+#[cfg(feature = "stubs")]
+use crate::stub::StubOverload;
+use crate::syntax::naming::{NameAllocator, SymbolKind};
+use crate::syntax::{Function, FunctionType, Ident, IrAnnotationTypes, naming};
+use crate::{raw_json_number, schema_identity, stub_manifest, syntax};
+use serde::de;
+#[cfg(feature = "stubs")]
+use serde::de::IntoDeserializer;
+#[cfg(feature = "stubs")]
+use serde::de::value;
+use std::collections::btree_map::Entry;
+use std::mem;
+use syn::ext::IdentExt;
 
-const MAX_BYTES: usize = crate::stub_manifest::MAX_BYTES;
+const MAX_BYTES: usize = stub_manifest::MAX_BYTES;
 pub(crate) const MAX_GROUPS: usize = 1_024;
 pub(crate) const MAX_SIGNATURES_PER_GROUP: usize = 64;
 pub(crate) const MAX_SIGNATURES_TOTAL: usize = 4_096;
@@ -86,29 +102,25 @@ pub(crate) struct OverloadEmissionGroup {
 pub(crate) struct OverloadEmissionSignature {
     pub(crate) ordinal: usize,
     pub(crate) source: Option<OverloadSignature>,
-    pub(crate) function: crate::syntax::Function,
-    pub(crate) observations: crate::annotation::CallableObservations,
+    pub(crate) function: Function,
+    pub(crate) observations: CallableObservations,
 }
 
 pub(crate) fn allocate_overload_name(
-    function: &crate::syntax::Function,
+    function: &Function,
     ordinal: usize,
-    names: &mut crate::syntax::naming::NameAllocator,
+    names: &mut NameAllocator,
 ) -> syn::Ident {
     allocate_overload_name_for_python_name(function.name.name(), ordinal, names)
 }
 
 fn allocate_overload_name_for_python_name(
-    function_name: &crate::syntax::Ident,
+    function_name: &Ident,
     ordinal: usize,
-    names: &mut crate::syntax::naming::NameAllocator,
+    names: &mut NameAllocator,
 ) -> syn::Ident {
     // The suffix makes a keyword base valid, so a raw `r#` escape is dropped.
-    let base_name = crate::syntax::naming::rust_ident(
-        function_name,
-        crate::syntax::naming::SymbolKind::Function,
-    )
-    .map_or_else(
+    let base_name = naming::rust_ident(function_name, SymbolKind::Function).map_or_else(
         || {
             format!(
                 "f_{}",
@@ -117,7 +129,7 @@ fn allocate_overload_name_for_python_name(
                     .replace(|character: char| !character.is_ascii_alphanumeric(), "_")
             )
         },
-        |ident| syn::ext::IdentExt::unraw(&ident).to_string(),
+        |ident| IdentExt::unraw(&ident).to_string(),
     );
     names.allocate(&format!("{base_name}_overload_{ordinal}"))
 }
@@ -233,33 +245,33 @@ impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("bounded overload JSON")
             }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Json, E> {
+            fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
                 Ok(Json::Null)
             }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Json, E> {
+            fn visit_none<E: de::Error>(self) -> Result<Json, E> {
                 Ok(Json::Null)
             }
-            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Json, E> {
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Json, E> {
                 Ok(Json::Bool(value))
             }
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Json, E> {
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Json, E> {
                 Ok(Json::Number(value))
             }
-            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Json, E> {
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Json, E> {
                 u64::try_from(value)
                     .map(Json::Number)
                     .map_err(|_| E::custom("negative integer"))
             }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Json, E> {
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Json, E> {
                 Err(E::custom("floating number"))
             }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Json, E> {
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Json, E> {
                 if value.len() > self.0.string_limit {
                     return Err(E::custom("overlong overload string"));
                 }
                 Ok(Json::String(value.to_owned()))
             }
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Json, E> {
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Json, E> {
                 if value.len() > self.0.string_limit {
                     return Err(E::custom("overlong overload string"));
                 }
@@ -267,7 +279,7 @@ impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
                 let maximum = array_limit(self.0.depth, self.0.groups_depth)
-                    .ok_or_else(|| serde::de::Error::custom("array at invalid overload depth"))?;
+                    .ok_or_else(|| de::Error::custom("array at invalid overload depth"))?;
                 let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(maximum));
                 while let Some(value) = seq.next_element_seed(JsonSeed {
                     depth: self.0.depth + 1,
@@ -276,15 +288,17 @@ impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
                     signatures: self.0.signatures,
                 })? {
                     if values.len() == maximum {
-                        return Err(serde::de::Error::custom("overload array limit"));
+                        return Err(de::Error::custom("overload array limit"));
                     }
                     if self.0.depth == self.0.groups_depth + 2 {
-                        let total =
-                            self.0.signatures.get().checked_add(1).ok_or_else(|| {
-                                serde::de::Error::custom("signature count overflow")
-                            })?;
+                        let total = self
+                            .0
+                            .signatures
+                            .get()
+                            .checked_add(1)
+                            .ok_or_else(|| de::Error::custom("signature count overflow"))?;
                         if total > MAX_SIGNATURES_TOTAL {
-                            return Err(serde::de::Error::custom("total signature limit"));
+                            return Err(de::Error::custom("total signature limit"));
                         }
                         self.0.signatures.set(total);
                     }
@@ -296,7 +310,7 @@ impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
                 let mut values = BTreeMap::new();
                 while let Some(key) = map.next_key_seed(JsonKeySeed)? {
                     if key.len() > MAX_PATH_BYTES || values.len() == 16 {
-                        return Err(serde::de::Error::custom("overload object field limit"));
+                        return Err(de::Error::custom("overload object field limit"));
                     }
                     let string_limit = if self.0.depth == self.0.groups_depth + 5 && key == "name" {
                         MAX_NAME_BYTES
@@ -310,14 +324,14 @@ impl<'de> DeserializeSeed<'de> for JsonSeed<'_> {
                         signatures: self.0.signatures,
                     })?;
                     if values.insert(key.clone(), value).is_some() {
-                        return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                        return Err(de::Error::custom(format!("duplicate key {key:?}")));
                     }
                 }
                 Ok(Json::Object(values))
             }
         }
         if self.depth > MAX_JSON_DEPTH {
-            return Err(serde::de::Error::custom("overload JSON depth limit"));
+            return Err(de::Error::custom("overload JSON depth limit"));
         }
         deserializer.deserialize_any(JsonVisitor(self))
     }
@@ -335,13 +349,13 @@ impl<'de> DeserializeSeed<'de> for JsonKeySeed {
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("bounded JSON object key")
             }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
                 if value.len() > MAX_PATH_BYTES {
                     return Err(E::custom("overlong JSON object key"));
                 }
                 Ok(value.to_owned())
             }
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> {
+            fn visit_string<E: de::Error>(self, value: String) -> Result<String, E> {
                 if value.len() > MAX_PATH_BYTES {
                     return Err(E::custom("overlong JSON object key"));
                 }
@@ -385,7 +399,7 @@ impl OverloadMetadata {
     #[cfg(feature = "stubs")]
     pub(crate) fn resolve_stub_groups(
         schema: &SchemaIr,
-        groups: &[crate::stub::StubOverload],
+        groups: &[StubOverload],
     ) -> Result<Vec<ResolvedOverloadGroup>, OverloadError> {
         let json = serde_json::to_string(groups)
             .map_err(|error| OverloadError::Json(error.to_string()))?;
@@ -393,9 +407,7 @@ impl OverloadMetadata {
     }
 
     #[cfg(feature = "stubs")]
-    pub(crate) fn validate_stub_group(
-        group: &crate::stub::StubOverload,
-    ) -> Result<(), OverloadError> {
+    pub(crate) fn validate_stub_group(group: &StubOverload) -> Result<(), OverloadError> {
         if group.path().is_empty()
             || group.path().len() > MAX_PATH_BYTES
             || !valid_path(group.path())
@@ -415,12 +427,10 @@ impl OverloadMetadata {
                 .parameters()
                 .iter()
                 .map(|parameter| {
-                    let kind = WireParameterKind::deserialize(
-                        serde::de::IntoDeserializer::into_deserializer(parameter.kind()),
-                    )
-                    .map_err(|error: serde::de::value::Error| {
-                        OverloadError::Json(error.to_string())
-                    })?;
+                    let kind = WireParameterKind::deserialize(IntoDeserializer::into_deserializer(
+                        parameter.kind(),
+                    ))
+                    .map_err(|error: value::Error| OverloadError::Json(error.to_string()))?;
                     Ok((
                         parameter.name(),
                         kind,
@@ -446,7 +456,7 @@ impl OverloadMetadata {
             return Err(OverloadError::InputTooLarge);
         }
 
-        let normalized = crate::raw_json_number::normalize_integral_numbers(input.as_bytes());
+        let normalized = raw_json_number::normalize_integral_numbers(input.as_bytes());
         let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
         let signatures = Cell::new(0);
         let parsed = JsonSeed::new(0, &signatures)
@@ -553,7 +563,7 @@ impl OverloadMetadata {
         if input.len() > MAX_BYTES {
             return Err(OverloadError::InputTooLarge);
         }
-        let normalized = crate::raw_json_number::normalize_integral_numbers(input.as_bytes());
+        let normalized = raw_json_number::normalize_integral_numbers(input.as_bytes());
         let mut deserializer = serde_json::Deserializer::from_slice(&normalized);
         let signatures = Cell::new(0);
         let parsed = JsonSeed::new(1, &signatures)
@@ -588,13 +598,13 @@ impl OverloadMetadata {
         let combined_groups = self.groups.iter().chain(&other.groups);
         for group in combined_groups {
             match groups.entry(group.path.clone()) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                Entry::Occupied(mut entry) => {
                     let previous = entry.get_mut();
                     if previous.signatures != group.signatures || previous.kind != group.kind {
                         return Err(OverloadError::ConflictingSources(group.path.clone()));
                     }
                 }
-                std::collections::btree_map::Entry::Vacant(entry) => {
+                Entry::Vacant(entry) => {
                     entry.insert(group.clone());
                 }
             }
@@ -762,9 +772,9 @@ pub(crate) fn lower_for_emission(
     cfg: &crate::Config,
     schema: &SchemaIr,
     resolved: &[ResolvedOverloadGroup],
-    facts: &mut crate::annotation::AnnotationFacts,
+    facts: &mut AnnotationFacts,
 ) -> crate::Result<()> {
-    let schema_annotations = crate::syntax::module::IrSchemaAnnotations::new(&schema.modules);
+    let schema_annotations = syntax::module::IrSchemaAnnotations::new(&schema.modules);
     let mut modules = BTreeMap::new();
     let mut classes = BTreeMap::new();
     let mut pending = schema.modules.iter().collect::<Vec<_>>();
@@ -796,12 +806,12 @@ pub(crate) fn lower_for_emission(
                         "overload owner class '{owner_path}' disappeared during lowering"
                     ))
                 })?;
-                let class_path = crate::planning::Path::from_py(owner_path);
+                let class_path = Path::from_py(owner_path);
                 (module, Some(class_path))
             }
         };
-        let local_types = crate::syntax::Module::ir_annotation_types(module, &schema_annotations);
-        let local_types = crate::syntax::IrAnnotationTypes::new(local_types);
+        let local_types = syntax::Module::ir_annotation_types(module, &schema_annotations);
+        let local_types = IrAnnotationTypes::new(local_types);
         let method_kind = match &kind {
             FunctionKindIr::Method { method_type } => Some(*method_type),
             FunctionKindIr::Function | FunctionKindIr::Closure => None,
@@ -809,20 +819,20 @@ pub(crate) fn lower_for_emission(
         let mut signatures = Vec::with_capacity(group.signatures.len());
         let signatures_with_indices = group.signatures.iter().enumerate();
         for (index, signature) in signatures_with_indices {
-            let function_ir = crate::schema::FunctionIr {
+            let function_ir = FunctionIr {
                 name: group.path.clone(),
                 kind: kind.clone(),
                 docstring: None,
                 params: signature.parameters.clone(),
                 return_type: signature.return_type.clone(),
             };
-            let mut signature_facts = crate::annotation::AnnotationFacts::default();
+            let mut signature_facts = AnnotationFacts::default();
             signature_facts.set_typed_numpy_normalization(
                 cfg!(feature = "numpy") && facts.typed_numpy_normalization(),
             );
             signature_facts.set_literal_union_normalization(facts.literal_union_normalization());
-            let typ = crate::syntax::FunctionType::from_ir_kind(&kind, class_path.as_ref());
-            let function = crate::syntax::Function::from_ir(
+            let typ = FunctionType::from_ir_kind(&kind, class_path.as_ref());
+            let function = Function::from_ir(
                 cfg,
                 &function_ir,
                 typ,
@@ -871,7 +881,7 @@ fn schema_identity_matches(
     identity: &AssociatedSchemaIdentity,
 ) -> Result<bool, OverloadError> {
     let (bytes, sha256) =
-        crate::schema_identity::serialized_schema_identity(schema, "schema length overflow")
+        schema_identity::serialized_schema_identity(schema, "schema length overflow")
             .map_err(|error| OverloadError::Schema(error.to_string()))?;
     Ok(identity.bytes == bytes && identity.sha256 == sha256)
 }
@@ -935,15 +945,14 @@ fn validate_parameter_values<'a>(
                 format!("{path} has duplicate parameter names"),
             ));
         }
-        let generated_name = crate::syntax::Ident::from_py(&format!("p_{name}"));
+        let generated_name = Ident::from_py(&format!("p_{name}"));
         let generated_ident: syn::Ident = (&generated_name).try_into().map_err(|_| {
             OverloadError::InvalidGroup(
                 index,
                 format!("{path} parameter cannot be represented as a Rust identifier"),
             )
         })?;
-        let canonical_name =
-            crate::syntax::naming::canonical_rust_name(&generated_ident.to_string());
+        let canonical_name = naming::canonical_rust_name(&generated_ident.to_string());
         if !rust_names.insert(canonical_name.clone()) {
             return Err(OverloadError::InvalidGroup(
                 index,
@@ -965,15 +974,13 @@ fn validate_parameter_values<'a>(
         }
         rank = current;
         match kind {
-            WireParameterKind::VarPositional
-                if std::mem::replace(&mut variadic_positional, true) =>
-            {
+            WireParameterKind::VarPositional if mem::replace(&mut variadic_positional, true) => {
                 return Err(OverloadError::InvalidGroup(
                     index,
                     format!("{path} has multiple *args"),
                 ));
             }
-            WireParameterKind::VarKeyword if std::mem::replace(&mut variadic_keyword, true) => {
+            WireParameterKind::VarKeyword if mem::replace(&mut variadic_keyword, true) => {
                 return Err(OverloadError::InvalidGroup(
                     index,
                     format!("{path} has multiple **kwargs"),
@@ -1180,6 +1187,8 @@ fn validate_module_depth(schema: &SchemaIr) -> Result<(), OverloadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::Ident;
+    use crate::syntax::naming::NameAllocator;
     use sha2::{Digest, Sha256};
 
     fn schema() -> SchemaIr {
@@ -1448,19 +1457,15 @@ mod tests {
 
     #[test]
     fn overload_name_sanitizes_hyphenated_python_attribute() {
-        let name = crate::syntax::Ident::from_py("my-f");
-        let mut names = crate::syntax::naming::NameAllocator::default();
+        let name = Ident::from_py("my-f");
+        let mut names = NameAllocator::default();
         assert_eq!(
             allocate_overload_name_for_python_name(&name, 0, &mut names).to_string(),
             "f_my_f_overload_0"
         );
         assert_eq!(
-            allocate_overload_name_for_python_name(
-                &crate::syntax::Ident::from_py("type"),
-                1,
-                &mut names
-            )
-            .to_string(),
+            allocate_overload_name_for_python_name(&Ident::from_py("type"), 1, &mut names)
+                .to_string(),
             "type_overload_1"
         );
     }

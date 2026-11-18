@@ -471,6 +471,7 @@ fn inconsistent(detail: &str) -> crate::PyBindgenError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emission::EmittedBindings;
     use crate::resource::ResourceKind;
     use crate::selection::ReferencedTypes;
     use crate::{Codegen, Config, GenerationBudget, PyBindgenError, SchemaIr};
@@ -514,7 +515,7 @@ mod tests {
         roots: &[&str],
         referenced: ReferencedTypes,
         config: Config,
-    ) -> (crate::emission::EmittedBindings, SelectionPrecision) {
+    ) -> (EmittedBindings, SelectionPrecision) {
         let emitted = Codegen::new(config)
             .with_live_selection(roots, referenced)
             .expect("selection activation")

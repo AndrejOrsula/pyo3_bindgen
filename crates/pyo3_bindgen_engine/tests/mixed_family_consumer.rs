@@ -10,8 +10,8 @@ use pyo3_bindgen_engine::{
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -554,7 +554,7 @@ fn main() -> PyResult<()> {
     );
     fs::write(root.join("src/main.rs"), main_source).expect("write bounded cross-family consumer");
 
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .args(["run", "--offline", "--quiet"])
         .current_dir(&root)

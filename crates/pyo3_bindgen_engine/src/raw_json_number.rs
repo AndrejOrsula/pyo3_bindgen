@@ -4,6 +4,8 @@
 //! the source token. Normalize only mathematically integral, nonnegative values
 //! that fit `u64` before handing the document to existing typed readers.
 
+use std::{iter, str};
+
 /// Most bytes normalization may add to a document. Readers check their byte limits on the
 /// input, so an exponent spelling such as `1e19` (4 bytes, 20 once expanded) must not let a
 /// document grow without bound before node limits apply. Past this budget, a spelling that
@@ -73,7 +75,7 @@ pub(crate) fn normalize_integral_numbers(input: &[u8]) -> Vec<u8> {
 }
 
 fn unsigned_integer(raw: &[u8]) -> Option<u64> {
-    let raw = std::str::from_utf8(raw).ok()?;
+    let raw = str::from_utf8(raw).ok()?;
     let magnitude = raw.strip_prefix('-').unwrap_or(raw);
     let (mantissa, exponent) = match magnitude.find(['e', 'E']) {
         Some(index) => (&magnitude[..index], &magnitude[index + 1..]),
@@ -107,7 +109,7 @@ fn unsigned_integer(raw: &[u8]) -> Option<u64> {
             return None;
         }
         let mut integer = significant.to_owned();
-        integer.extend(std::iter::repeat_n('0', zeroes));
+        integer.extend(iter::repeat_n('0', zeroes));
         integer.parse().ok()
     } else {
         let discarded = usize::try_from(shift.unsigned_abs()).ok()?;

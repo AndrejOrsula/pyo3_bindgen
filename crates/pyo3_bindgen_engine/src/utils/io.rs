@@ -1,9 +1,13 @@
 use crate::Result;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Condvar, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+use std::{iter, mem, thread};
 
 /// Upper bound on how long `acquire` waits for a lock held by a *different*
 /// thread before giving up. This is a last-resort safety net against a
@@ -29,14 +33,14 @@ struct PythonOutputLock {
 }
 
 struct PythonOutputLockState {
-    owner: Option<std::thread::ThreadId>,
+    owner: Option<ThreadId>,
     depth: usize,
 }
 
 /// Releases one acquisition if the scope unwinds before ownership reaches a permit.
 struct ReleaseOnUnwind<'a> {
     lock: &'a PythonOutputLock,
-    owner: std::thread::ThreadId,
+    owner: ThreadId,
 }
 
 impl Drop for ReleaseOnUnwind<'_> {
@@ -56,8 +60,8 @@ fn poisoned_coordination() -> crate::PyBindgenError {
 }
 
 impl PythonOutputLock {
-    fn acquire(&self) -> Result<std::thread::ThreadId> {
-        let owner = std::thread::current().id();
+    fn acquire(&self) -> Result<ThreadId> {
+        let owner = thread::current().id();
         let mut state = self.state.lock().map_err(|_| poisoned_coordination())?;
         // A free lock or same-thread reentrancy proceeds immediately: there is
         // nothing to wait for, and a thread re-entering a lock it already
@@ -124,7 +128,7 @@ impl PythonOutputLock {
                 waited_milliseconds = wait_started.elapsed().as_millis(),
                 "acquired process-wide Python runtime coordination"
             );
-            std::mem::forget(release_on_unwind);
+            mem::forget(release_on_unwind);
             return Ok(owner);
         }
         state.owner = Some(owner);
@@ -132,7 +136,7 @@ impl PythonOutputLock {
         Ok(owner)
     }
 
-    fn release(&self, owner: std::thread::ThreadId) {
+    fn release(&self, owner: ThreadId) {
         let Ok(mut state) = self.state.lock() else {
             // Poisoning is terminal (see `poisoned_coordination`): wake every waiter
             // so each observes it instead of waiting for the timeout.
@@ -149,12 +153,12 @@ impl PythonOutputLock {
 }
 
 pub(crate) struct PythonOutputPermit {
-    owner: std::thread::ThreadId,
+    owner: ThreadId,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl PythonOutputPermit {
-    fn new(owner: std::thread::ThreadId) -> Self {
+    fn new(owner: ThreadId) -> Self {
         Self {
             owner,
             _thread_bound: PhantomData,
@@ -176,7 +180,7 @@ impl Drop for PythonOutputPermit {
 pub(crate) fn acquire_python_runtime(py: Python<'_>) -> PyResult<PythonOutputPermit> {
     let owner = py
         .detach(|| PYTHON_OUTPUT_LOCK.acquire())
-        .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(PythonOutputPermit::new(owner))
 }
 
@@ -258,8 +262,8 @@ pub fn with_suppressed_python_output<T>(
 struct StreamRestoreGuard<'py> {
     sys: Bound<'py, PyModule>,
     suppressed_output: Option<Bound<'py, PyAny>>,
-    stdout: Option<(&'py Bound<'py, pyo3::types::PyString>, Bound<'py, PyAny>)>,
-    stderr: Option<(&'py Bound<'py, pyo3::types::PyString>, Bound<'py, PyAny>)>,
+    stdout: Option<(&'py Bound<'py, PyString>, Bound<'py, PyAny>)>,
+    stderr: Option<(&'py Bound<'py, PyString>, Bound<'py, PyAny>)>,
 }
 
 impl StreamRestoreGuard<'_> {
@@ -313,12 +317,12 @@ impl StreamRestoreGuard<'_> {
             Some((stream, error)) => match errors.next() {
                 None => Err(error),
                 Some((second_stream, second_error)) => {
-                    let details = std::iter::once(format!("{stream}: {error}"))
-                        .chain(std::iter::once(format!("{second_stream}: {second_error}")))
+                    let details = iter::once(format!("{stream}: {error}"))
+                        .chain(iter::once(format!("{second_stream}: {second_error}")))
                         .chain(errors.map(|(stream, error)| format!("{stream}: {error}")))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    Err(PyRuntimeError::new_err(format!(
                         "failed to restore Python streams: {details}"
                     )))
                 }
@@ -367,10 +371,12 @@ impl Drop for StreamRestoreGuard<'_> {
 mod tests {
     use super::*;
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::time::{Duration, Instant};
-    use std::{env, io, process};
+    use std::{env, io, panic, process, thread};
+    use tracing::subscriber;
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::Context;
     use tracing_subscriber::prelude::*;
@@ -401,12 +407,12 @@ mod tests {
     fn wait_until(condition: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !condition() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
     /// Panics on the second coordination event: the post-contention `acquired` event.
-    struct PanicOnAcquiredEvent(Arc<std::sync::atomic::AtomicUsize>);
+    struct PanicOnAcquiredEvent(Arc<AtomicUsize>);
 
     impl<S> Layer<S> for PanicOnAcquiredEvent
     where
@@ -495,7 +501,7 @@ class OneShotHostileSys(type(sys)):
     fn cleanup_failure_is_propagated_and_other_stream_is_restored() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
@@ -529,7 +535,7 @@ class OneShotHostileSys(type(sys)):
     fn both_cleanup_failures_are_aggregated_without_drop_retry() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
@@ -570,7 +576,7 @@ class OneShotHostileSys(type(sys)):
     fn callback_and_all_cleanup_failures_preserve_every_error_message() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
@@ -614,7 +620,7 @@ class OneShotHostileSys(type(sys)):
     fn callback_and_one_cleanup_failure_preserve_public_error_precedence() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
@@ -667,7 +673,7 @@ class OneShotHostileSys(type(sys)):
     fn partial_setup_failure_restores_an_already_replaced_stream() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
@@ -699,7 +705,7 @@ class OneShotHostileSys(type(sys)):
     fn embedded_source_execution_honors_stdout_suppression() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             // Keep the global ordering invariant used by production callers: never
@@ -753,7 +759,7 @@ class OneShotHostileSys(type(sys)):
     fn suppression_uses_and_closes_a_real_text_stream() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
         Python::attach(|py| {
             let owner = py.detach(|| PYTHON_OUTPUT_LOCK.acquire()).unwrap();
@@ -813,7 +819,7 @@ class OneShotHostileSys(type(sys)):
 
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
 
         // Keep an unrelated process-wide permit held while the child starts.
         // The child has its own lock, so readiness for this test cannot be
@@ -839,11 +845,11 @@ class OneShotHostileSys(type(sys)):
             .stderr
             .take()
             .expect("child stderr must be piped for failure evidence");
-        let stdout_reader = std::thread::spawn(move || {
+        let stdout_reader = thread::spawn(move || {
             let mut output = String::new();
             io::Read::read_to_string(&mut io::BufReader::new(stdout), &mut output).map(|_| output)
         });
-        let stderr_reader = std::thread::spawn(move || {
+        let stderr_reader = thread::spawn(move || {
             let mut output = String::new();
             io::Read::read_to_string(&mut io::BufReader::new(stderr), &mut output).map(|_| output)
         });
@@ -853,7 +859,7 @@ class OneShotHostileSys(type(sys)):
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => break None,
                 Err(error) => panic!("failed to check isolated child status: {error}"),
@@ -877,12 +883,12 @@ class OneShotHostileSys(type(sys)):
                     .try_wait()
                     .expect("killed isolated child status must be readable");
                 if status.is_none() {
-                    std::thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(10));
                 }
             }
             if status.is_none() {
                 let (status_tx, status_rx) = mpsc::sync_channel(1);
-                let reaper = std::thread::spawn(move || {
+                let reaper = thread::spawn(move || {
                     let result = child.wait().map_err(|error| error.to_string());
                     let _ = status_tx.send(result);
                 });
@@ -926,12 +932,12 @@ class OneShotHostileSys(type(sys)):
         // must wait for the lock rather than failing quickly.
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         Python::initialize();
 
         let (redirected_tx, redirected_rx) = mpsc::channel();
         let (restore_tx, restore_rx) = mpsc::channel();
-        let suppressing_thread = std::thread::spawn(move || {
+        let suppressing_thread = thread::spawn(move || {
             Python::attach(|py| {
                 with_suppressed_python_output(py, true, false, || {
                     let stdout_type = py
@@ -958,7 +964,7 @@ class OneShotHostileSys(type(sys)):
         let ran = Arc::new(AtomicBool::new(false));
         let contender_ran = Arc::clone(&ran);
         let (result_tx, result_rx) = mpsc::channel();
-        let contending_thread = std::thread::spawn(move || {
+        let contending_thread = thread::spawn(move || {
             let result = Python::attach(|py| {
                 with_suppressed_python_output(py, false, false, || {
                     contender_ran.store(true, Ordering::SeqCst);
@@ -996,7 +1002,7 @@ class OneShotHostileSys(type(sys)):
     fn coordination_tracing_runs_after_state_mutex_is_released() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
 
         // Exercise contention on a private lock. Replacing the global owner would
         // corrupt permits held by unrelated live-introspection tests running in parallel.
@@ -1009,8 +1015,8 @@ class OneShotHostileSys(type(sys)):
         });
         let (owner_tx, owner_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let owner_thread = std::thread::spawn(move || {
-            owner_tx.send(std::thread::current().id()).unwrap();
+        let owner_thread = thread::spawn(move || {
+            owner_tx.send(thread::current().id()).unwrap();
             release_rx.recv().unwrap();
         });
         let held_owner = owner_rx.recv().unwrap();
@@ -1026,7 +1032,7 @@ class OneShotHostileSys(type(sys)):
         let observed = Arc::new(AtomicBool::new(false));
         let releasing_lock = Arc::clone(&lock);
         let contended = Arc::clone(&observed);
-        let release_lock = std::thread::spawn(move || {
+        let release_lock = thread::spawn(move || {
             // Release only after the waiter reports contention, so the test never takes
             // the uncontended fast path on a slow host.
             wait_until(|| contended.load(Ordering::SeqCst));
@@ -1037,7 +1043,7 @@ class OneShotHostileSys(type(sys)):
             Arc::clone(&observed),
             Arc::clone(&lock),
         ));
-        let owner = tracing::subscriber::with_default(subscriber, || lock.acquire())
+        let owner = subscriber::with_default(subscriber, || lock.acquire())
             .expect("coordination lock should be acquired after contention clears");
         lock.release(owner);
 
@@ -1051,7 +1057,7 @@ class OneShotHostileSys(type(sys)):
     fn panicking_acquired_subscriber_does_not_strand_coordination_ownership() {
         let _test_guard = PYTHON_OUTPUT_TEST_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
 
         let lock = Arc::new(PythonOutputLock {
             state: Mutex::new(PythonOutputLockState {
@@ -1062,8 +1068,8 @@ class OneShotHostileSys(type(sys)):
         });
         let (owner_tx, owner_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let owner_thread = std::thread::spawn(move || {
-            owner_tx.send(std::thread::current().id()).unwrap();
+        let owner_thread = thread::spawn(move || {
+            owner_tx.send(thread::current().id()).unwrap();
             release_rx.recv().unwrap();
         });
         let held_owner = owner_rx.recv().unwrap();
@@ -1075,10 +1081,10 @@ class OneShotHostileSys(type(sys)):
             state.owner = Some(held_owner);
             state.depth = 1;
         }
-        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let events = Arc::new(AtomicUsize::new(0));
         let releasing_lock = Arc::clone(&lock);
         let contended = Arc::clone(&events);
-        let release_lock = std::thread::spawn(move || {
+        let release_lock = thread::spawn(move || {
             wait_until(|| contended.load(Ordering::SeqCst) >= 1);
             releasing_lock.release(held_owner);
         });
@@ -1086,8 +1092,8 @@ class OneShotHostileSys(type(sys)):
         let subscriber =
             tracing_subscriber::registry().with(PanicOnAcquiredEvent(Arc::clone(&events)));
         let acquiring_lock = Arc::clone(&lock);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tracing::subscriber::with_default(subscriber, || acquiring_lock.acquire())
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            subscriber::with_default(subscriber, || acquiring_lock.acquire())
         }));
         release_tx.send(()).unwrap();
         owner_thread.join().unwrap();
@@ -1116,7 +1122,7 @@ class OneShotHostileSys(type(sys)):
             available: Condvar::new(),
         });
         let poisoning_lock = Arc::clone(&lock);
-        let poisoner = std::thread::spawn(move || {
+        let poisoner = thread::spawn(move || {
             let _state = poisoning_lock
                 .state
                 .lock()
@@ -1136,7 +1142,7 @@ class OneShotHostileSys(type(sys)):
             "unexpected poisoned-acquisition error: {error}"
         );
         // Releasing into a poisoned state neither panics nor reads the state.
-        lock.release(std::thread::current().id());
+        lock.release(thread::current().id());
     }
 
     #[test]
@@ -1150,8 +1156,8 @@ class OneShotHostileSys(type(sys)):
         });
         let (owner_tx, owner_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let owner_thread = std::thread::spawn(move || {
-            owner_tx.send(std::thread::current().id()).unwrap();
+        let owner_thread = thread::spawn(move || {
+            owner_tx.send(thread::current().id()).unwrap();
             release_rx.recv().unwrap();
         });
         let held_owner = owner_rx.recv().unwrap();
@@ -1164,14 +1170,14 @@ class OneShotHostileSys(type(sys)):
             state.depth = 1;
         }
 
-        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let events = Arc::new(AtomicUsize::new(0));
         let waiting_lock = Arc::clone(&lock);
         let waiter_events = Arc::clone(&events);
         let (outcome_tx, outcome_rx) = mpsc::channel();
-        let waiter = std::thread::spawn(move || {
+        let waiter = thread::spawn(move || {
             let subscriber =
                 tracing_subscriber::registry().with(PanicOnAcquiredEvent(waiter_events));
-            let outcome = tracing::subscriber::with_default(subscriber, || waiting_lock.acquire());
+            let outcome = subscriber::with_default(subscriber, || waiting_lock.acquire());
             outcome_tx
                 .send(outcome.map_err(|error| error.to_string()))
                 .unwrap();
@@ -1179,10 +1185,10 @@ class OneShotHostileSys(type(sys)):
         wait_until(|| events.load(Ordering::SeqCst) >= 1);
         // Give the waiter time to enter the condition-variable wait; poisoning
         // before that point takes the re-lock error path, which must also fail.
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
 
         let poisoning_lock = Arc::clone(&lock);
-        let poisoner = std::thread::spawn(move || {
+        let poisoner = thread::spawn(move || {
             let _state = poisoning_lock.state.lock();
             panic!("poison the coordination state");
         });

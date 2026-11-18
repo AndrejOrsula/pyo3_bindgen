@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::{Config, PyBindgenError, SchemaIr, TextArtifact};
+use crate::{Config, PyBindgenError, SchemaIr, TextArtifact, analysis};
+use std::fmt::{Display, Formatter};
+use std::{error, fmt};
 
 /// Capture policy and bounded, explicitly selected portable metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,7 +410,7 @@ impl CaptureManifest {
     ) -> Self {
         Self {
             generator_version: env!("CARGO_PKG_VERSION"),
-            effective_features: crate::analysis::effective_features(),
+            effective_features: analysis::effective_features(),
             runtime,
             packages,
             options,
@@ -642,8 +644,8 @@ impl From<PyBindgenError> for CaptureFailure {
         }
     }
 }
-impl std::fmt::Display for CaptureFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for CaptureFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.inner {
             FailureData::Engine(error) => error.fmt(f),
             FailureData::Incomplete => {
@@ -653,8 +655,8 @@ impl std::fmt::Display for CaptureFailure {
         }
     }
 }
-impl std::error::Error for CaptureFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for CaptureFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match &self.inner {
             FailureData::Engine(error) => Some(error),
             FailureData::Incomplete => None,

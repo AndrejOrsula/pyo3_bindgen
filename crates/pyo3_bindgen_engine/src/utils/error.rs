@@ -1,9 +1,12 @@
 /// Error type for `pyo3_bindgen` operations.
+use crate::resource;
+use std::{convert, io};
+
 #[must_use]
 #[derive(thiserror::Error, Debug)]
 pub enum PyBindgenError {
     #[error(transparent)]
-    IoError(#[from] std::io::Error),
+    IoError(#[from] io::Error),
     #[error(transparent)]
     PyError(#[from] pyo3::PyErr),
     #[error("Failed to cast Python object")]
@@ -15,11 +18,11 @@ pub enum PyBindgenError {
     #[error("Failed to generate Rust code: {0}")]
     CodegenError(String),
     #[error(transparent)]
-    ResourceLimitExceeded(#[from] crate::resource::ResourceLimitExceeded),
+    ResourceLimitExceeded(#[from] resource::ResourceLimitExceeded),
     #[error(transparent)]
-    ResourceMeasurementUnavailable(#[from] crate::resource::ResourceMeasurementUnavailable),
+    ResourceMeasurementUnavailable(#[from] resource::ResourceMeasurementUnavailable),
     #[error(transparent)]
-    Infallible(#[from] std::convert::Infallible),
+    Infallible(#[from] convert::Infallible),
 }
 
 impl PyBindgenError {

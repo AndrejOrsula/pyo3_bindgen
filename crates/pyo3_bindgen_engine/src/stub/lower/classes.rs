@@ -6,6 +6,7 @@ use super::bindings::imported_binding_names;
 use super::functions::DecoratorSet;
 use super::{ClassFacts, ModuleContext, retain_later};
 use crate::{ClassIr, FunctionIr, PropertyIr};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
@@ -297,9 +298,7 @@ impl ModuleContext<'_> {
                 let name = syntax::text(name, self.source).to_owned();
                 members.noncallable_members.insert(name.clone());
                 members.declared_members.insert(name.clone());
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    members.scoped_aliases.entry(name.clone())
-                {
+                if let Entry::Vacant(entry) = members.scoped_aliases.entry(name.clone()) {
                     let previous = self.aliases.insert(name, "Any".to_owned());
                     entry.insert(previous);
                 }

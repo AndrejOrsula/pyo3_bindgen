@@ -15,6 +15,7 @@ use std::{fmt, io};
 
 mod value;
 mod write;
+use std::error;
 #[cfg(test)]
 pub(crate) use write::inject_staging_abort;
 #[cfg(test)]
@@ -80,8 +81,8 @@ impl fmt::Display for ArtifactWriteFailure {
     }
 }
 
-impl std::error::Error for ArtifactWriteFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for ArtifactWriteFailure {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::NotPublished(error) | Self::PossiblyPublished { error, .. } => Some(error),
         }

@@ -6,7 +6,11 @@
 use std::any::TypeId;
 use std::path::Path;
 
+use pyo3_bindgen::pyo3::PyErr;
 use pyo3_bindgen::{Codegen, FunctionIr, FunctionKindIr, ModuleIr, ParameterIr, SchemaIr};
+use std::ffi::OsStr;
+use std::time::Duration;
+use std::{fs, panic};
 
 #[path = "test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -181,7 +185,7 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen::TextArtifact,
         pyo3_bindgen_engine::TextArtifact
     );
-    assert_engine_reexport!(pyo3_bindgen::pyo3::PyErr, pyo3::PyErr);
+    assert_engine_reexport!(PyErr, pyo3::PyErr);
 
     let facade_hash = pyo3_bindgen::stable_hash("facade");
     let engine_hash = pyo3_bindgen_engine::stable_hash("facade");
@@ -303,13 +307,13 @@ fn check_external_ir_consumer(edition: &str) {
         return;
     };
     let mut consumer = bounded_consumer::ConsumerWorkspace::new("facade_external_ir");
-    std::fs::write(
+    fs::write(
         consumer.path().join("Cargo.toml"),
         consumer_manifest(&root, "facade_external_ir_consumer")
             .replace("edition = \"2021\"", &format!("edition = \"{edition}\"")),
     )
     .expect("consumer manifest should be writable");
-    std::fs::write(
+    fs::write(
         consumer.path().join("src/lib.rs"),
         format!(
             "{generated}\n\
@@ -360,8 +364,8 @@ fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
     );
     for (value, seconds) in [("1", 1), ("2700", 2_700), ("86400", 86_400)] {
         assert_eq!(
-            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value))),
-            std::time::Duration::from_secs(seconds),
+            bounded_consumer::cargo_command_timeout_from(Some(OsStr::new(value))),
+            Duration::from_secs(seconds),
         );
     }
     for value in [
@@ -374,8 +378,8 @@ fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
         "86401",
         "18446744073709551616",
     ] {
-        let payload = match std::panic::catch_unwind(|| {
-            bounded_consumer::cargo_command_timeout_from(Some(std::ffi::OsStr::new(value)))
+        let payload = match panic::catch_unwind(|| {
+            bounded_consumer::cargo_command_timeout_from(Some(OsStr::new(value)))
         }) {
             Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
             Err(payload) => payload,

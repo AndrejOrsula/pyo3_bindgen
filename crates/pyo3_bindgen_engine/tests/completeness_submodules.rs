@@ -2,9 +2,10 @@
 use pyo3::types::PyAnyMethods;
 use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
 use std::cell::Cell;
-use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, fs, process};
 
 static TEMP_PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -88,7 +89,7 @@ impl TempPackage {
         let fixture = loop {
             let id = TEMP_PACKAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!("pyo3_bindgen_discovery_fixture_{label}_{id}");
-            let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
+            let root = env::temp_dir().join(format!("{name}_{}", process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => {
                     break Self {
@@ -97,7 +98,7 @@ impl TempPackage {
                         path_registered: Cell::new(false),
                     };
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot allocate exclusive Python fixture: {error}"),
             }
         };
@@ -155,7 +156,7 @@ impl Drop for TempPackage {
             }
         }
         if let Err(error) = fs::remove_dir_all(&self.root) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+            if error.kind() != ErrorKind::NotFound {
                 eprintln!("Python fixture directory cleanup failed: {error}");
             }
         }

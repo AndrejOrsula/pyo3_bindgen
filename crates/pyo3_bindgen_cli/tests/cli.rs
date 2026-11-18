@@ -6,7 +6,10 @@ mod test_cli {
     use super::owned_temp::SpawnOwned;
     use assert_cmd::cargo::cargo_bin_cmd;
     use predicates::prelude::*;
-    use std::process::Stdio;
+    #[cfg(unix)]
+    use std::io::ErrorKind;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
@@ -26,11 +29,11 @@ mod test_cli {
         super::owned_temp::TempDir::create(test_name)
     }
 
-    fn canonical_display_path(path: &std::path::Path) -> String {
+    fn canonical_display_path(path: &Path) -> String {
         path.canonicalize().unwrap().display().to_string()
     }
 
-    fn wait_for_path(path: &std::path::Path) {
+    fn wait_for_path(path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !path.exists() {
             assert!(
@@ -42,7 +45,7 @@ mod test_cli {
         }
     }
 
-    fn write_slow_python_module(python_dir: &std::path::Path) {
+    fn write_slow_python_module(python_dir: &Path) {
         fs::create_dir_all(python_dir).unwrap();
         fs::write(
             python_dir.join("slow_bindgen_module.py"),
@@ -209,7 +212,7 @@ def ready():
                 .write(true)
                 .open("/dev/full")
                 .unwrap();
-            let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
+            let output = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
                 .args(&args)
                 .stdout(full)
                 .output()
@@ -251,8 +254,7 @@ def ready():
         let directory = temp_dir("write_if_changed");
         let output = directory.join("bindings.rs");
         let report = directory.join("report.json");
-        let ir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
         cli_command()
             .arg("--ir")
             .arg(&ir)
@@ -400,8 +402,7 @@ def ready():
         let directory = temp_dir("structured_observability");
         let output = directory.join("bindings.rs");
         let report = directory.join("report.json");
-        let ir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
 
         let assert = cli_command()
             .env("RUST_LOG", "pyo3_bindgen_cli=info,pyo3_bindgen_engine=info")
@@ -874,7 +875,7 @@ class Choice(Enum):
         fs::create_dir_all(&second_temp).unwrap();
         write_slow_python_module(&python_dir);
 
-        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut first = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
         let first = first
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &marker)
@@ -942,7 +943,7 @@ class Choice(Enum):
         fs::create_dir_all(&real_dir).unwrap();
         write_slow_python_module(&python_dir);
 
-        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
         let child = child
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &marker)
@@ -996,7 +997,7 @@ class Choice(Enum):
         symlink(&first_dir, &alias_dir).unwrap();
         write_slow_python_module(&python_dir);
 
-        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
         let child = child
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &marker)
@@ -1050,7 +1051,7 @@ class Choice(Enum):
         match fs::create_dir(&upper_dir) {
             Ok(()) => {}
             // A case-insensitive Unix volume cannot model this regression.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return,
             Err(error) => panic!("failed to create case-distinct fixture: {error}"),
         }
         if lower_dir.canonicalize().unwrap() == upper_dir.canonicalize().unwrap() {
@@ -1060,7 +1061,7 @@ class Choice(Enum):
         write_slow_python_module(&python_dir);
         let requested_output = alias_dir.join("bindings.rs");
 
-        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
         let child = child
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &marker)
@@ -1214,7 +1215,7 @@ def ready():
         let final_sigma_output = temp_dir.join("ς.rs");
         write_slow_python_module(&python_dir);
 
-        let mut first = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut first = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
         let first = first
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &marker)
@@ -1258,8 +1259,7 @@ def ready():
         let report = temp_dir.join("report.json");
         write_slow_python_module(&python_dir);
 
-        let mut abandoned =
-            std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
+        let mut abandoned = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"));
         let mut abandoned = abandoned
             .env("PYTHONPATH", &python_dir)
             .env("PYO3_BINDGEN_TEST_MARKER", &first_marker)
@@ -2606,9 +2606,9 @@ class Permission(Flag):
     }
 
     #[test]
-    fn test_checked_in_current_ir_schema_is_strict_and_complete() {
+    fn test_checked_in_ir_envelope_schema_is_strict_and_complete() {
         let schema_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/schema_ir.json");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/schema_ir.json");
         let schema: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(schema_path).unwrap()).unwrap();
 
@@ -2706,8 +2706,7 @@ class Permission(Flag):
     #[test]
     fn test_cli_ir_report_records_exact_source_sha256() {
         let temp_dir = temp_dir("ir_report_records_exact_source_sha256");
-        let ir_path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        let ir_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
         let report_path = temp_dir.join("report.json");
 
         let mut cmd = cli_command();
@@ -2810,13 +2809,12 @@ class Permission(Flag):
 
         let temp_dir = temp_dir("broken_stdout_partial_exit");
         let report = temp_dir.join("report.json");
-        let ir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
+        let ir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_ir.json");
         let (stdout, peer) = UnixStream::pair().unwrap();
         drop(peer);
         let stdout: OwnedFd = stdout.into();
 
-        let result = std::process::Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
+        let result = Command::new(assert_cmd::cargo::cargo_bin!("pyo3_bindgen"))
             .arg("--ir")
             .arg(ir)
             .arg("--report")

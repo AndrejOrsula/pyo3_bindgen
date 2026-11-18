@@ -5,22 +5,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(unix, feature = "__internal-test-hooks"))]
 use pyo3_bindgen_engine::OperationCode;
-use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
+use pyo3_bindgen_engine::analysis::{AnalysisOutput, AnalysisOutputOptions};
 use pyo3_bindgen_engine::{
     AnalysisDeliveryState, ArtifactStatus, Codegen, DeliveryDurability, PublicationPlan,
     PublicationPolicy,
 };
+#[cfg(unix)]
+use std::os::unix;
+use std::time::SystemTime;
+use std::{env, process, time};
 
 struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "pyo3_bindgen_analysis_publication_{}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(time::UNIX_EPOCH)
                 .expect("system clock should be after UNIX_EPOCH")
                 .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed),
@@ -36,7 +40,7 @@ impl Drop for Directory {
     }
 }
 
-fn generated() -> pyo3_bindgen_engine::analysis::AnalysisOutput {
+fn generated() -> AnalysisOutput {
     Codegen::default()
         .modules_from_ir(
             serde_json::from_str(r#"{"modules":[{"name":"delivery","is_package":false}]}"#)
@@ -450,8 +454,7 @@ fn analysis_symlink_and_parent_changes_block_both_publication_paths() {
     let rust = directory.0.join("bindings.rs");
     let analysis = directory.0.join("analysis.json");
     fs::write(&rust, b"retained").expect("publication fixture file should be written");
-    std::os::unix::fs::symlink(&rust, &analysis)
-        .expect("analysis symlink fixture should be created");
+    unix::fs::symlink(&rust, &analysis).expect("analysis symlink fixture should be created");
     assert!(
         PublicationPlan::snapshot_with_analysis(
             PublicationPolicy::cli(),
@@ -473,8 +476,7 @@ fn analysis_symlink_and_parent_changes_block_both_publication_paths() {
     .expect("analysis publication target plan should be valid")
     .acquire()
     .expect("publication target locks should be acquired");
-    std::os::unix::fs::symlink(&rust, &analysis)
-        .expect("analysis symlink fixture should be recreated");
+    unix::fs::symlink(&rust, &analysis).expect("analysis symlink fixture should be recreated");
     let generated = generated();
     let primary = session.publish_output(&generated.analyzed().generated().artifact);
     assert_eq!(
@@ -515,7 +517,7 @@ fn analysis_symlink_and_parent_changes_block_both_publication_paths() {
     .acquire()
     .expect("publication target locks should be acquired");
     fs::remove_dir(&parent).expect("publication parent fixture should be removed");
-    std::os::unix::fs::symlink(&replacement, &parent)
+    unix::fs::symlink(&replacement, &parent)
         .expect("replacement parent symlink fixture should be created");
     assert!(session.check_analysis(generated.sidecar(), true).is_err());
     assert!(

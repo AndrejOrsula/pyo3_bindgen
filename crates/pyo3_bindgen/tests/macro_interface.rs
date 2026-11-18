@@ -1,5 +1,6 @@
 #![cfg(feature = "macros")]
 
+use std::fs;
 use std::path::Path;
 
 #[path = "test_support/bounded_consumer.rs"]
@@ -93,7 +94,7 @@ fn facade_proc_macro_maps_missing_module_failure_to_the_literal() {
         "macro_missing_module_consumer",
         "2024",
     );
-    std::fs::write(
+    fs::write(
         consumer.path().join("src/lib.rs"),
         "use pyo3_bindgen::import_python;\n\n    import_python!(\"pyo3_bindgen_absent_test_module\");\n",
     )
@@ -138,15 +139,15 @@ fn facade_proc_macro_tracks_imported_python_source_changes() {
         "macro_python_dependency_consumer",
         "2024",
     );
-    std::fs::write(
+    fs::write(
         consumer.path().join("src/lib.rs"),
         "use pyo3_bindgen::import_python; import_python!(\"watched_pkg\");\npub fn call(py: ::pyo3::Python<'_>) -> ::pyo3::PyResult<i64> { watched_pkg::f(py, 1) }",
     )
     .expect("consumer source writable");
     let package = consumer.path().join("python/watched_pkg");
-    std::fs::create_dir_all(&package).expect("Python package directory writable");
+    fs::create_dir_all(&package).expect("Python package directory writable");
     let init = package.join("__init__.py");
-    std::fs::write(&init, "def f(value: int) -> int:\n    return value + 1\n")
+    fs::write(&init, "def f(value: int) -> int:\n    return value + 1\n")
         .expect("Python package source writable");
     let python_path = consumer.path().join("python");
     let python_path = python_path
@@ -163,7 +164,7 @@ fn facade_proc_macro_tracks_imported_python_source_changes() {
         output.stderr
     );
 
-    std::fs::write(&init, "VALUE = 1\n").expect("Python source modification writable");
+    fs::write(&init, "VALUE = 1\n").expect("Python source modification writable");
     let output =
         bounded_consumer::cargo_check_with_env(&mut consumer, &[("PYTHONPATH", python_path)])
             .unwrap_or_else(|error| panic!("changed macro consumer check did not finish: {error}"));
@@ -189,7 +190,7 @@ fn facade_proc_macro_reports_extension_module_mode_at_call_site() {
     };
     let mut consumer = bounded_consumer::ConsumerWorkspace::new("macro_extension_module");
     write_consumer_manifest(consumer.path(), &root, "macro_extension_consumer", "2024");
-    std::fs::write(
+    fs::write(
         consumer.path().join("src/lib.rs"),
         "use pyo3_bindgen::import_python; import_python!(\"math\");",
     )
@@ -224,12 +225,12 @@ fn write_consumer_manifest(path: &Path, root: &Path, name: &str, edition: &str) 
         "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\npyo3 = {{ version = \"=0.30.1\", default-features = false, features = [\"py-clone\"] }}\npyo3_bindgen = {{ path = {:?}, features = [\"macros\"] }}\n",
         facade_path.to_string_lossy().to_string(),
     );
-    std::fs::write(path.join("Cargo.toml"), manifest).expect("macro consumer manifest writable");
+    fs::write(path.join("Cargo.toml"), manifest).expect("macro consumer manifest writable");
 }
 
 fn copy_fixture(path: &Path, fixture: &str) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(fixture);
-    std::fs::copy(source, path.join("src/lib.rs")).expect("macro fixture should be copied");
+    fs::copy(source, path.join("src/lib.rs")).expect("macro fixture should be copied");
 }

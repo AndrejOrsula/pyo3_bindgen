@@ -14,6 +14,7 @@ use super::{
     SemanticRequest,
 };
 use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact, TextArtifact};
+use std::path::Path;
 
 /// An owned command request, before path validation or lock acquisition.
 #[derive(Debug)]
@@ -202,7 +203,7 @@ pub struct IrTarget {
 
 impl IrTarget {
     /// The absolute input spelling captured at snapshot time.
-    pub fn requested_path(&self) -> &std::path::Path {
+    pub fn requested_path(&self) -> &Path {
         &self.requested
     }
     /// Whether the input existed when its identity was captured.

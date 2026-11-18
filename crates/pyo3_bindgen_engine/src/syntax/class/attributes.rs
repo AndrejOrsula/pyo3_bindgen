@@ -2,15 +2,20 @@
 //! the instance-assignment permission that decides property setters.
 
 use super::{Class, InstanceAssignmentPermission, LiveClassAnnotation};
-use crate::Config;
 use crate::annotation::{
     AnnotationFacts, AnnotationObservation, AnnotationOutcome, ClassAnnotationIssue,
-    ClassFieldObservation,
+    ClassFieldObservation, ParseFacts,
 };
 use crate::report::DomainDiagnostic;
+use crate::selection::acquisition::{BlockedKind, DescendantScope};
 use crate::syntax::{Function, Ident, Path};
 use crate::typing::Type;
+use crate::{Config, report, runtime_sentinels};
+use pyo3::exceptions::PyKeyError;
+use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyIterator, PyType};
+use std::cmp::Ordering;
 
 struct ClassAnnotationEntries<'a, 'py> {
     cfg: &'a Config,
@@ -18,9 +23,9 @@ struct ClassAnnotationEntries<'a, 'py> {
     class_name: &'a Path,
     owner_path: Path,
     is_dataclass: bool,
-    items: Bound<'py, pyo3::types::PyIterator>,
+    items: Bound<'py, PyIterator>,
     annotation_module: Option<String>,
-    annotation_globals: Option<Bound<'py, pyo3::types::PyDict>>,
+    annotation_globals: Option<Bound<'py, PyDict>>,
     diagnostics: &'a mut Vec<DomainDiagnostic>,
     facts: &'a mut AnnotationFacts,
     annotations: &'a mut Vec<LiveClassAnnotation>,
@@ -30,15 +35,15 @@ struct ClassAnnotationEntries<'a, 'py> {
 struct ClassAnnotationSource<'py> {
     owner_path: Path,
     is_dataclass: bool,
-    items: Bound<'py, pyo3::types::PyIterator>,
+    items: Bound<'py, PyIterator>,
     annotation_module: Option<String>,
-    annotation_globals: Option<Bound<'py, pyo3::types::PyDict>>,
+    annotation_globals: Option<Bound<'py, PyDict>>,
 }
 
 impl Class {
     pub(super) fn parse_live_annotations(
         cfg: &Config,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         class_name: &Path,
         diagnostics: &mut Vec<DomainDiagnostic>,
         facts: &mut AnnotationFacts,
@@ -134,14 +139,14 @@ impl Class {
         // for callables.
         let raw_annotations = if py.version_info() >= (3, 14) {
             let lazy_annotations = (|| {
-                let kwargs = pyo3::types::PyDict::new(py);
+                let kwargs = PyDict::new(py);
                 kwargs.set_item(
                     pyo3::intern!(py, "format"),
                     Function::annotationlib_string_format(py)?,
                 )?;
-                crate::runtime_sentinels::attr(
+                runtime_sentinels::attr(
                     py,
-                    crate::runtime_sentinels::StdlibModule::Annotationlib,
+                    runtime_sentinels::StdlibModule::Annotationlib,
                     "get_annotations",
                 )?
                 .call((&owner,), Some(&kwargs))
@@ -154,7 +159,7 @@ impl Class {
                     owner_path.to_py(),
                     ClassAnnotationIssue::DeferredAnnotationsUnreadable,
                 );
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_annotations_unreadable",
                     owner_path.to_py(),
@@ -170,13 +175,12 @@ impl Class {
             match class_dict.get_item(pyo3::intern!(py, "__annotations__")) {
                 Ok(raw_annotations) => raw_annotations,
                 Err(error)
-                    if facts.nested_classes_enabled()
-                        && error.is_instance_of::<pyo3::exceptions::PyKeyError>(py) =>
+                    if facts.nested_classes_enabled() && error.is_instance_of::<PyKeyError>(py) =>
                 {
                     // An absent own annotation entry is a known empty declaration set,
                     // not incomplete source discovery. Nested classes make this common
                     // while walking each class's MRO.
-                    pyo3::types::PyDict::new(py).into_any()
+                    PyDict::new(py).into_any()
                 }
                 Err(_) => {
                     facts.class_annotation_failure(
@@ -197,7 +201,7 @@ impl Class {
                 owner_path.to_py(),
                 ClassAnnotationIssue::MappingUnreadable,
             );
-            crate::report::warn(
+            report::warn(
                 diagnostics,
                 "class_annotations_unreadable",
                 owner_path.to_py(),
@@ -243,7 +247,7 @@ impl Class {
                     owner_path.to_py(),
                     ClassAnnotationIssue::EntryUnreadable,
                 );
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_annotation_unreadable",
                     owner_path.to_py(),
@@ -260,7 +264,7 @@ impl Class {
                     owner_path.to_py(),
                     ClassAnnotationIssue::EntryUnreadable,
                 );
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_annotation_unreadable",
                     owner_path.to_py(),
@@ -279,7 +283,7 @@ impl Class {
                     owner_path.to_py(),
                     ClassAnnotationIssue::NameInvalid,
                 );
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "class_annotation_name_invalid",
                     owner_path.to_py(),
@@ -296,8 +300,8 @@ impl Class {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
                         class_name.join(&name.into()),
-                        crate::selection::acquisition::BlockedKind::Disabled,
-                        crate::selection::acquisition::DescendantScope::Exact,
+                        BlockedKind::Disabled,
+                        DescendantScope::Exact,
                     );
                 }
                 continue;
@@ -323,7 +327,7 @@ impl Class {
                     facts.literal_union_normalization(),
                 );
             let mut outcome = AnnotationOutcome::NotLowered;
-            let mut parse_facts = crate::annotation::ParseFacts::default();
+            let mut parse_facts = ParseFacts::default();
             let annotation = if is_instance_field {
                 match Function::parse_live_annotation_with_typed_numpy(
                     annotation.clone(),
@@ -340,10 +344,10 @@ impl Class {
                         annotation
                     }
                     Err(error) => {
-                        parse_facts = crate::annotation::ParseFacts::default();
+                        parse_facts = ParseFacts::default();
                         outcome = AnnotationOutcome::ParseFailed;
                         let field_name = class_name.join(&name.clone().into());
-                        crate::report::warn(
+                        report::warn(
                             diagnostics,
                             "class_annotation_parse_fallback",
                             field_name.to_py(),
@@ -396,16 +400,13 @@ impl Class {
             .ok()
     }
 
-    fn live_class_globals<'py>(
-        py: Python<'py>,
-        module_name: &str,
-    ) -> Option<Bound<'py, pyo3::types::PyDict>> {
+    fn live_class_globals<'py>(py: Python<'py>, module_name: &str) -> Option<Bound<'py, PyDict>> {
         let modules = py
             .import(pyo3::intern!(py, "sys"))
             .ok()?
             .getattr(pyo3::intern!(py, "modules"))
             .ok()?
-            .cast_into::<pyo3::types::PyDict>()
+            .cast_into::<PyDict>()
             .ok()?;
         let module = modules
             .get_item(module_name)
@@ -419,7 +420,7 @@ impl Class {
     fn is_non_instance_annotation(
         py: Python<'_>,
         annotation: &Bound<'_, PyAny>,
-        globals: Option<&Bound<'_, pyo3::types::PyDict>>,
+        globals: Option<&Bound<'_, PyDict>>,
         is_dataclass: bool,
     ) -> bool {
         use crate::runtime_sentinels::{self, StdlibModule};
@@ -498,7 +499,7 @@ impl Class {
     /// executing user-controlled `__getattr__` hooks. Every resolved value is still
     /// checked by identity against the canonical sentinel by the caller.
     fn resolve_textual_annotation_binding<'py>(
-        globals: &Bound<'py, pyo3::types::PyDict>,
+        globals: &Bound<'py, PyDict>,
         head: &str,
     ) -> Option<Bound<'py, PyAny>> {
         let mut components = head.split('.');
@@ -550,7 +551,7 @@ impl Class {
     }
 
     pub(super) fn is_exact_dataclass_field(
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         owner_path: &Path,
         name: &str,
     ) -> bool {
@@ -585,21 +586,17 @@ impl Class {
         class: &Bound<'_, PyAny>,
         name: &str,
     ) -> bool {
-        crate::runtime_sentinels::attr(
-            py,
-            crate::runtime_sentinels::StdlibModule::Dataclasses,
-            "fields",
-        )
-        .and_then(|fields| fields.call1((class,)))
-        .and_then(|fields| fields.try_iter())
-        .is_ok_and(|fields| {
-            fields.filter_map(Result::ok).any(|field| {
-                field
-                    .getattr(pyo3::intern!(py, "name"))
-                    .and_then(|name| name.extract::<String>())
-                    .is_ok_and(|field_name| field_name == name)
+        runtime_sentinels::attr(py, runtime_sentinels::StdlibModule::Dataclasses, "fields")
+            .and_then(|fields| fields.call1((class,)))
+            .and_then(|fields| fields.try_iter())
+            .is_ok_and(|fields| {
+                fields.filter_map(Result::ok).any(|field| {
+                    field
+                        .getattr(pyo3::intern!(py, "name"))
+                        .and_then(|name| name.extract::<String>())
+                        .is_ok_and(|field_name| field_name == name)
+                })
             })
-        })
     }
 
     /// Classify whether `obj.<name> = value` reaches ordinary assignment.
@@ -611,7 +608,7 @@ impl Class {
     /// custom setters remain unknown because introspection cannot prove their behavior.
     pub(super) fn instance_assignment_permission(
         py: Python<'_>,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &str,
     ) -> InstanceAssignmentPermission {
         let Ok(actual_setattr) = class.getattr(pyo3::intern!(py, "__setattr__")) else {
@@ -665,7 +662,7 @@ impl Class {
 
     pub(super) fn annotated_field_is_mutable(
         py: Python<'_>,
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &str,
     ) -> bool {
         let has_instance_dict = class
@@ -682,7 +679,7 @@ impl Class {
     }
 
     pub(super) fn annotation_allows_instance_assignment(
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &str,
     ) -> bool {
         let py = class.py();
@@ -719,10 +716,10 @@ impl Class {
     /// overrides an older inherited annotation is a real runtime override and keeps its
     /// own classification.
     pub(super) fn annotation_runtime_order(
-        class: &Bound<'_, pyo3::types::PyType>,
+        class: &Bound<'_, PyType>,
         name: &str,
         annotation_owner: &Path,
-    ) -> Option<std::cmp::Ordering> {
+    ) -> Option<Ordering> {
         let py = class.py();
         let Ok(mro) = class
             .getattr(pyo3::intern!(py, "__mro__"))
@@ -732,7 +729,7 @@ impl Class {
         };
         let mut annotation_rank = None;
         let mut runtime_rank = None;
-        let mut first_by_path: rustc_hash::FxHashMap<Path, *mut pyo3::ffi::PyObject> =
+        let mut first_by_path: rustc_hash::FxHashMap<Path, *mut PyObject> =
             rustc_hash::FxHashMap::default();
         let mut ambiguous_paths = rustc_hash::FxHashSet::default();
         let owners = mro.filter_map(Result::ok).enumerate();
@@ -763,7 +760,7 @@ impl Class {
         }
         match (annotation_rank, runtime_rank) {
             (Some(annotation_rank), Some(runtime_rank)) => Some(annotation_rank.cmp(&runtime_rank)),
-            (Some(_), None) => Some(std::cmp::Ordering::Less),
+            (Some(_), None) => Some(Ordering::Less),
             _ => None,
         }
     }

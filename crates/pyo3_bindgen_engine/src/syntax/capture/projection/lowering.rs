@@ -5,6 +5,8 @@ use super::{
     ParameterKindIr, Position, Projector, Property, PropertyIr, PropertyTypeOrigin, PyEnum,
     PyEnumKind, Result, UninspectedReason, property_annotation_modules, source_module,
 };
+use crate::annotation::AsyncRole;
+use crate::enum_metadata::{EnumFamily, FlagBoundary, FlagClassKind, MetadataSupport};
 use std::collections::BTreeSet;
 
 impl Projector<'_> {
@@ -13,28 +15,23 @@ impl Projector<'_> {
         let name = py_enum.name.to_py();
         let entry = self.enum_value_entries.get(&name).filter(|entry| {
             entry.path == name
-                && entry.support == crate::enum_metadata::MetadataSupport::Supported
+                && entry.support == MetadataSupport::Supported
                 && match &entry.family {
-                    crate::enum_metadata::EnumFamily::FlagBits { boundary, .. } => {
+                    EnumFamily::FlagBits { boundary, .. } => {
                         matches!(py_enum.kind, PyEnumKind::Flag | PyEnumKind::IntFlag)
-                            && !matches!(
-                                boundary,
-                                crate::enum_metadata::FlagBoundary::Conform
-                                    | crate::enum_metadata::FlagBoundary::Eject
-                            )
+                            && !matches!(boundary, FlagBoundary::Conform | FlagBoundary::Eject)
                     }
-                    crate::enum_metadata::EnumFamily::OpenInteger => {
+                    EnumFamily::OpenInteger => {
                         !matches!(py_enum.kind, PyEnumKind::Flag | PyEnumKind::IntFlag)
                     }
                     // Live class-backed string enums keep their established class transport.
-                    crate::enum_metadata::EnumFamily::OpenString => false,
+                    EnumFamily::OpenString => false,
                 }
         });
         let kind = match entry.map(|entry| &entry.family) {
-            Some(crate::enum_metadata::EnumFamily::FlagBits { class_kind, .. }) => match class_kind
-            {
-                crate::enum_metadata::FlagClassKind::Flag => EnumKindIr::Enum,
-                crate::enum_metadata::FlagClassKind::IntFlag => EnumKindIr::IntEnum,
+            Some(EnumFamily::FlagBits { class_kind, .. }) => match class_kind {
+                FlagClassKind::Flag => EnumKindIr::Enum,
+                FlagClassKind::IntFlag => EnumKindIr::IntEnum,
             },
             _ => match py_enum.kind {
                 PyEnumKind::Enum => EnumKindIr::Enum,
@@ -49,11 +46,8 @@ impl Projector<'_> {
             },
         };
         let (is_flag, is_open) = match entry.map(|entry| &entry.family) {
-            Some(crate::enum_metadata::EnumFamily::FlagBits { .. }) => (true, false),
-            Some(
-                crate::enum_metadata::EnumFamily::OpenInteger
-                | crate::enum_metadata::EnumFamily::OpenString,
-            ) => (false, true),
+            Some(EnumFamily::FlagBits { .. }) => (true, false),
+            Some(EnumFamily::OpenInteger | EnumFamily::OpenString) => (false, true),
             None => (false, false),
         };
         if entry.is_none() && self.enum_value_observations.contains_key(&name) {
@@ -123,10 +117,7 @@ impl Projector<'_> {
                 _ => MemberKind::Inherent,
             };
             if !self.inherited(&bound, &name, kind)? {
-                self.record_emitted_async_site(
-                    bound.clone(),
-                    crate::annotation::AsyncRole::Callable,
-                )?;
+                self.record_emitted_async_site(bound.clone(), AsyncRole::Callable)?;
                 methods.push(self.function(method, module, bound)?);
             }
         }
@@ -135,10 +126,7 @@ impl Projector<'_> {
             let bound = format!("{name}.{}", property.name.name().as_py());
             if !self.inherited(&bound, &name, MemberKind::Property)? {
                 if property.has_getter {
-                    self.record_emitted_async_site(
-                        bound.clone(),
-                        crate::annotation::AsyncRole::Getter,
-                    )?;
+                    self.record_emitted_async_site(bound.clone(), AsyncRole::Getter)?;
                 }
                 properties.extend(self.property(property, module, bound, true)?);
             }
@@ -424,14 +412,14 @@ impl Projector<'_> {
         let mut functions = Vec::with_capacity(module.functions.len());
         for function in &module.functions {
             let path = function.name.to_py();
-            self.record_emitted_async_site(path.clone(), crate::annotation::AsyncRole::Callable)?;
+            self.record_emitted_async_site(path.clone(), AsyncRole::Callable)?;
             functions.push(self.function(function, &name, path)?);
         }
         let mut properties = Vec::new();
         for property in &module.properties {
             let path = property.name.to_py();
             if property.has_getter {
-                self.record_emitted_async_site(path.clone(), crate::annotation::AsyncRole::Getter)?;
+                self.record_emitted_async_site(path.clone(), AsyncRole::Getter)?;
             }
             properties.extend(self.property(property, &name, path, false)?);
         }

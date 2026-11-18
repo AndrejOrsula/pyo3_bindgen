@@ -5,13 +5,21 @@
 //! lowered generation model and immutable provenance/diagnostic facts.  Token-producing
 //! methods are deliberately kept out of this module; they are consumed by `emission`.
 
+use crate::annotation::AnnotationFacts;
 use crate::planning::{ImportPrefixes, TypeBinding};
 use crate::report::{DiagnosticCode, DiscoveryOutcome, DomainDiagnostic};
-use crate::syntax::{Class, Import, ImportMode, ImportModeView, Module, Path};
-use crate::{Config, Result};
+use crate::resource::{BudgetTracker, StructuralResources};
+use crate::selection::meter::SelectionResourceError;
+use crate::selection::source::SourceInventory;
+use crate::syntax::class::InheritedMemberPlan;
+use crate::syntax::naming::{SymbolKind, SymbolTable};
+use crate::syntax::{Class, Import, ImportMode, ImportModeView, Module, Path, class, naming};
+use crate::{Config, Result, hierarchy, report, schema_validation};
 use itertools::Itertools;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// The source kind that has already crossed its acquisition and validation boundary.
 ///
@@ -42,8 +50,8 @@ pub(crate) struct AcquisitionFacts {
     kind: SourceKind,
     provenance: Vec<String>,
     transport: SourceTransport,
-    annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
-    selection_inventory: Option<std::sync::Arc<crate::selection::source::SourceInventory>>,
+    annotations: Arc<AnnotationFacts>,
+    selection_inventory: Option<Arc<SourceInventory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +66,8 @@ enum SourceTransport {
 }
 
 impl AcquisitionFacts {
-    pub(crate) fn with_selection_inventory(
-        mut self,
-        inventory: Option<crate::selection::source::SourceInventory>,
-    ) -> Self {
-        self.selection_inventory = inventory.map(std::sync::Arc::new);
+    pub(crate) fn with_selection_inventory(mut self, inventory: Option<SourceInventory>) -> Self {
+        self.selection_inventory = inventory.map(Arc::new);
         self
     }
 
@@ -71,7 +76,7 @@ impl AcquisitionFacts {
             kind: SourceKind::Live,
             provenance,
             transport: SourceTransport::LiveInspection,
-            annotations: std::sync::Arc::default(),
+            annotations: Arc::default(),
             selection_inventory: None,
         }
     }
@@ -83,7 +88,7 @@ impl AcquisitionFacts {
         Self {
             kind: SourceKind::ExternalIr,
             provenance,
-            annotations: std::sync::Arc::default(),
+            annotations: Arc::default(),
             selection_inventory: None,
             transport: bounded.map_or(SourceTransport::MaterializedExternalIr, |facts| {
                 SourceTransport::BoundedExternalIr {
@@ -99,11 +104,8 @@ impl AcquisitionFacts {
         self.kind
     }
 
-    pub(crate) fn with_annotations(
-        mut self,
-        annotations: crate::annotation::AnnotationFacts,
-    ) -> Self {
-        self.annotations = std::sync::Arc::new(annotations);
+    pub(crate) fn with_annotations(mut self, annotations: AnnotationFacts) -> Self {
+        self.annotations = Arc::new(annotations);
         self
     }
 }
@@ -304,20 +306,20 @@ pub(crate) struct NormalizedGraph {
     modules: Vec<Module>,
     source: SourceContext,
     diagnostics: Vec<DomainDiagnostic>,
-    annotations: std::sync::Arc<crate::annotation::AnnotationFacts>,
-    selection_inventory: Option<std::sync::Arc<crate::selection::source::SourceInventory>>,
+    annotations: Arc<AnnotationFacts>,
+    selection_inventory: Option<Arc<SourceInventory>>,
 }
 
 impl NormalizedGraph {
-    pub(crate) fn selection_inventory(&self) -> Option<&crate::selection::source::SourceInventory> {
+    pub(crate) fn selection_inventory(&self) -> Option<&SourceInventory> {
         self.selection_inventory.as_deref()
     }
 
-    pub(crate) fn annotations(&self) -> &crate::annotation::AnnotationFacts {
+    pub(crate) fn annotations(&self) -> &AnnotationFacts {
         &self.annotations
     }
 
-    pub(crate) fn shared_annotations(&self) -> std::sync::Arc<crate::annotation::AnnotationFacts> {
+    pub(crate) fn shared_annotations(&self) -> Arc<AnnotationFacts> {
         self.annotations.clone()
     }
 
@@ -337,7 +339,7 @@ impl NormalizedGraph {
         hashes
     }
 
-    pub(crate) fn resources(&self) -> crate::resource::StructuralResources {
+    pub(crate) fn resources(&self) -> StructuralResources {
         structural_resources(&self.modules)
     }
 
@@ -447,11 +449,11 @@ impl NormalizedGraph {
     }
 }
 
-pub(crate) fn structural_resources(modules: &[Module]) -> crate::resource::StructuralResources {
-    let mut resources = crate::resource::StructuralResources {
+pub(crate) fn structural_resources(modules: &[Module]) -> StructuralResources {
+    let mut resources = StructuralResources {
         model_nodes: 1,
         recursion_depth: 1,
-        ..crate::resource::StructuralResources::default()
+        ..StructuralResources::default()
     };
     let mut pending = modules
         .iter()
@@ -580,10 +582,7 @@ impl Normalized {
 ///
 /// Live parents cross this boundary as ordinary acquired domain values, so normalization is a
 /// callback-free deterministic transform. External IR creates its synthetic parents locally.
-pub(crate) fn normalize(
-    input: NormalizationInput,
-    budget: &crate::resource::BudgetTracker,
-) -> Result<Normalized> {
+pub(crate) fn normalize(input: NormalizationInput, budget: &BudgetTracker) -> Result<Normalized> {
     let NormalizationInput {
         acquisition,
         config,
@@ -596,12 +595,12 @@ pub(crate) fn normalize(
         let mut pending = modules.iter().collect::<Vec<_>>();
         while let Some(module) = pending.pop() {
             let dotted_depth = module.name.to_py().split('.').count();
-            if dotted_depth > crate::schema_validation::MAX_SUBMODULE_DEPTH {
+            if dotted_depth > schema_validation::MAX_SUBMODULE_DEPTH {
                 return Err(crate::ResourceLimitExceeded {
                     kind: crate::ResourceKind::RecursionDepth,
                     phase: crate::ResourcePhase::Validation,
                     observed: dotted_depth as u128,
-                    limit: crate::schema_validation::MAX_SUBMODULE_DEPTH as u128,
+                    limit: schema_validation::MAX_SUBMODULE_DEPTH as u128,
                 }
                 .into());
             }
@@ -641,12 +640,9 @@ pub(crate) fn normalize(
                 budget,
                 crate::ResourcePhase::Normalization,
             );
-            let mut inventory = crate::selection::source::SourceInventory::from_live_metered(
-                &modules,
-                &acquisition.annotations,
-                &mut meter,
-            )
-            .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+            let mut inventory =
+                SourceInventory::from_live_metered(&modules, &acquisition.annotations, &mut meter)
+                    .map_err(SelectionResourceError::into_generation)?;
             if let Some(inventory) = inventory.as_mut() {
                 inventory
                     .add_overload_groups(
@@ -654,7 +650,7 @@ pub(crate) fn normalize(
                         true,
                         &mut meter,
                     )
-                    .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+                    .map_err(SelectionResourceError::into_generation)?;
                 inventory
                     .add_async_facts(
                         acquisition.annotations.async_identity_facts(),
@@ -662,9 +658,9 @@ pub(crate) fn normalize(
                         acquisition.annotations.enum_alias_identity(),
                         &mut meter,
                     )
-                    .map_err(crate::selection::meter::SelectionResourceError::into_generation)?;
+                    .map_err(SelectionResourceError::into_generation)?;
             }
-            acquisition.selection_inventory = inventory.map(std::sync::Arc::new);
+            acquisition.selection_inventory = inventory.map(Arc::new);
         }
         acquisition
     };
@@ -705,7 +701,7 @@ fn build_graph(
     modules: Vec<Module>,
     input_hashes: HashMap<Path, String>,
     diagnostics: Vec<DomainDiagnostic>,
-    budget: &crate::resource::BudgetTracker,
+    budget: &BudgetTracker,
 ) -> Result<NormalizedGraph> {
     budget.check_structure(
         crate::ResourcePhase::Normalization,
@@ -805,7 +801,7 @@ fn canonicalize(
 }
 
 fn merge_duplicate_modules(modules: &mut Vec<Module>) {
-    fn duplicate_ranges(modules: &mut [Module]) -> Vec<std::ops::Range<usize>> {
+    fn duplicate_ranges(modules: &mut [Module]) -> Vec<Range<usize>> {
         modules.sort_by(|left, right| left.name.cmp(&right.name));
         let mut index = 0;
         let mut duplicates = Vec::new();
@@ -1010,7 +1006,7 @@ fn merged_external_ir_input_hash(module: &Module, node_input_hash: &str) -> Resu
             module.name
         ))
     })?;
-    Ok(crate::report::stable_hash(bytes))
+    Ok(report::stable_hash(bytes))
 }
 
 /// Expand external-IR class bases to the full nearest-first C3 ancestor closure.
@@ -1064,7 +1060,7 @@ fn expand_ir_base_closures(modules: &mut [Module]) -> Result<()> {
         path_by_string.insert(class_string.clone(), class);
         direct_by_string.insert(class_string, bases.iter().map(Path::to_py).collect());
     }
-    let memo = crate::hierarchy::c3_linearizations(&direct_by_string, None).map_err(|error| {
+    let memo = hierarchy::c3_linearizations(&direct_by_string, None).map_err(|error| {
         use crate::hierarchy::C3Error;
         match error {
             C3Error::Inconsistent { class } => crate::PyBindgenError::CodegenError(format!(
@@ -1099,12 +1095,7 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
     fn collect(modules: &[Module], traverse_submodules: bool, out: &mut HashSet<Path>) {
         for module in modules {
             for class in &module.classes {
-                if crate::syntax::naming::rust_ident(
-                    class.name.name(),
-                    crate::syntax::naming::SymbolKind::Class,
-                )
-                .is_some()
-                {
+                if naming::rust_ident(class.name.name(), SymbolKind::Class).is_some() {
                     out.insert(class.name.clone());
                 }
             }
@@ -1127,12 +1118,7 @@ fn deduplicate_live_inheritance(modules: &mut [Module], config: &Config) {
     ) {
         for module in modules.iter_mut() {
             for class in &mut module.classes {
-                if crate::syntax::naming::rust_ident(
-                    class.name.name(),
-                    crate::syntax::naming::SymbolKind::Class,
-                )
-                .is_some()
-                {
+                if naming::rust_ident(class.name.name(), SymbolKind::Class).is_some() {
                     class.filter_bases(class_paths);
                     stats.push(ClassStat {
                         path: class.name.clone(),
@@ -1307,7 +1293,7 @@ pub(crate) struct NormalizedPlan<'graph> {
     all_types: Vec<TypeBinding>,
     non_newtype_paths: HashSet<Path>,
     all_classes: HashMap<Path, &'graph Class>,
-    inherited_members: HashMap<Path, crate::syntax::class::InheritedMemberPlan>,
+    inherited_members: HashMap<Path, InheritedMemberPlan>,
     emit_collection_wrapper: bool,
     emit_root_support: bool,
 }
@@ -1359,7 +1345,7 @@ impl<'graph> NormalizedPlan<'graph> {
             .map(|(path, class)| {
                 (
                     path.clone(),
-                    crate::syntax::class::InheritedMemberPlan::build_with_overloads(
+                    InheritedMemberPlan::build_with_overloads(
                         class,
                         &all_classes,
                         graph.annotations().overload_emission_groups(),
@@ -1420,9 +1406,7 @@ impl<'graph> NormalizedPlan<'graph> {
         &self.all_classes
     }
 
-    pub(crate) const fn inherited_members(
-        &self,
-    ) -> &HashMap<Path, crate::syntax::class::InheritedMemberPlan> {
+    pub(crate) const fn inherited_members(&self) -> &HashMap<Path, InheritedMemberPlan> {
         &self.inherited_members
     }
 
@@ -1473,26 +1457,17 @@ fn validate_root_type_namespace(
     any_collection: bool,
     any_dedup_participant: bool,
 ) -> Result<()> {
-    let mut symbols = crate::syntax::naming::SymbolTable::new("type");
+    let mut symbols = SymbolTable::new("type");
     if (external_ir && (any_class || any_collection)) || any_dedup_participant {
-        for generated_name in [
-            crate::syntax::class::ROOT_TRAIT_NAME,
-            crate::syntax::class::PY_TYPE_MARKER_NAME,
-        ] {
+        for generated_name in [class::ROOT_TRAIT_NAME, class::PY_TYPE_MARKER_NAME] {
             symbols.register(generated_name, "generated root support")?;
         }
     }
     if external_ir && any_collection {
-        symbols.register(
-            crate::syntax::class::COLLECTION_WRAPPER_NAME,
-            "generated root support",
-        )?;
+        symbols.register(class::COLLECTION_WRAPPER_NAME, "generated root support")?;
     }
     for module in modules {
-        if let Some(ident) = crate::syntax::naming::rust_ident(
-            module.name.name(),
-            crate::syntax::naming::SymbolKind::Module,
-        ) {
+        if let Some(ident) = naming::rust_ident(module.name.name(), SymbolKind::Module) {
             symbols.register(&ident.to_string(), module.name.to_py())?;
         }
     }
@@ -1526,11 +1501,8 @@ fn get_all_types(modules: &[Module], config: &Config) -> Vec<TypeBinding> {
             }
             if config.generate_enums {
                 types.extend(module.enums.iter().filter_map(|py_enum| {
-                    crate::syntax::naming::rust_path(
-                        &py_enum.name,
-                        crate::syntax::naming::SymbolKind::Enum,
-                    )
-                    .map(|rust_path| TypeBinding::definition(py_enum.name.clone(), rust_path))
+                    naming::rust_path(&py_enum.name, SymbolKind::Enum)
+                        .map(|rust_path| TypeBinding::definition(py_enum.name.clone(), rust_path))
                 }));
             }
             if config.traverse_submodules {
@@ -1678,11 +1650,15 @@ fn collect_module_diagnostics(modules: &[Module], diagnostics: &mut Vec<DomainDi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Config;
+    use crate::annotation::AnnotationFacts;
+    use crate::resource::BudgetTracker;
     use crate::schema::{
         ClassIr, EnumIr, EnumKindIr, EnumVariantIr, FunctionIr, FunctionKindIr, ModuleIr,
         ParameterIr, ParameterKindIr,
     };
+    use crate::{Config, runtime_sentinels};
+    use pyo3::types::PyModule;
+    use std::ffi::CString;
 
     fn representative_external_module() -> Module {
         let ir = ModuleIr {
@@ -1743,9 +1719,9 @@ mod tests {
     fn representative_live_module() -> Module {
         pyo3::Python::initialize();
         pyo3::Python::attach(|py| {
-            crate::runtime_sentinels::prime(py).expect("live runtime primes");
-            crate::runtime_sentinels::with_restored(py, || {
-                let source = std::ffi::CString::new(
+            runtime_sentinels::prime(py).expect("live runtime primes");
+            runtime_sentinels::with_restored(py, || {
+                let source = CString::new(
                     "import enum\n\
                      class Base:\n    pass\n\
                      class Derived(Base):\n    pass\n\
@@ -1754,19 +1730,15 @@ mod tests {
                      def __dir__():\n    return ['Base', 'Derived', 'Kind', 'make', 'ghost']\n",
                 )
                 .unwrap();
-                let filename = std::ffi::CString::new("tracer.py").unwrap();
-                let name = std::ffi::CString::new("tracer").unwrap();
-                let module = pyo3::types::PyModule::from_code(
+                let filename = CString::new("tracer.py").unwrap();
+                let name = CString::new("tracer").unwrap();
+                let module = PyModule::from_code(
                     py,
                     source.as_c_str(),
                     filename.as_c_str(),
                     name.as_c_str(),
                 )?;
-                Module::parse(
-                    &Config::default(),
-                    &module,
-                    &mut crate::annotation::AnnotationFacts::default(),
-                )
+                Module::parse(&Config::default(), &module, &mut AnnotationFacts::default())
             })
         })
         .expect("representative live module parses")
@@ -1878,7 +1850,7 @@ mod tests {
                 dependency_diagnostics: Vec::new(),
                 live_parents: Vec::new(),
             },
-            &crate::resource::BudgetTracker::new(budget),
+            &BudgetTracker::new(budget),
         )
         .expect_err("structural budget must reject before recursive validation");
         let crate::PyBindgenError::ResourceLimitExceeded(error) = error else {

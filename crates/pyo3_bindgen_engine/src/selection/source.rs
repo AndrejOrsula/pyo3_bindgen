@@ -19,6 +19,7 @@ mod inventory;
 mod live;
 mod overloads;
 mod projection;
+use crate::syntax::selected::MemberScope;
 pub(super) use inventory::Capture;
 
 /// Python callable category. Constructors and callable objects retain their Python identities.
@@ -152,7 +153,7 @@ pub(crate) struct SourceInventory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveInventory {
     facts: super::acquisition::LiveSelectionFacts,
-    scopes: BTreeMap<Path, crate::syntax::selected::MemberScope>,
+    scopes: BTreeMap<Path, MemberScope>,
 }
 
 fn charge_declarations_shape(

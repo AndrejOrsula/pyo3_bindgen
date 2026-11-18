@@ -3,15 +3,21 @@
 use super::dispatch::DoctorArgs;
 use super::document::{Diagnostic, EncodedString, Inspection};
 use crate::ExitClass;
+use pyo3_bindgen::environment;
 use pyo3_bindgen::pyo3::prelude::*;
 use pyo3_bindgen::pyo3::types::PyString;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(not(unix))]
+use std::process;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use std::{mem, thread};
+use std::{env, mem, thread};
 
 const MAX_CAPTURE: usize = 1024 * 1024;
 const READ_CHUNK: usize = 8 * 1024;
@@ -100,7 +106,7 @@ fn expire() -> ! {
 
 #[cfg(not(unix))]
 fn expire() -> ! {
-    std::process::exit(i32::from(ExitClass::Failure.code()))
+    process::exit(i32::from(ExitClass::Failure.code()))
 }
 
 pub(super) fn run_child(modules: &[String], timeout: Duration) -> ExitClass {
@@ -113,7 +119,7 @@ pub(super) fn run_child(modules: &[String], timeout: Duration) -> ExitClass {
         );
         return ExitClass::Failure;
     }
-    if !pyo3_bindgen::environment::initialize_probe_python() {
+    if !environment::initialize_probe_python() {
         return ExitClass::Failure;
     }
     let response = Python::attach(|py| respond(py, modules));
@@ -215,7 +221,7 @@ impl Source for ChildStderr {
 }
 
 #[cfg(unix)]
-fn readable(stream: &impl std::os::fd::AsFd, timeout: Duration) -> io::Result<bool> {
+fn readable(stream: &impl AsFd, timeout: Duration) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
     let mut request = libc::pollfd {
         fd: stream.as_fd().as_raw_fd(),
@@ -533,7 +539,7 @@ fn decode(bytes: &[u8], modules: &[String]) -> Result<(Response, usize), Diagnos
 }
 
 /// The private same-executable invocation of the probe for `args`.
-fn probe_command(executable: impl AsRef<std::ffi::OsStr>, args: &DoctorArgs) -> Command {
+fn probe_command(executable: impl AsRef<OsStr>, args: &DoctorArgs) -> Command {
     let mut command = Command::new(executable);
     command
         .args(["doctor", "--__probe"])
@@ -554,7 +560,7 @@ fn execute(
     inspection: &mut Inspection,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), Diagnostic> {
-    let executable = std::env::current_exe().map_err(|error| {
+    let executable = env::current_exe().map_err(|error| {
         diagnostic(
             "probe_start_failed",
             format!("Cannot locate this executable: {error}"),
@@ -663,7 +669,7 @@ pub(super) fn inspect(args: &DoctorArgs, diagnostics: &mut Vec<Diagnostic>) -> I
         exit_code: None,
     };
     let mut failures = Vec::new();
-    if !pyo3_bindgen::environment::build_info()
+    if !environment::build_info()
         .python()
         .initialization_supported()
     {
@@ -689,6 +695,7 @@ mod tests {
     use super::{Capture, FRAME, MAX_CAPTURE, READ_CHUNK, Source, decode};
     use serde_json::{Value, json};
     use std::io::{self, Read};
+    use std::sync::Arc;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -769,7 +776,7 @@ mod tests {
         sender
             .send(Ok(b"partial".to_vec()))
             .expect("scripted capture receiver remains connected");
-        let state = std::sync::Arc::clone(&capture.state);
+        let state = Arc::clone(&capture.state);
         let poisoner = thread::spawn(move || {
             let _captured = state.lock();
             panic!("poison the capture");
@@ -923,7 +930,6 @@ mod tests {
     fn readers_release_a_pipe_that_a_descendant_holds_open_once_the_drain_deadline_passes() {
         use std::io::Read as _;
         use std::process::{Command, Stdio};
-        use std::sync::Arc;
         // The shell exits at once; its backgrounded `sleep` keeps the inherited stdout pipe
         // open, exactly as a probe's descendant can.
         let mut shell = Command::new("sh")

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -86,7 +86,7 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
              set {REQUIRE_GYMNASIUM_ENV}=1 in CI to turn this into a hard failure"
         );
         assert!(
-            std::env::var(REQUIRE_GYMNASIUM_ENV).is_err(),
+            env::var(REQUIRE_GYMNASIUM_ENV).is_err(),
             "{REQUIRE_GYMNASIUM_ENV} is set but the Python `gymnasium` package is not \
              importable; install it (e.g. `pip install gymnasium`) before running this test \
              suite"
@@ -152,7 +152,7 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
             });
     let crate_root = crate_guard.path().to_owned();
     write_temp_crate(&crate_root, &bindings);
-    let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command
         .arg("test")
         .arg("-q")

@@ -2,8 +2,31 @@ use super::Type;
 use super::parse::TypeParseDepthGuard;
 use crate::annotation::ParseFacts;
 use crate::runtime_sentinels::{self, StdlibModule};
+use crate::typing::literal_union;
 use crate::{PyBindgenError, Result};
 use pyo3::prelude::*;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyCode;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyDate;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyDateTime;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyDelta;
+#[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
+use pyo3::types::PyFrame;
+#[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
+use pyo3::types::PyFunction;
+#[cfg(not(PyPy))]
+use pyo3::types::PySuper;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyTime;
+#[cfg(not(Py_LIMITED_API))]
+use pyo3::types::PyTzInfo;
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyCFunction, PyCapsule, PyComplex, PyDict, PyEllipsis, PyFloat,
+    PyFrozenSet, PyInt, PyList, PySet, PySlice, PyString, PyTraceback, PyTuple, PyType,
+};
 
 impl TryFrom<Bound<'_, PyAny>> for Type {
     type Error = PyBindgenError;
@@ -26,17 +49,14 @@ impl Type {
     pub(crate) fn static_literal_union_observation(
         value: &Bound<'_, PyAny>,
         enabled: bool,
-    ) -> (
-        Option<String>,
-        Option<crate::typing::literal_union::FallbackReason>,
-    ) {
+    ) -> (Option<String>, Option<literal_union::FallbackReason>) {
         if !enabled {
             return (None, None);
         }
         if let Some((spelling, _)) = static_annotation_spelling(value, 0) {
-            return match crate::typing::literal_union::parse_static(&spelling) {
+            return match literal_union::parse_static(&spelling) {
                 Ok(plan) if plan.uses_helper() => (Some(spelling), None),
-                Err(reason) if crate::typing::literal_union::is_candidate_spelling(&spelling) => {
+                Err(reason) if literal_union::is_candidate_spelling(&spelling) => {
                     (Some(spelling), Some(reason))
                 }
                 Ok(_) | Err(_) => (None, None),
@@ -50,13 +70,11 @@ impl Type {
         match value {
             // None -> Unknown type
             none if none.is_none() => Ok(Self::Unknown),
-            ellipsis if ellipsis.is_exact_instance_of::<pyo3::types::PyEllipsis>() => {
-                Ok(Self::PyEllipsis)
-            }
+            ellipsis if ellipsis.is_exact_instance_of::<PyEllipsis>() => Ok(Self::PyEllipsis),
             // Handle PyType
-            t if t.is_instance_of::<pyo3::types::PyType>() => {
+            t if t.is_instance_of::<PyType>() => {
                 let x = t
-                    .cast_into::<pyo3::types::PyType>()
+                    .cast_into::<PyType>()
                     .expect("the match guard checked the type");
                 Self::from_python_type(x, facts)
             }
@@ -70,9 +88,9 @@ impl Type {
             // Handle typing
             typing if is_genuine_typing_runtime(&typing) => Self::from_typing(typing, facts),
             // String annotations, including forward references, have stable semantics.
-            string if string.is_instance_of::<pyo3::types::PyString>() => Self::parse_str(
+            string if string.is_instance_of::<PyString>() => Self::parse_str(
                 string
-                    .cast::<pyo3::types::PyString>()
+                    .cast::<PyString>()
                     .expect("the match guard checked the type")
                     .to_str()?,
                 facts,
@@ -93,7 +111,7 @@ fn static_numpy_alias_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
 fn static_literal_union_metadata_failure(
     value: &Bound<'_, PyAny>,
     depth: usize,
-) -> Option<crate::typing::literal_union::FallbackReason> {
+) -> Option<literal_union::FallbackReason> {
     use crate::typing::literal_union::FallbackReason;
 
     if depth >= MAX_NUMPY_ANNOTATION_DEPTH {
@@ -140,7 +158,7 @@ fn static_literal_union_metadata_failure(
     let arguments = value
         .getattr(pyo3::intern!(py, "__args__"))
         .ok()?
-        .cast_into::<pyo3::types::PyTuple>()
+        .cast_into::<PyTuple>()
         .ok()?;
     arguments
         .iter()
@@ -195,7 +213,7 @@ fn static_annotation_spelling(value: &Bound<'_, PyAny>, depth: usize) -> Option<
         let args = value
             .getattr(pyo3::intern!(py, "__args__"))
             .ok()?
-            .cast_into::<pyo3::types::PyTuple>()
+            .cast_into::<PyTuple>()
             .ok()?;
 
         if origin_name == "numpy.ndarray" {
@@ -216,7 +234,7 @@ fn static_annotation_spelling(value: &Bound<'_, PyAny>, depth: usize) -> Option<
             let dtype_args = dtype_alias
                 .getattr(pyo3::intern!(py, "__args__"))
                 .ok()?
-                .cast_into::<pyo3::types::PyTuple>()
+                .cast_into::<PyTuple>()
                 .ok()?;
             if dtype_args.len() != 1 {
                 return None;
@@ -280,7 +298,7 @@ fn static_annotation_spelling(value: &Bound<'_, PyAny>, depth: usize) -> Option<
     if value.is_none() {
         return Some(("None".to_owned(), false));
     }
-    if let Ok(ty) = value.cast::<pyo3::types::PyType>() {
+    if let Ok(ty) = value.cast::<PyType>() {
         let name = stable_python_type_name(ty)?;
         return Some((
             if name == "NoneType" {
@@ -295,7 +313,7 @@ fn static_annotation_spelling(value: &Bound<'_, PyAny>, depth: usize) -> Option<
 }
 
 fn stable_runtime_type_name(value: &Bound<'_, PyAny>) -> Option<String> {
-    let ty = value.cast::<pyo3::types::PyType>().ok()?;
+    let ty = value.cast::<PyType>().ok()?;
     stable_python_type_name(ty)
 }
 
@@ -315,21 +333,21 @@ fn stable_annotation_origin_name(value: &Bound<'_, PyAny>) -> Option<String> {
 }
 
 fn static_literal_value_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
-    if value.is_exact_instance_of::<pyo3::types::PyBool>() {
+    if value.is_exact_instance_of::<PyBool>() {
         return Some(if value.extract::<bool>().ok()? {
             "True".to_owned()
         } else {
             "False".to_owned()
         });
     }
-    if value.is_exact_instance_of::<pyo3::types::PyInt>() {
+    if value.is_exact_instance_of::<PyInt>() {
         return value
             .extract::<i64>()
             .ok()
             .map(|integer| integer.to_string());
     }
-    if value.is_exact_instance_of::<pyo3::types::PyString>() {
-        let text = value.cast::<pyo3::types::PyString>().ok()?.to_str().ok()?;
+    if value.is_exact_instance_of::<PyString>() {
+        let text = value.cast::<PyString>().ok()?.to_str().ok()?;
         let mut output = String::from("'");
         for character in text.chars() {
             match character {
@@ -365,7 +383,7 @@ fn static_shape_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
     let args = value
         .getattr(pyo3::intern!(py, "__args__"))
         .ok()?
-        .cast_into::<pyo3::types::PyTuple>()
+        .cast_into::<PyTuple>()
         .ok()?;
     if args.is_empty() {
         return Some("tuple[()]".to_owned());
@@ -378,7 +396,7 @@ fn static_shape_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
 }
 
 fn static_dimension_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
-    if value.is_exact_instance_of::<pyo3::types::PyInt>() {
+    if value.is_exact_instance_of::<PyInt>() {
         let dimension = value.extract::<i64>().ok()?;
         return (dimension >= 0).then(|| dimension.to_string());
     }
@@ -387,14 +405,14 @@ fn static_dimension_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
         let arguments = value
             .getattr(pyo3::intern!(py, "__args__"))
             .ok()?
-            .cast_into::<pyo3::types::PyTuple>()
+            .cast_into::<PyTuple>()
             .ok()?;
         if arguments.is_empty() {
             return None;
         }
         let mut values = Vec::with_capacity(arguments.len());
         for argument in arguments.iter() {
-            if !argument.is_exact_instance_of::<pyo3::types::PyInt>() {
+            if !argument.is_exact_instance_of::<PyInt>() {
                 return None;
             }
             let value = argument.extract::<i64>().ok()?;
@@ -409,84 +427,75 @@ fn static_dimension_spelling(value: &Bound<'_, PyAny>) -> Option<String> {
     (name == "int").then(|| "int".to_owned())
 }
 
-impl TryFrom<Bound<'_, pyo3::types::PyType>> for Type {
+impl TryFrom<Bound<'_, PyType>> for Type {
     type Error = PyBindgenError;
-    fn try_from(value: Bound<'_, pyo3::types::PyType>) -> Result<Self> {
+    fn try_from(value: Bound<'_, PyType>) -> Result<Self> {
         Self::from_python_type(value, &mut ParseFacts::default())
     }
 }
 
 impl Type {
-    fn from_python_type(
-        value: Bound<'_, pyo3::types::PyType>,
-        facts: &mut ParseFacts,
-    ) -> Result<Self> {
+    fn from_python_type(value: Bound<'_, PyType>, facts: &mut ParseFacts) -> Result<Self> {
         Ok(match value {
             t if is_python_enum_type(&t)? => {
                 stable_python_type_name(&t).map_or(Self::Unknown, Self::Other)
             }
 
             // Primitives
-            t if is_exact_python_type::<pyo3::types::PyBool>(&t) => Self::PyBool,
-            t if is_exact_python_type::<pyo3::types::PyByteArray>(&t) => Self::PyByteArray,
-            t if is_exact_python_type::<pyo3::types::PyBytes>(&t) => Self::PyBytes,
-            t if is_exact_python_type::<pyo3::types::PyFloat>(&t) => Self::PyFloat,
-            t if is_exact_python_type::<pyo3::types::PyInt>(&t) => Self::PyInt,
-            t if is_exact_python_type::<pyo3::types::PyString>(&t) => Self::PyString,
+            t if is_exact_python_type::<PyBool>(&t) => Self::PyBool,
+            t if is_exact_python_type::<PyByteArray>(&t) => Self::PyByteArray,
+            t if is_exact_python_type::<PyBytes>(&t) => Self::PyBytes,
+            t if is_exact_python_type::<PyFloat>(&t) => Self::PyFloat,
+            t if is_exact_python_type::<PyInt>(&t) => Self::PyInt,
+            t if is_exact_python_type::<PyString>(&t) => Self::PyString,
 
             // Collections
-            t if is_exact_python_type::<pyo3::types::PyDict>(&t) => Self::PyDict {
+            t if is_exact_python_type::<PyDict>(&t) => Self::PyDict {
                 key_type: Box::new(Self::Unknown),
                 value_type: Box::new(Self::Unknown),
             },
-            t if is_exact_python_type::<pyo3::types::PyFrozenSet>(&t) => {
+            t if is_exact_python_type::<PyFrozenSet>(&t) => {
                 Self::PyFrozenSet(Box::new(Self::Unknown))
             }
-            t if is_exact_python_type::<pyo3::types::PyList>(&t) => {
-                Self::PyList(Box::new(Self::Unknown))
-            }
-            t if is_exact_python_type::<pyo3::types::PySet>(&t) => {
-                Self::PySet(Box::new(Self::Unknown))
-            }
-            t if is_exact_python_type::<pyo3::types::PyTuple>(&t) => {
-                Self::PyTuple(vec![Self::Unknown])
-            }
+            t if is_exact_python_type::<PyList>(&t) => Self::PyList(Box::new(Self::Unknown)),
+            t if is_exact_python_type::<PySet>(&t) => Self::PySet(Box::new(Self::Unknown)),
+            t if is_exact_python_type::<PyTuple>(&t) => Self::PyTuple(vec![Self::Unknown]),
 
             // Additional types - std
-            t if is_exact_python_type::<pyo3::types::PySlice>(&t) => Self::PySlice,
+            t if is_exact_python_type::<PySlice>(&t) => Self::PySlice,
 
             // Additional types - num-complex
-            t if is_exact_python_type::<pyo3::types::PyComplex>(&t) => Self::PyComplex,
+            t if is_exact_python_type::<PyComplex>(&t) => Self::PyComplex,
 
             // Additional types - datetime
             #[cfg(not(Py_LIMITED_API))]
-            t if is_exact_python_type::<pyo3::types::PyDateTime>(&t) => Self::PyDateTime,
+            t if is_exact_python_type::<PyDateTime>(&t) => Self::PyDateTime,
             #[cfg(not(Py_LIMITED_API))]
-            t if is_exact_python_type::<pyo3::types::PyDate>(&t) => Self::PyDate,
+            t if is_exact_python_type::<PyDate>(&t) => Self::PyDate,
             #[cfg(not(Py_LIMITED_API))]
-            t if is_exact_python_type::<pyo3::types::PyDelta>(&t) => Self::PyDelta,
+            t if is_exact_python_type::<PyDelta>(&t) => Self::PyDelta,
             #[cfg(not(Py_LIMITED_API))]
-            t if is_exact_python_type::<pyo3::types::PyTime>(&t) => Self::PyTime,
+            t if is_exact_python_type::<PyTime>(&t) => Self::PyTime,
             #[cfg(not(Py_LIMITED_API))]
-            t if is_exact_python_type::<pyo3::types::PyTzInfo>(&t) => Self::PyTzInfo,
+            t if is_exact_python_type::<PyTzInfo>(&t) => Self::PyTzInfo,
 
             // Python-specific types
-            t if is_exact_python_type::<pyo3::types::PyCapsule>(&t) => Self::PyCapsule,
-            t if is_exact_python_type::<pyo3::types::PyCFunction>(&t) => Self::PyCFunction,
+            t if is_exact_python_type::<PyCapsule>(&t) => Self::PyCapsule,
+            t if is_exact_python_type::<PyCFunction>(&t) => Self::PyCFunction,
             #[cfg(not(Py_LIMITED_API))]
-            t if is_exact_python_type::<pyo3::types::PyCode>(&t) => Self::PyCode,
+            t if is_exact_python_type::<PyCode>(&t) => Self::PyCode,
             #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy))))]
-            t if is_exact_python_type::<pyo3::types::PyFrame>(&t) => Self::PyFrame,
+            t if is_exact_python_type::<PyFrame>(&t) => Self::PyFrame,
             #[cfg(all(not(Py_LIMITED_API), not(PyPy)))]
-            t if is_exact_python_type::<pyo3::types::PyFunction>(&t) => Self::PyFunction {
+            t if is_exact_python_type::<PyFunction>(&t) => Self::PyFunction {
                 param_types: vec![Self::PyEllipsis],
                 return_annotation: Box::new(Self::Unknown),
             },
             t if is_exact_python_type::<PyModule>(&t) => Self::PyModule,
             #[cfg(not(PyPy))]
-            t if is_exact_python_type::<pyo3::types::PySuper>(&t) => Self::PySuper,
-            t if is_exact_python_type::<pyo3::types::PyTraceback>(&t) => Self::PyTraceback,
-            t if is_exact_python_type::<pyo3::types::PyType>(&t) => Self::PyType,
+            t if is_exact_python_type::<PySuper>(&t) => Self::PySuper,
+            t if is_exact_python_type::<PyTraceback>(&t) => Self::PyTraceback,
+            t if is_exact_python_type::<PyType>(&t) => Self::PyType,
 
             // Custom type identity comes from Python's stable metadata. Calling
             // `str(type)` invokes a user-controlled metaclass and can embed an
@@ -499,11 +508,11 @@ impl Type {
     }
 }
 
-fn is_exact_python_type<T: pyo3::PyTypeInfo>(value: &Bound<'_, pyo3::types::PyType>) -> bool {
-    value.is(pyo3::types::PyType::new::<T>(value.py()))
+fn is_exact_python_type<T: pyo3::PyTypeInfo>(value: &Bound<'_, PyType>) -> bool {
+    value.is(PyType::new::<T>(value.py()))
 }
 
-fn is_python_enum_type(value: &Bound<'_, pyo3::types::PyType>) -> Result<bool> {
+fn is_python_enum_type(value: &Bound<'_, PyType>) -> Result<bool> {
     let py = value.py();
     Ok(value.is_subclass(enum_class(py)?.as_any())?)
 }
@@ -515,7 +524,7 @@ fn enum_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     runtime_sentinels::attr(py, StdlibModule::Enum, "Enum")
 }
 
-fn stable_python_type_name(value: &Bound<'_, pyo3::types::PyType>) -> Option<String> {
+fn stable_python_type_name(value: &Bound<'_, PyType>) -> Option<String> {
     let py = value.py();
     let module = value
         .getattr(pyo3::intern!(py, "__module__"))
@@ -611,7 +620,7 @@ impl Type {
             Self::from_python(value.getattr(pyo3::intern!(py, "__origin__"))?, facts)?;
         let Ok(inner_types) = value
             .getattr(pyo3::intern!(py, "__args__"))
-            .and_then(|inner_types| Ok(inner_types.cast_into::<pyo3::types::PyTuple>()?))
+            .and_then(|inner_types| Ok(inner_types.cast_into::<PyTuple>()?))
         else {
             return Ok(wrapping_type);
         };
@@ -693,7 +702,7 @@ impl Type {
         let py = value.py();
         let inner_types = value
             .getattr(pyo3::intern!(py, "__args__"))?
-            .cast_into::<pyo3::types::PyTuple>()
+            .cast_into::<PyTuple>()
             .map_err(PyErr::from)?
             .iter()
             .map(|value| Self::from_python(value, facts))
@@ -715,7 +724,7 @@ fn is_unpacked_type(value: &Bound<'_, PyAny>) -> bool {
         return value
             .getattr(pyo3::intern!(py, "__unpacked__"))
             .ok()
-            .filter(PyAnyMethods::is_exact_instance_of::<pyo3::types::PyBool>)
+            .filter(PyAnyMethods::is_exact_instance_of::<PyBool>)
             .and_then(|flag| flag.extract::<bool>().ok())
             .unwrap_or(false);
     }
@@ -725,12 +734,14 @@ fn is_unpacked_type(value: &Bound<'_, PyAny>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io_utils;
+    use std::ffi::{CStr, CString};
     use std::str::FromStr;
 
-    fn parsed_python_annotation(expression: &std::ffi::CStr) -> Type {
+    fn parsed_python_annotation(expression: &CStr) -> Type {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 Type::try_from(py.eval(expression, None, None)?.clone())
             })
             .unwrap()
@@ -741,7 +752,7 @@ mod tests {
     fn literal_union_metadata_fallback_recognizes_genuine_typing_alias_origins() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 use crate::typing::literal_union::FallbackReason;
 
                 for expression in [
@@ -818,11 +829,7 @@ mod tests {
                 ),
             ] {
                 let alias = py
-                    .eval(
-                        std::ffi::CString::new(expression).unwrap().as_c_str(),
-                        None,
-                        None,
-                    )
+                    .eval(CString::new(expression).unwrap().as_c_str(), None, None)
                     .unwrap()
                     .clone();
                 let normalized = Type::static_numpy_spelling(&alias, true).unwrap();
@@ -889,7 +896,7 @@ mod tests {
     fn pep_604_union_has_canonical_union_type() {
         Python::initialize();
         Python::attach(|py| {
-            crate::io_utils::with_suppressed_python_output(py, false, false, || {
+            io_utils::with_suppressed_python_output(py, false, false, || {
                 let union = py.eval(pyo3::ffi::c_str!("int | str"), None, None)?;
                 assert!(has_runtime_type(&union, "types", "UnionType"));
                 Ok(())
@@ -943,8 +950,7 @@ mod tests {
                 Type::PyTuple(vec![Type::PyInt, Type::PyString]),
             ),
         ] {
-            let annotation =
-                parsed_python_annotation(std::ffi::CString::new(expression).unwrap().as_c_str());
+            let annotation = parsed_python_annotation(CString::new(expression).unwrap().as_c_str());
             assert_eq!(annotation, expected, "{expression}");
         }
     }

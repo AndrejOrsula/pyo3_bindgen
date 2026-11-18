@@ -2,8 +2,9 @@
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use pyo3_bindgen_cli::{CliArgs, ExitClass, OperationCode};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
+use std::{env, io, iter};
 
 const NAME_PLAN_HELP: &str = concat!(
     "Usage: pyo3_bindgen name-plan [--help | -h]\n\n",
@@ -77,12 +78,12 @@ struct Forwarded {
 /// The subcommand's argument vector: `program`, then every process argument after the
 /// subcommand name, which `args_conflicts_with_subcommands` keeps in first position.
 fn forwarded(program: &str, raw: &[OsString]) -> impl Iterator<Item = OsString> {
-    std::iter::once(OsString::from(program)).chain(raw.iter().skip(2).cloned())
+    iter::once(OsString::from(program)).chain(raw.iter().skip(2).cloned())
 }
 
 fn main() -> ExitCode {
     pyo3_bindgen_cli::init_observability();
-    let raw: Vec<OsString> = std::env::args_os().collect();
+    let raw: Vec<OsString> = env::args_os().collect();
     let root = match RootCommand::try_parse_from(&raw) {
         Ok(root) => root,
         Err(error)
@@ -133,12 +134,11 @@ fn main() -> ExitCode {
 /// Runs `name-plan`, which accepts only a sole help flag on its command line.
 fn run_name_plan(args: &[OsString]) -> u8 {
     if args.len() == 1
-        && (args[0].as_os_str() == std::ffi::OsStr::new("--help")
-            || args[0].as_os_str() == std::ffi::OsStr::new("-h"))
+        && (args[0].as_os_str() == OsStr::new("--help") || args[0].as_os_str() == OsStr::new("-h"))
     {
         use std::io::Write;
 
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = io::stdout().lock();
         return match stdout
             .write_all(NAME_PLAN_HELP.as_bytes())
             .and_then(|()| stdout.flush())

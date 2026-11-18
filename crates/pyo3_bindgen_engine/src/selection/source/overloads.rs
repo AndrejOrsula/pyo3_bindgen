@@ -7,17 +7,20 @@
 use super::{
     Availability, CallableKind, Declaration, DeclarationKind, EdgeKind, SourceInventory, inventory,
 };
+use crate::annotation::{AsyncCallableFact, ParseFacts};
+use crate::async_metadata::AsyncMetadata;
 use crate::overload::{CallableOwner, ResolvedOverloadGroup};
 use crate::schema::FunctionKindIr;
 use crate::selection::meter::{SelectionMeter, SelectionResourceError};
 use crate::syntax::Path;
 use crate::typing::Type;
+use std::collections::BTreeSet;
 
 impl SourceInventory {
     /// Add enabled awaited-result dependencies without changing raw callable declarations.
     pub(crate) fn add_async_facts<'a>(
         &mut self,
-        facts: impl IntoIterator<Item = &'a crate::annotation::AsyncCallableFact>,
+        facts: impl IntoIterator<Item = &'a AsyncCallableFact>,
         enabled: bool,
         enum_alias_identity: bool,
         meter: &mut SelectionMeter<'_>,
@@ -40,7 +43,7 @@ impl SourceInventory {
     /// Add dependencies from the canonical external async sidecar in the current schema scope.
     pub(crate) fn add_async_metadata(
         &mut self,
-        metadata: Option<&crate::async_metadata::AsyncMetadata>,
+        metadata: Option<&AsyncMetadata>,
         schema: &crate::SchemaIr,
         enabled: bool,
         enum_alias_identity: bool,
@@ -68,8 +71,7 @@ impl SourceInventory {
                 in_identifier = identifier;
             }
             meter.charge(parse_nodes)?;
-            let Ok(ty) = Type::parse_str(annotation, &mut crate::annotation::ParseFacts::default())
-            else {
+            let Ok(ty) = Type::parse_str(annotation, &mut ParseFacts::default()) else {
                 continue;
             };
             let scope = modules.scope(&callable.path);
@@ -310,7 +312,7 @@ fn collect_annotation_edges(
         in_identifier = identifier;
     }
     meter.charge(parse_nodes)?;
-    let Ok(ty) = Type::parse_str(annotation, &mut crate::annotation::ParseFacts::default()) else {
+    let Ok(ty) = Type::parse_str(annotation, &mut ParseFacts::default()) else {
         return Ok(());
     };
     visit_type_references(&ty, &mut |name| {
@@ -327,20 +329,17 @@ fn collect_annotation_edges(
 
 /// Every module name in a schema, indexed once so each callable resolves its enclosing
 /// module by probing its own dotted ancestors.
-struct ModuleNames<'a>(std::collections::BTreeSet<&'a str>);
+struct ModuleNames<'a>(BTreeSet<&'a str>);
 
 impl<'a> ModuleNames<'a> {
     fn new(schema: &'a crate::SchemaIr) -> Self {
-        fn visit<'a>(
-            modules: &'a [crate::ModuleIr],
-            names: &mut std::collections::BTreeSet<&'a str>,
-        ) {
+        fn visit<'a>(modules: &'a [crate::ModuleIr], names: &mut BTreeSet<&'a str>) {
             for module in modules {
                 names.insert(&module.name);
                 visit(&module.submodules, names);
             }
         }
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = BTreeSet::new();
         visit(&schema.modules, &mut names);
         Self(names)
     }
@@ -431,7 +430,7 @@ mod tests {
     use super::*;
 
     thread_local! {
-        pub(super) static SCOPE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        pub(super) static SCOPE_PROBES: Cell<u64> = const { Cell::new(0) };
     }
 
     /// The per-callable module scan that `ModuleNames` replaced, counting module visits.
@@ -505,7 +504,7 @@ mod tests {
                     );
                 }
             }
-            counts.push((visits, SCOPE_PROBES.with(std::cell::Cell::get)));
+            counts.push((visits, SCOPE_PROBES.with(Cell::get)));
         }
         // Each query scanned all 2n modules; the index probes at most each path's dots.
         assert_eq!(counts, [(4 * 64 * 128, 6 * 64), (4 * 128 * 256, 6 * 128)]);
@@ -518,15 +517,18 @@ mod tests {
         );
     }
     use crate::Config;
-    use crate::annotation::AnnotationFacts;
+    use crate::annotation::{AnnotationFacts, ParseFacts};
     use crate::normalized::{AcquisitionFacts, NormalizationInput, normalize};
     use crate::overload::OverloadSignature;
-    use crate::resource::{BudgetTracker, GenerationBudget, ResourceKind};
-    use crate::schema::{ClassIr, FunctionIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr};
+    use crate::resource::{BudgetTracker, GenerationBudget, ResourceKind, ResourcePhase};
+    use crate::schema::{
+        ClassIr, FunctionIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, SchemaIr,
+    };
     use crate::schema_validation::validate_schema;
     use crate::selection::ReferencedTypes;
     use crate::selection::source::SourceSelectionError;
     use crate::syntax::{IrSchemaAnnotations, Module};
+    use std::cell::Cell;
 
     fn schema() -> SchemaIr {
         SchemaIr {
@@ -674,8 +676,7 @@ mod tests {
             }
         }
 
-        let ty =
-            Type::parse_str("PublicMode", &mut crate::annotation::ParseFacts::default()).unwrap();
+        let ty = Type::parse_str("PublicMode", &mut ParseFacts::default()).unwrap();
         let mut ordinary = inventory();
         ordinary
             .add_async_type(
@@ -817,7 +818,7 @@ mod tests {
                 "pkg.Widget.static_call",
                 CallableOwner::Class("pkg.Widget".to_owned()),
                 Some(FunctionKindIr::Method {
-                    method_type: crate::schema::MethodKindIr::Static,
+                    method_type: MethodKindIr::Static,
                 }),
                 &["int"],
             ),
@@ -825,7 +826,7 @@ mod tests {
                 "pkg.Widget.classmethod_dependency",
                 CallableOwner::Class("pkg.Widget".to_owned()),
                 Some(FunctionKindIr::Method {
-                    method_type: crate::schema::MethodKindIr::Static,
+                    method_type: MethodKindIr::Static,
                 }),
                 &["int", "Record"],
             ),
@@ -876,7 +877,7 @@ mod tests {
             max_model_nodes: 1,
             ..GenerationBudget::default()
         });
-        let mut meter = SelectionMeter::new(&budget, crate::resource::ResourcePhase::Emission);
+        let mut meter = SelectionMeter::new(&budget, ResourcePhase::Emission);
         let result = inventory.add_overload_groups(&groups, true, &mut meter);
         assert!(matches!(
             result,

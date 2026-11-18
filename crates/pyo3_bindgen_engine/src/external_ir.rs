@@ -6,10 +6,22 @@
 
 #[cfg(test)]
 use crate::GenerationBudget;
-use crate::schema::SchemaIr;
+use crate::annotation::{
+    AnnotationFacts, AnnotationForm, AnnotationObservation, AnnotationOutcome, AsyncCallableFact,
+    ParseFacts,
+};
+use crate::async_metadata::{AsyncMetadata, AsyncRole};
+use crate::enum_metadata::EnumValueEntry;
+use crate::nested_metadata::{NestedOwnerValidation, NestedOwners};
+use crate::resource::{BudgetTracker, StructuralResources};
+use crate::schema::{FunctionIr, ModuleIr, PropertyIr, SchemaIr};
+use crate::schema_validation::ValidatedSchema;
 use crate::syntax::Module;
-use crate::{Config, GenerationOptions, Result};
+use crate::typing::Type;
+use crate::{Config, GenerationOptions, Result, annotation, schema_validation};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeMap;
+use std::mem;
 
 /// Private acquisition state for incremental external-IR registration.
 ///
@@ -26,7 +38,7 @@ impl Drop for ExternalIrState {
     fn drop(&mut self) {
         // Raw input may be much deeper than either budget or validation allows.
         // Rejection (and dropping an unused Codegen) must not recursively drop it.
-        let mut pending = std::mem::take(&mut self.schema.modules);
+        let mut pending = mem::take(&mut self.schema.modules);
         while let Some(mut module) = pending.pop() {
             pending.append(&mut module.submodules);
         }
@@ -37,8 +49,8 @@ impl Drop for ExternalIrState {
 #[derive(Debug)]
 pub(crate) struct ExternalIrFinish {
     pub(crate) modules: Vec<Module>,
-    pub(crate) annotations: crate::annotation::AnnotationFacts,
-    pub(crate) nested_owners: crate::nested_metadata::NestedOwners,
+    pub(crate) annotations: AnnotationFacts,
+    pub(crate) nested_owners: NestedOwners,
     pub(crate) registration_count: usize,
     pub(crate) validation_lowering_passes: usize,
 }
@@ -69,25 +81,25 @@ impl ExternalIrState {
         &self.schema
     }
 
-    pub(crate) fn resources(&self) -> crate::resource::StructuralResources {
+    pub(crate) fn resources(&self) -> StructuralResources {
         Self::schema_resources(&self.schema)
     }
 
     pub(crate) fn resources_with_nested(
         &self,
-        nested_owners: Option<&crate::nested_metadata::NestedOwnerValidation>,
-    ) -> crate::resource::StructuralResources {
+        nested_owners: Option<&NestedOwnerValidation>,
+    ) -> StructuralResources {
         Self::schema_resources_with_nested(&self.schema, nested_owners)
     }
 
-    pub(crate) fn schema_resources(schema: &SchemaIr) -> crate::resource::StructuralResources {
+    pub(crate) fn schema_resources(schema: &SchemaIr) -> StructuralResources {
         Self::schema_resources_with_nested(schema, None)
     }
 
     pub(crate) fn schema_resources_with_nested(
         schema: &SchemaIr,
-        nested_owners: Option<&crate::nested_metadata::NestedOwnerValidation>,
-    ) -> crate::resource::StructuralResources {
+        nested_owners: Option<&NestedOwnerValidation>,
+    ) -> StructuralResources {
         fn annotation_shape(annotation: &str) -> (usize, usize) {
             let mut nodes = 1;
             let mut depth = 1usize;
@@ -111,7 +123,7 @@ impl ExternalIrState {
             (nodes, max_depth)
         }
 
-        fn function_shape(function: &crate::schema::FunctionIr) -> (usize, usize) {
+        fn function_shape(function: &FunctionIr) -> (usize, usize) {
             let (return_nodes, mut max_depth) = annotation_shape(&function.return_type);
             let mut nodes = 1 + return_nodes;
             for parameter in &function.params {
@@ -122,7 +134,7 @@ impl ExternalIrState {
             (nodes, max_depth)
         }
 
-        fn property_shape(property: &crate::schema::PropertyIr) -> (usize, usize) {
+        fn property_shape(property: &PropertyIr) -> (usize, usize) {
             let (getter_nodes, getter_depth) = annotation_shape(&property.py_type);
             let (setter_nodes, setter_depth) = property
                 .setter_type
@@ -135,7 +147,7 @@ impl ExternalIrState {
         }
 
         fn add_member_resources(
-            resources: &mut crate::resource::StructuralResources,
+            resources: &mut StructuralResources,
             module_depth: usize,
             shape: (usize, usize),
         ) {
@@ -185,10 +197,10 @@ impl ExternalIrState {
             depths.values().copied().max().unwrap_or(1)
         }
 
-        let mut resources = crate::resource::StructuralResources {
+        let mut resources = StructuralResources {
             recursion_depth: 1,
             model_nodes: 1,
-            ..crate::resource::StructuralResources::default()
+            ..StructuralResources::default()
         };
         let mut classes = HashMap::default();
         let mut pending = schema
@@ -297,7 +309,7 @@ impl ExternalIrState {
     pub(crate) fn finish_observed<T>(
         self,
         cfg: &Config,
-        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> T,
+        observe: impl FnOnce(&ValidatedSchema<'_>) -> T,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible(cfg, true, |validated| Ok(observe(validated)))
     }
@@ -308,7 +320,7 @@ impl ExternalIrState {
         self,
         cfg: &Config,
         retain_ir_selection: bool,
-        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        observe: impl FnOnce(&ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible_with_options(
             cfg,
@@ -324,14 +336,14 @@ impl ExternalIrState {
         cfg: &Config,
         retain_ir_selection: bool,
         options: &GenerationOptions,
-        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        observe: impl FnOnce(&ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible_with_metadata(
             cfg,
             retain_ir_selection,
             options,
             None,
-            &std::collections::BTreeMap::new(),
+            &BTreeMap::new(),
             observe,
         )
     }
@@ -342,9 +354,9 @@ impl ExternalIrState {
         cfg: &Config,
         retain_ir_selection: bool,
         options: &GenerationOptions,
-        async_metadata: Option<&crate::async_metadata::AsyncMetadata>,
-        enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        async_metadata: Option<&AsyncMetadata>,
+        enum_values: &BTreeMap<String, EnumValueEntry>,
+        observe: impl FnOnce(&ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
         self.finish_observed_fallible_with_metadata_and_budget(
             cfg,
@@ -352,7 +364,7 @@ impl ExternalIrState {
             options,
             async_metadata,
             enum_values,
-            &crate::resource::BudgetTracker::new(GenerationBudget::default()),
+            &BudgetTracker::new(GenerationBudget::default()),
             observe,
         )
     }
@@ -363,15 +375,12 @@ impl ExternalIrState {
         cfg: &Config,
         retain_ir_selection: bool,
         options: &GenerationOptions,
-        async_metadata: Option<&crate::async_metadata::AsyncMetadata>,
-        enum_values: &std::collections::BTreeMap<String, crate::enum_metadata::EnumValueEntry>,
-        budget: &crate::resource::BudgetTracker,
-        observe: impl FnOnce(&crate::schema_validation::ValidatedSchema<'_>) -> Result<T>,
+        async_metadata: Option<&AsyncMetadata>,
+        enum_values: &BTreeMap<String, EnumValueEntry>,
+        budget: &BudgetTracker,
+        observe: impl FnOnce(&ValidatedSchema<'_>) -> Result<T>,
     ) -> Result<(ExternalIrFinish, T)> {
-        fn collect_scopes(
-            modules: &[crate::schema::ModuleIr],
-            scopes: &mut HashMap<(String, crate::async_metadata::AsyncRole), String>,
-        ) {
+        fn collect_scopes(modules: &[ModuleIr], scopes: &mut HashMap<(String, AsyncRole), String>) {
             for module in modules {
                 for function in &module.functions {
                     scopes.insert(
@@ -381,7 +390,7 @@ impl ExternalIrState {
                             } else {
                                 format!("{}.{}", module.name, function.name)
                             },
-                            crate::async_metadata::AsyncRole::Callable,
+                            AsyncRole::Callable,
                         ),
                         module.name.clone(),
                     );
@@ -394,7 +403,7 @@ impl ExternalIrState {
                             } else {
                                 format!("{}.{}", module.name, property.name)
                             },
-                            crate::async_metadata::AsyncRole::Getter,
+                            AsyncRole::Getter,
                         ),
                         module.name.clone(),
                     );
@@ -408,7 +417,7 @@ impl ExternalIrState {
                                 } else {
                                     format!("{}.{}", class.name, method.name)
                                 },
-                                crate::async_metadata::AsyncRole::Callable,
+                                AsyncRole::Callable,
                             ),
                             module.name.clone(),
                         );
@@ -421,7 +430,7 @@ impl ExternalIrState {
                                 } else {
                                     format!("{}.{}", class.name, property.name)
                                 },
-                                crate::async_metadata::AsyncRole::Getter,
+                                AsyncRole::Getter,
                             ),
                             module.name.clone(),
                         );
@@ -432,7 +441,7 @@ impl ExternalIrState {
         }
 
         let validated =
-            crate::schema_validation::validate_schema_with_enum_values_and_budget_and_nested_selection(
+            schema_validation::validate_schema_with_enum_values_and_budget_and_nested_selection(
                 &self.schema,
                 cfg,
                 options,
@@ -446,7 +455,7 @@ impl ExternalIrState {
         // Prepared once for the whole schema: the mappings it holds are schema-wide, and
         // rebuilding them per module made lowering quadratic in module count.
         let schema_annotations = crate::syntax::IrSchemaAnnotations::new(&schema.modules);
-        let mut annotations = crate::annotation::AnnotationFacts::default();
+        let mut annotations = AnnotationFacts::default();
         annotations.retain_ir_selection = retain_ir_selection;
         annotations.set_typed_numpy_normalization(cfg!(feature = "numpy") && options.typed_numpy());
         annotations.set_literal_union_normalization(options.literal_unions());
@@ -458,14 +467,10 @@ impl ExternalIrState {
                 collect_scopes(&self.schema.modules, &mut module_scopes);
                 for record in &async_metadata.callables {
                     let role = match record.role {
-                        crate::async_metadata::AsyncRole::Callable => {
-                            crate::annotation::AsyncRole::Callable
-                        }
-                        crate::async_metadata::AsyncRole::Getter => {
-                            crate::annotation::AsyncRole::Getter
-                        }
+                        AsyncRole::Callable => annotation::AsyncRole::Callable,
+                        AsyncRole::Getter => annotation::AsyncRole::Getter,
                     };
-                    annotations.record_async_callable(crate::annotation::AsyncCallableFact {
+                    annotations.record_async_callable(AsyncCallableFact {
                         source_path: record.path.clone(),
                         source_module: module_scopes
                             .get(&(record.path.clone(), record.role))
@@ -477,17 +482,17 @@ impl ExternalIrState {
                                 )
                             }),
                         role,
-                        awaited_type: crate::typing::Type::Unknown,
+                        awaited_type: Type::Unknown,
                         observation: record.awaited_return.as_ref().map_or(
-                            crate::annotation::AnnotationObservation::Absent,
-                            |spelling| crate::annotation::AnnotationObservation::Declared {
-                                form: crate::annotation::AnnotationForm::Text,
+                            AnnotationObservation::Absent,
+                            |spelling| AnnotationObservation::Declared {
+                                form: AnnotationForm::Text,
                                 spelling: Some(spelling.clone()),
                                 typed_numpy_spelling: None,
                                 literal_union_spelling: None,
                                 literal_union_fallback: None,
-                                outcome: crate::annotation::AnnotationOutcome::Parsed,
-                                parse_facts: crate::annotation::ParseFacts::default(),
+                                outcome: AnnotationOutcome::Parsed,
+                                parse_facts: ParseFacts::default(),
                             },
                         ),
                         source_spelling: record.awaited_return.clone(),
@@ -519,9 +524,10 @@ impl ExternalIrState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::ModuleIr;
 
-    fn module(name: &str) -> crate::schema::ModuleIr {
-        crate::schema::ModuleIr {
+    fn module(name: &str) -> ModuleIr {
+        ModuleIr {
             name: name.to_owned(),
             docstring: None,
             is_package: false,

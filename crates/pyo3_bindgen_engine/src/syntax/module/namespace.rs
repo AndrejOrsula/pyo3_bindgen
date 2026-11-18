@@ -2,11 +2,13 @@
 //! the module value-name plan, and type-namespace validation.
 
 use super::{EmittedImport, LocalType, LocalTypes, Module, class_rust_ident, enum_rust_ident};
-use crate::planning::PathQualification;
+use crate::emission::selected::SelectedEmission;
+use crate::planning::{PathQualification, TypeBinding};
 use crate::syntax::naming::{NameAllocator, SymbolKind, SymbolTable, rust_ident};
-use crate::syntax::{Ident, Path};
+use crate::syntax::{Ident, Path, class, naming};
 use crate::{Config, Result};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::rc::Rc;
 
 impl Module {
     /// Build the exact namespace shared by member lowering and source selection.
@@ -16,12 +18,12 @@ impl Module {
         &self,
         cfg: &Config,
         top_level_modules: &[Self],
-        all_types: &[crate::planning::TypeBinding],
+        all_types: &[TypeBinding],
         enum_types: &HashSet<Path>,
         emit_collection_wrapper: bool,
         rust_module_path: &Path,
         emitted_imports: &[EmittedImport<'_>],
-        selected: Option<&crate::emission::selected::SelectedEmission>,
+        selected: Option<&SelectedEmission>,
         enum_alias_identity: bool,
     ) -> Result<LocalTypes> {
         // Get all local types mapped to their emitted Rust paths. The *validity* of the
@@ -34,12 +36,11 @@ impl Module {
         // the first (rare) read of `LocalType::rust_path`; only the rest is parsed
         // eagerly here. This closure runs `all_types.len()` times per module -- M x T,
         // ~56k for numpy -- so skipping the tokenizer on the common path is the win.
-        let resolve_local_type =
-            |python_path: Path,
-             relative_path: Path,
-             is_enum: bool,
-             definition: Option<std::rc::Rc<Path>>| {
-                let mut local_type = LocalType::try_from_path(relative_path.clone(), is_enum).map_err(
+        let resolve_local_type = |python_path: Path,
+                                  relative_path: Path,
+                                  is_enum: bool,
+                                  definition: Option<Rc<Path>>| {
+            let mut local_type = LocalType::try_from_path(relative_path.clone(), is_enum).map_err(
                 |error| {
                     crate::PyBindgenError::CodegenError(format!(
                         "failed to resolve Python type '{python_path}' to emitted Rust path '{}': {error}",
@@ -47,16 +48,16 @@ impl Module {
                     ))
                 },
             )?;
-                if let Some(definition) = definition {
-                    local_type = local_type.with_definition(definition);
-                }
-                Result::Ok((python_path, local_type))
-            };
+            if let Some(definition) = definition {
+                local_type = local_type.with_definition(definition);
+            }
+            Result::Ok((python_path, local_type))
+        };
         let mut imported_local_types = Vec::new();
         let mut imported_global_enum_aliases = Vec::new();
         for emitted_import in emitted_imports {
             let import = emitted_import.import;
-            let export = std::rc::Rc::new(import.target.clone());
+            let export = Rc::new(import.target.clone());
             let origin_is_class = top_level_modules.iter().any(|module| {
                 module
                     .classes
@@ -82,7 +83,7 @@ impl Module {
                     Path::from(import.target.name().to_owned()).concat(&python_suffix);
                 let qualified_python_path = import.target.concat(&python_suffix);
 
-                let imported_rust_root = crate::syntax::naming::rust_path(
+                let imported_rust_root = naming::rust_path(
                     &import.target.parent().unwrap_or_default(),
                     SymbolKind::Module,
                 )
@@ -144,7 +145,7 @@ impl Module {
             {
                 continue;
             }
-            let export = std::rc::Rc::new(import.target.clone());
+            let export = Rc::new(import.target.clone());
             let aliased_enum_bindings = all_types.iter().filter(|binding| {
                 enum_types.contains(binding.definition.as_ref())
                     && binding.python_path.starts_with(&import.origin)
@@ -285,15 +286,15 @@ impl Module {
         // wrapper is also emitted at the generated root.
         let collection_wrapper = emit_collection_wrapper
             .then(|| {
-                let wrapper_name = Path::from_rs(crate::syntax::class::COLLECTION_WRAPPER_NAME);
+                let wrapper_name = Path::from_rs(class::COLLECTION_WRAPPER_NAME);
                 let relative_path =
                     rust_module_path.relative_to(&wrapper_name, PathQualification::Minimal);
                 resolve_local_type(wrapper_name, relative_path, false, None)
-                    .map(|(_, local_type)| std::rc::Rc::new(local_type))
+                    .map(|(_, local_type)| Rc::new(local_type))
             })
             .transpose()?;
-        let local_by_python_path = std::rc::Rc::new(local_by_python_path);
-        let global_by_python_path = std::rc::Rc::new(global_by_python_path);
+        let local_by_python_path = Rc::new(local_by_python_path);
+        let global_by_python_path = Rc::new(global_by_python_path);
         let types = LocalTypes::from_maps(
             local_by_python_path.clone(),
             global_by_python_path.clone(),

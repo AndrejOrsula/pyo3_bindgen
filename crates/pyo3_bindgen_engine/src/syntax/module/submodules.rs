@@ -4,10 +4,14 @@
 use super::{EmittedImport, Module, PreludeExtraction, live_attribute_module_path};
 use crate::annotation::AnnotationFacts;
 use crate::report::DomainDiagnostic;
-use crate::selection::acquisition::DescendantScope;
+use crate::runtime_sentinels::StdlibModule;
+use crate::selection::acquisition::{BlockedKind, DescendantScope};
+use crate::syntax::common::function_definition::{ExportDecision, ExportKind};
 use crate::syntax::naming::{NameAllocator, SymbolKind, rust_ident};
+use crate::syntax::selected::SelectedMembers;
 use crate::syntax::{Ident, Path};
-use crate::{Config, Result};
+use crate::{Config, Result, report, runtime_sentinels};
+use pyo3::exceptions::PyAttributeError;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -40,11 +44,7 @@ impl Module {
             .collect::<Result<Vec<_>>>()?;
 
         // Extract the names of all submodules via `pkgutil.iter_modules`
-        let iter_modules = crate::runtime_sentinels::attr(
-            py,
-            crate::runtime_sentinels::StdlibModule::Pkgutil,
-            "iter_modules",
-        )?;
+        let iter_modules = runtime_sentinels::attr(py, StdlibModule::Pkgutil, "iter_modules")?;
         let discovered_modules = iter_modules.call1((module_paths,))?.try_iter()?;
         let mut submodules = HashSet::default();
         for discovered_module in discovered_modules {
@@ -64,7 +64,7 @@ impl Module {
                 if let Some(selection) = facts.selection_mut() {
                     selection.record_blocked(
                         full_submodule_name.clone(),
-                        crate::selection::acquisition::BlockedKind::Disabled,
+                        BlockedKind::Disabled,
                         DescendantScope::Subtree,
                     );
                 }
@@ -99,13 +99,9 @@ impl Module {
         // remains absent; unlike `PyModuleMethods::index`, this never creates an empty list.
         let index = match Self::lookup_module_attr(module, "__all__") {
             Ok(index) => Some(index),
-            Err(error)
-                if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(module.py()) =>
-            {
-                None
-            }
+            Err(error) if error.is_instance_of::<PyAttributeError>(module.py()) => None,
             Err(error) => {
-                crate::report::warn(
+                report::warn(
                     diagnostics,
                     "attribute_access_failed",
                     module_name.to_py(),
@@ -126,7 +122,7 @@ impl Module {
                         let item = match item {
                             Ok(item) => item,
                             Err(error) => {
-                                crate::report::warn(
+                                report::warn(
                                     diagnostics,
                                     "attribute_access_failed",
                                     module_name.to_py(),
@@ -150,7 +146,7 @@ impl Module {
                     }
                 }
                 Err(error) => {
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "attribute_access_failed",
                         module_name.to_py(),
@@ -194,7 +190,7 @@ impl Module {
                     resolved_attrs.insert(attr_name, attr);
                 }
                 Err(error) => {
-                    crate::report::warn(
+                    report::warn(
                         diagnostics,
                         "attribute_access_failed",
                         module_name.to_py(),
@@ -260,8 +256,8 @@ impl Module {
         name_plan: &NameAllocator,
         emitted_imports: &[EmittedImport<'_>],
         rust_module_path: &Path,
-        decisions: &mut Vec<crate::syntax::common::function_definition::ExportDecision>,
-        selected: Option<&crate::syntax::selected::SelectedMembers>,
+        decisions: &mut Vec<ExportDecision>,
+        selected: Option<&SelectedMembers>,
     ) -> proc_macro2::TokenStream {
         // Skip if the prelude is empty
         if self.prelude.is_empty() {
@@ -357,10 +353,10 @@ impl Module {
             rust_module_path.join(&Path::from(Ident::from_rs(&prelude_ident.to_string())));
         decisions.extend(export_idents.iter().map(|ident| {
             let ident = Path::from(Ident::from_rs(&ident.to_string()));
-            crate::syntax::common::function_definition::ExportDecision {
+            ExportDecision {
                 origin: rust_module_path.join(&ident),
                 target: prelude_path.join(&ident),
-                kind: crate::syntax::common::function_definition::ExportKind::Prelude,
+                kind: ExportKind::Prelude,
             }
         }));
         quote::quote! {

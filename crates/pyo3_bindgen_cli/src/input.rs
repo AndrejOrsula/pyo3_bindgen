@@ -34,9 +34,16 @@ pub(crate) use types::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jsonschema::draft202012;
     use pyo3_bindgen::SchemaIr;
     use serde_json::Value;
+    #[cfg(unix)]
+    use std::env;
     use std::io::Cursor;
+    #[cfg(unix)]
+    use std::process;
+    #[cfg(unix)]
+    use std::thread;
 
     const VALID_IR: &[u8] = b"{\"modules\":[]}\n";
 
@@ -313,7 +320,7 @@ mod tests {
             "/../../schemas/schema_ir.json"
         )))
         .expect("checked external IR schema is JSON");
-        let validator = jsonschema::draft202012::new(&checked_schema)
+        let validator = draft202012::new(&checked_schema)
             .expect("checked external IR schema should compile independently");
         let cases: Vec<ExternalIrConformanceCase> = serde_json::from_str(include_str!(
             "../tests/fixtures/external_ir_conformance.json"
@@ -517,10 +524,10 @@ mod tests {
             }
         }
 
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "pyo3_bindgen_same_inode_snapshot_{}_{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("unnamed")
+            process::id(),
+            thread::current().name().unwrap_or("unnamed")
         ));
         let original = b"{\"modules\":[],\"padding\":\"old\"}\n";
         let during_rewrite = b"{\"modules\":[],\"padding\":\"new\"}\n";

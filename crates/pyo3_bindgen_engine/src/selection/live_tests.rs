@@ -2,9 +2,12 @@
 //! generation does. These tests never round-trip through captured external IR.
 
 use super::*;
-use crate::emission::EmittedBindings;
-use crate::{Codegen, Config, GenerationOptions};
+use crate::emission::{EmittedBindings, candidate_observation};
+use crate::live_operation::LivePolicy;
+use crate::{Codegen, Config, GenerationOptions, live_operation};
+use pyo3::types::PyModule;
 use std::collections::BTreeMap;
+use std::ffi::CString;
 
 fn config(deduplicate: bool) -> Config {
     Config {
@@ -388,20 +391,16 @@ fn live_selection_keeps_acquisition_diagnostics_from_omitted_addresses() {
 fn live_selection_mixed_property_accessors_keep_their_declaring_scopes() {
     let source = include_str!("../../tests/fixtures/selection/live_mixed_owner_property.py")
         .replace("live_baseline_property_pkg", "fx_live_mixed_property");
-    crate::live_operation::with_attached(
-        crate::live_operation::LivePolicy::from_config(&Config::default()),
-        |py| {
-            let source =
-                std::ffi::CString::new(source).expect("test module source contains no NUL bytes");
-            pyo3::types::PyModule::from_code(
-                py,
-                source.as_c_str(),
-                c"fx_mixed_setup.py",
-                c"fx_mixed_setup",
-            )?;
-            Ok(())
-        },
-    )
+    live_operation::with_attached(LivePolicy::from_config(&Config::default()), |py| {
+        let source = CString::new(source).expect("test module source contains no NUL bytes");
+        PyModule::from_code(
+            py,
+            source.as_c_str(),
+            c"fx_mixed_setup.py",
+            c"fx_mixed_setup",
+        )?;
+        Ok(())
+    })
     .expect("live fixture setup module imports successfully");
     for deduplicate in [false, true] {
         let mut cfg = config(deduplicate);
@@ -463,15 +462,12 @@ class A(metaclass=_Meta):
     def value(self) -> int: return 7
 ";
     let reads = || {
-        crate::live_operation::with_attached(
-            crate::live_operation::LivePolicy::from_config(&Config::default()),
-            |py| {
-                Ok(py
-                    .import("fx_live_no_reinspection")?
-                    .getattr("_reads")?
-                    .extract::<BTreeMap<String, usize>>()?)
-            },
-        )
+        live_operation::with_attached(LivePolicy::from_config(&Config::default()), |py| {
+            Ok(py
+                .import("fx_live_no_reinspection")?
+                .getattr("_reads")?
+                .extract::<BTreeMap<String, usize>>()?)
+        })
         .expect("Python metadata read completes")
     };
     for deduplicate in [false, true] {
@@ -502,7 +498,7 @@ class A(metaclass=_Meta):
 #[test]
 fn live_selection_cannot_hide_full_source_definition_budget_failures() {
     let source = "def keep() -> int: return 1\ndef omitted_a() -> int: return 2\ndef omitted_b() -> int: return 3\n";
-    let (result, attempts) = crate::emission::candidate_observation::observe(|| {
+    let (result, attempts) = candidate_observation::observe(|| {
         Codegen::new(config(true))
             .with_budget(crate::GenerationBudget {
                 max_definitions: 2,

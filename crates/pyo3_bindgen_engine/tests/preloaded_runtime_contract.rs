@@ -1,5 +1,6 @@
-use pyo3::types::PyAnyMethods;
+use pyo3::types::{PyAnyMethods, PyDict, PyModule};
 use pyo3_bindgen_engine::Codegen;
+use std::env;
 use std::process::Command;
 use std::time::Duration;
 
@@ -16,8 +17,7 @@ fn preloaded_module_contract_is_enforced_in_a_fresh_process() {
     let mut working_directory =
         bounded_consumer::OwnedTempDir::allocate("preloaded-runtime-contract")
             .expect("preloaded runtime contract directory must be allocated exclusively");
-    let mut command =
-        Command::new(std::env::current_exe().expect("locate the current test executable"));
+    let mut command = Command::new(env::current_exe().expect("locate the current test executable"));
     command
         .args([
             "--ignored",
@@ -66,7 +66,7 @@ fn preloaded_module_contract_is_enforced_in_a_fresh_process() {
 #[test]
 #[ignore = "internal child; invoked by preloaded_module_contract_is_enforced_in_a_fresh_process"]
 fn preloaded_module_contract_child() {
-    let role = std::env::var(CHILD_ENV)
+    let role = env::var(CHILD_ENV)
         .unwrap_or_else(|_| panic!("internal child requires {CHILD_ENV}={CHILD_ROLE}"));
     assert_eq!(
         role, CHILD_ROLE,
@@ -75,8 +75,8 @@ fn preloaded_module_contract_child() {
 
     pyo3::Python::initialize();
     pyo3::Python::attach(|py| {
-        let unprimed = pyo3::types::PyModule::new(py, "unprimed_target")
-            .expect("create the unprimed preloaded module");
+        let unprimed =
+            PyModule::new(py, "unprimed_target").expect("create the unprimed preloaded module");
         let Err(error) = Codegen::default().module(&unprimed) else {
             panic!("unprimed preloaded module was accepted");
         };
@@ -90,7 +90,7 @@ fn preloaded_module_contract_child() {
             .getattr("signature")
             .expect("read inspect.signature before replacing it");
         inspect
-            .setattr("signature", pyo3::types::PyDict::new(py))
+            .setattr("signature", PyDict::new(py))
             .expect("replace inspect.signature with an invalid anchor");
         let error = Codegen::prime_live_runtime(py)
             .expect_err("a replaced stdlib anchor must not become the live baseline");
@@ -103,8 +103,8 @@ fn preloaded_module_contract_child() {
             .expect("restore the original inspect.signature anchor");
 
         Codegen::prime_live_runtime(py).expect("prime the live runtime after restoring its anchor");
-        let primed = pyo3::types::PyModule::new(py, "primed_target")
-            .expect("create the primed preloaded module");
+        let primed =
+            PyModule::new(py, "primed_target").expect("create the primed preloaded module");
         Codegen::default()
             .module(&primed)
             .expect("explicitly primed preloaded module must be accepted");

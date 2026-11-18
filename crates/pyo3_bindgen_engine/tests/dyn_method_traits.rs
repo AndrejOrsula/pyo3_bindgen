@@ -1,8 +1,8 @@
 use pyo3_bindgen_engine::{Codegen, Config, ExternalIrMetadata, GenerationOptions, SchemaIr};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::process::Command;
+use std::{env, fs};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -368,8 +368,7 @@ fn dyn_method_traits_compile_and_run_for_editions_2021_and_2024() {
             ),
         )
         .unwrap();
-        let mut command =
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+        let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
         command
             .args(["test", "--offline", "--quiet"])
             .current_dir(consumer.path())

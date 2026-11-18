@@ -5,17 +5,20 @@ use pyo3_bindgen_engine::{
     Codegen, FunctionKindIr, MethodKindIr, StubFailure, StubOptions, StubOutput, StubTargetProfile,
     produce_stubs,
 };
+#[cfg(not(any(PyPy, GraalPy)))]
+use std::ffi::CString;
 use std::fs;
+use std::path::Path;
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 
-fn options(root: &std::path::Path, module: &str) -> StubOptions {
+fn options(root: &Path, module: &str) -> StubOptions {
     options_for(root, module, 3, 12, "linux")
 }
 
 fn options_for(
-    root: &std::path::Path,
+    root: &Path,
     module: &str,
     python_major: u8,
     python_minor: u8,
@@ -424,7 +427,7 @@ fn static_method_resolution_uses_c3_order_and_every_child_declaration_blocks_anc
 
         Python::initialize();
         Python::attach(|py| -> PyResult<()> {
-            let source = std::ffi::CString::new(
+            let source = CString::new(
                 "class Root:\n    @staticmethod\n    def choose(value): return 'root'\nclass Left(Root):\n    @staticmethod\n    def choose(value): return 'left'\nclass Right(Root): ...\nclass Reverse(Right, Left): ...\n",
             )
             .unwrap();
@@ -556,7 +559,7 @@ fn invalid_mro_graphs_are_diagnosed_and_partial_ir_has_no_base_edges() {
     }
 }
 
-fn limited(root: &std::path::Path, module: &str, limit: usize) -> StubOptions {
+fn limited(root: &Path, module: &str, limit: usize) -> StubOptions {
     options(root, module).with_limits(
         pyo3_bindgen_engine::StubLimits::default()
             .with_max_file_bytes(limit)

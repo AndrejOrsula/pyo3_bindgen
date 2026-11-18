@@ -1,5 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt::{Display, Formatter};
+use std::{error, fmt};
 
 /// Default inclusive bound for each input and the encoded comparison output.
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -82,12 +84,12 @@ impl ComparisonError {
         &self.message
     }
 }
-impl std::fmt::Display for ComparisonError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ComparisonError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.message.fmt(f)
     }
 }
-impl std::error::Error for ComparisonError {}
+impl error::Error for ComparisonError {}
 
 /// Immutable validated semantic-manifest input.
 #[derive(Debug, Clone)]

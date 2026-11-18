@@ -6,36 +6,39 @@ use std::sync::{Arc, Mutex};
 
 use pyo3_bindgen_engine::analysis::AnalysisOutputOptions;
 use pyo3_bindgen_engine::{Codegen, PublicationPlan, PublicationPolicy};
+use std::time::SystemTime;
+use std::{env, fs, io, process, time};
+use tracing::subscriber;
 
 #[derive(Clone)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
 #[test]
 fn analysis_events_keep_correlation_and_count_the_complete_lock_and_target_sets() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = env::temp_dir().join(format!(
         "pyo3_bindgen_analysis_trace_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
     let input = directory.join("input.json");
     let rust = directory.join("bindings.rs");
     let analysis = directory.join("analysis.json");
     let report = directory.join("report.json");
-    std::fs::write(&input, "{}").unwrap();
+    fs::write(&input, "{}").unwrap();
     let output = Codegen::default()
         .modules_from_ir(
             serde_json::from_str(r#"{"modules":[{"name":"delivery_trace","is_package":false}]}"#)
@@ -53,7 +56,7 @@ fn analysis_events_keep_correlation_and_count_the_complete_lock_and_target_sets(
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    subscriber::with_default(subscriber, || {
         let mut session = PublicationPlan::snapshot_with_analysis(
             PublicationPolicy::cli(),
             Some(&input),
@@ -107,5 +110,5 @@ fn analysis_events_keep_correlation_and_count_the_complete_lock_and_target_sets(
         !completion.contains(&directory.display().to_string()),
         "{log}"
     );
-    std::fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }

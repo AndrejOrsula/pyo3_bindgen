@@ -1,5 +1,22 @@
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
+use pyo3::exceptions::PyRuntimeError;
+#[cfg(all(unix, not(any(PyPy, GraalPy))))]
 use pyo3::prelude::*;
+#[cfg(all(unix, not(any(PyPy, GraalPy))))]
+use std::ffi::CStr;
+#[cfg(all(unix, not(any(PyPy, GraalPy))))]
+use std::ffi::CString;
+#[cfg(any(test, all(unix, not(any(PyPy, GraalPy)))))]
+use std::ffi::OsStr;
+#[cfg(any(
+    all(unix, not(any(PyPy, GraalPy))),
+    any(test, all(unix, not(any(PyPy, GraalPy))))
+))]
+use std::path::Path;
+#[cfg(any(test, all(unix, not(any(PyPy, GraalPy)))))]
+use std::path::PathBuf;
+#[cfg(all(unix, not(any(PyPy, GraalPy))))]
+use std::sync::OnceLock;
 
 /// Ensure that the symbols of the libpython shared library are loaded globally.
 ///
@@ -18,11 +35,11 @@ use pyo3::prelude::*;
 /// ([source code](https://github.com/fusion-engineering/inline-python/blob/24b04b59c0e7f059bbf319e7227054023b3fba55/macros/src/run.rs#L6-L25)).
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
 pub fn try_load_libpython_symbols() -> PyResult<()> {
-    static PRELOAD: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    static PRELOAD: OnceLock<Result<(), String>> = OnceLock::new();
 
     match PRELOAD.get_or_init(preload_libpython_symbols) {
         Ok(()) => Ok(()),
-        Err(error) => Err(pyo3::exceptions::PyRuntimeError::new_err(error.clone())),
+        Err(error) => Err(PyRuntimeError::new_err(error.clone())),
     }
 }
 
@@ -82,13 +99,13 @@ fn libpython_path(
     install_name: Option<&str>,
     framework: Option<&str>,
     framework_prefix: Option<&str>,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<PathBuf, String> {
     let install_name = install_name
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "Python sysconfig did not provide INSTSONAME".to_owned())?;
-    let install_name = std::path::Path::new(install_name);
+    let install_name = Path::new(install_name);
 
-    if install_name.extension() == Some(std::ffi::OsStr::new("a")) {
+    if install_name.extension() == Some(OsStr::new("a")) {
         return Err(format!(
             "Python exposes only the static libpython archive '{}'; static archives cannot be preloaded with dlopen",
             install_name.display()
@@ -106,20 +123,20 @@ fn libpython_path(
                 "Python is a macOS framework build but sysconfig did not provide PYTHONFRAMEWORKPREFIX"
                     .to_owned()
             })?;
-        return Ok(std::path::Path::new(prefix).join(install_name));
+        return Ok(Path::new(prefix).join(install_name));
     }
 
     let lib_dir = lib_dir
         .filter(|directory| !directory.is_empty())
         .ok_or_else(|| "Python sysconfig did not provide LIBDIR".to_owned())?;
-    Ok(std::path::Path::new(lib_dir).join(install_name))
+    Ok(Path::new(lib_dir).join(install_name))
 }
 
 #[cfg(all(unix, not(any(PyPy, GraalPy))))]
-fn load_libpython_global(path: &std::path::Path) -> Result<(), String> {
+fn load_libpython_global(path: &Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
 
-    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+    let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         format!(
             "libpython path '{}' contains an interior NUL byte",
             path.display()
@@ -138,9 +155,7 @@ fn load_libpython_global(path: &std::path::Path) -> Result<(), String> {
             if error.is_null() {
                 "unknown dynamic-loader error".to_owned()
             } else {
-                std::ffi::CStr::from_ptr(error)
-                    .to_string_lossy()
-                    .into_owned()
+                CStr::from_ptr(error).to_string_lossy().into_owned()
             }
         };
         return Err(format!(
@@ -155,13 +170,14 @@ fn load_libpython_global(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn linux_shared_library_uses_libdir() {
         assert_eq!(
             libpython_path(Some("/usr/lib"), Some("libpython3.14.so.1.0"), None, None,)
                 .expect("shared-library metadata should resolve through LIBDIR"),
-            std::path::PathBuf::from("/usr/lib/libpython3.14.so.1.0")
+            PathBuf::from("/usr/lib/libpython3.14.so.1.0")
         );
     }
 
@@ -175,7 +191,7 @@ mod tests {
                 Some("/Library/Frameworks"),
             )
             .expect("framework metadata should resolve through PYTHONFRAMEWORKPREFIX"),
-            std::path::PathBuf::from("/Library/Frameworks/Python.framework/Versions/3.14/Python")
+            PathBuf::from("/Library/Frameworks/Python.framework/Versions/3.14/Python")
         );
     }
 
@@ -184,7 +200,7 @@ mod tests {
         assert_eq!(
             libpython_path(None, Some("/opt/python/lib/libpython3.14.so"), None, None)
                 .expect("absolute library paths should not require LIBDIR"),
-            std::path::PathBuf::from("/opt/python/lib/libpython3.14.so")
+            PathBuf::from("/opt/python/lib/libpython3.14.so")
         );
     }
 

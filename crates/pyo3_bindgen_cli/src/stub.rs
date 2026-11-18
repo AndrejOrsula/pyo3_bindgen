@@ -10,7 +10,10 @@ use pyo3_bindgen::{
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io;
+use std::io::Write;
 use std::path::PathBuf;
+use tracing::field::Empty;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -147,7 +150,7 @@ impl StubArgs {
     }
 }
 
-fn run_inner<W: std::io::Write>(
+fn run_inner<W: Write>(
     args: &StubArgs,
     options: StubOptions,
     writer: &mut W,
@@ -241,15 +244,15 @@ where
         python_major = args.python_version.0,
         python_minor = args.python_version.1,
         allow_partial = args.allow_partial,
-        source_files = tracing::field::Empty,
-        complete = tracing::field::Empty,
-        diagnostic_count = tracing::field::Empty,
+        source_files = Empty,
+        complete = Empty,
+        diagnostic_count = Empty,
         check = args.check,
         write_if_changed = args.write_if_changed,
         output_requested = args.output.is_some(),
     );
     let _entered = span.enter();
-    let result = run_inner(&args, options, &mut std::io::stdout(), &span);
+    let result = run_inner(&args, options, &mut io::stdout(), &span);
     let exit = result.exit_class();
     if let Some(message) = result.message() {
         eprintln!(

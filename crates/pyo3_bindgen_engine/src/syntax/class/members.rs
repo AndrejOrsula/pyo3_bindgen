@@ -4,19 +4,27 @@
 #[cfg(test)]
 use super::MEMBER_GENERATION_CALLS;
 use super::{Class, ClassMemberGenerationPolicy, GeneratedMembers, InheritedMemberPlan};
-use crate::annotation::AnnotationFacts;
+use crate::annotation::{AnnotationFacts, AsyncCallableFact, AsyncRole};
+use crate::overload::CallableOwner;
 use crate::report::DomainDiagnostic;
-use crate::syntax::{
-    Function, FunctionImplementation, FunctionType, Ident, ImportModeView, MethodType, Path,
-    Property,
+use crate::syntax::call_builder::BuilderParameter;
+use crate::syntax::common::function_definition::{
+    BuilderDecision, EmittedSignature, MemberLocation, Signature,
 };
-use crate::{Config, Result};
+use crate::syntax::naming::{NameAllocator, SymbolKind};
+use crate::syntax::property::PropertyAnnotationPolicy;
+use crate::syntax::{
+    Forwarder, Function, FunctionImplementation, FunctionType, Ident, ImportModeView, LocalTypes,
+    MethodType, Path, Property, call_builder, selected,
+};
+use crate::{Config, Result, overload};
+use std::rc::Rc;
 
 pub(super) struct BuilderReservationContext<'a, 'mode> {
     pub(super) cfg: &'a Config,
     pub(super) import_mode: &'a ImportModeView<'mode>,
     pub(super) struct_ident: &'a syn::Ident,
-    pub(super) local_types: &'a crate::syntax::LocalTypes,
+    pub(super) local_types: &'a LocalTypes,
     pub(super) enum_types: &'a rustc_hash::FxHashSet<Path>,
     pub(super) all_classes: &'a rustc_hash::FxHashMap<Path, &'a Class>,
     pub(super) inherited_members: &'a InheritedMemberPlan,
@@ -28,9 +36,9 @@ impl Class {
     /// live ownership evidence. External IR requires an exact bound-site fact.
     pub(crate) fn async_callable_for_member<'a>(
         member_path: &str,
-        role: crate::annotation::AsyncRole,
+        role: AsyncRole,
         facts: &'a AnnotationFacts,
-    ) -> Option<&'a crate::annotation::AsyncCallableFact> {
+    ) -> Option<&'a AsyncCallableFact> {
         if let Some(fact) = facts.get_async_callable(member_path, role) {
             return Some(fact);
         }
@@ -51,15 +59,15 @@ impl Class {
         &self,
         cfg: &Config,
         import_mode: &ImportModeView<'_>,
-    ) -> crate::syntax::naming::NameAllocator {
+    ) -> NameAllocator {
         // Get the names of all methods to avoid name clashes
         let mut scoped_function_names = if cfg.generate_functions {
-            crate::syntax::naming::NameAllocator::from_python_names(
+            NameAllocator::from_python_names(
                 self.methods.iter().map(|method| method.name.name()),
-                crate::syntax::naming::SymbolKind::Function,
+                SymbolKind::Function,
             )
         } else {
-            crate::syntax::naming::NameAllocator::default()
+            NameAllocator::default()
         };
         scoped_function_names.reserve_inherent_class_methods();
         if import_mode.uses_dedup_model() {
@@ -79,7 +87,7 @@ impl Class {
     pub(super) fn generate_members(
         &self,
         cfg: &Config,
-        local_types: &crate::syntax::LocalTypes,
+        local_types: &LocalTypes,
         diagnostics: &mut Vec<DomainDiagnostic>,
         import_mode: &ImportModeView<'_>,
         policy: ClassMemberGenerationPolicy<'_>,
@@ -103,7 +111,7 @@ impl Class {
         // (name, forwarders) per own member, in declaration order. Empty on the live
         // path; on the external-IR path each entry drives an inherent forwarder that
         // takes resolution precedence over every same-named ancestor trait method.
-        let mut forwarders: Vec<(String, Vec<crate::syntax::Forwarder>)> = Vec::new();
+        let mut forwarders: Vec<(String, Vec<Forwarder>)> = Vec::new();
         // Methods
         if cfg.generate_functions {
             for method in &self.methods {
@@ -118,13 +126,13 @@ impl Class {
                     && annotations.is_some_and(|facts| {
                         Self::async_callable_for_member(
                             &method.name.to_py(),
-                            crate::annotation::AsyncRole::Callable,
+                            AsyncRole::Callable,
                             facts,
                         )
                         .is_some()
                     });
                 let def = if let Some(selected) = selected {
-                    selected.function(crate::syntax::selected::SelectedFunctionContext {
+                    selected.function(selected::SelectedFunctionContext {
                         function: method,
                         bound_owner: Some(&self.name),
                         cfg,
@@ -132,7 +140,7 @@ impl Class {
                         local_types,
                         diagnostics,
                         import_mode,
-                        policy: crate::syntax::selected::SelectedFunctionPolicy {
+                        policy: selected::SelectedFunctionPolicy {
                             call_builders,
                             explicit_none,
                             annotations,
@@ -214,7 +222,7 @@ impl Class {
                         cfg,
                         &mut scoped_function_names,
                         local_types,
-                        crate::syntax::selected::SelectedPropertyPolicy {
+                        selected::SelectedPropertyPolicy {
                             import_mode,
                             explicit_none,
                             annotations,
@@ -226,40 +234,39 @@ impl Class {
                                                 .name
                                                 .concat(&Path::from(property.name.name().clone()))
                                                 .to_py(),
-                                            crate::annotation::AsyncRole::Getter,
+                                            AsyncRole::Getter,
                                         )
                                         .is_some()
                                 }),
                         },
                     )?
                 } else {
-                    let property_annotations =
-                        crate::syntax::property::PropertyAnnotationPolicy::from_facts(
-                            annotations,
-                            &format!("{}.{}", self.name.to_py(), property.name.name().as_py()),
-                            explicit_none,
-                        )
-                        .with_accessor_scopes(
-                            annotations,
-                            &self
-                                .name
-                                .concat(&Path::from(property.name.name().clone()))
-                                .to_py(),
-                        )
-                        .with_async_getter_handle(
-                            async_adapters
-                                && annotations.is_some_and(|facts| {
-                                    facts
-                                        .get_async_callable(
-                                            &self
-                                                .name
-                                                .concat(&Path::from(property.name.name().clone()))
-                                                .to_py(),
-                                            crate::annotation::AsyncRole::Getter,
-                                        )
-                                        .is_some()
-                                }),
-                        );
+                    let property_annotations = PropertyAnnotationPolicy::from_facts(
+                        annotations,
+                        &format!("{}.{}", self.name.to_py(), property.name.name().as_py()),
+                        explicit_none,
+                    )
+                    .with_accessor_scopes(
+                        annotations,
+                        &self
+                            .name
+                            .concat(&Path::from(property.name.name().clone()))
+                            .to_py(),
+                    )
+                    .with_async_getter_handle(
+                        async_adapters
+                            && annotations.is_some_and(|facts| {
+                                facts
+                                    .get_async_callable(
+                                        &self
+                                            .name
+                                            .concat(&Path::from(property.name.name().clone()))
+                                            .to_py(),
+                                        AsyncRole::Getter,
+                                    )
+                                    .is_some()
+                            }),
+                    );
                     property.generate(
                         cfg,
                         &mut scoped_function_names,
@@ -294,7 +301,7 @@ impl Class {
                 let class_overload_groups = overload_groups.iter().filter(|group| {
                     matches!(
                         &group.owner,
-                        crate::overload::CallableOwner::Class(owner) if owner == &class_path
+                        CallableOwner::Class(owner) if owner == &class_path
                     )
                 });
                 for group in class_overload_groups {
@@ -304,7 +311,7 @@ impl Class {
                         continue;
                     }
                     for overload in &group.signatures {
-                        let rust_name = crate::overload::allocate_overload_name(
+                        let rust_name = overload::allocate_overload_name(
                             &overload.function,
                             overload.ordinal,
                             &mut scoped_function_names,
@@ -394,13 +401,13 @@ impl Class {
                         .filter(|group| {
                             matches!(
                                 &group.owner,
-                                crate::overload::CallableOwner::Class(owner)
+                                CallableOwner::Class(owner)
                                     if owner == &self.name.to_py()
                             )
                         });
                 for group in overload_groups {
                     for overload in &group.signatures {
-                        crate::overload::allocate_overload_name(
+                        overload::allocate_overload_name(
                             &overload.function,
                             overload.ordinal,
                             &mut names,
@@ -417,7 +424,7 @@ impl Class {
     pub(super) fn reserve_selected_builder_types(
         &self,
         context: BuilderReservationContext<'_, '_>,
-        builder_types: &mut crate::syntax::naming::NameAllocator,
+        builder_types: &mut NameAllocator,
     ) -> rustc_hash::FxHashMap<(Path, Option<usize>), syn::Ident> {
         let BuilderReservationContext {
             cfg,
@@ -463,15 +470,12 @@ impl Class {
             };
             target.push((&method.name, method_ident));
         }
-        let class_stem = crate::syntax::call_builder::name_stem(struct_ident);
+        let class_stem = call_builder::name_stem(struct_ident);
         let builder_methods = inherent.into_iter().chain(trait_methods);
         for (member, method_ident) in builder_methods {
-            let stem = crate::syntax::call_builder::name_stem(&method_ident);
+            let stem = call_builder::name_stem(&method_ident);
             reserved.insert(
-                (
-                    crate::syntax::selected::qualified_member(&self.name, member),
-                    None,
-                ),
+                (selected::qualified_member(&self.name, member), None),
                 builder_types.allocate(&format!("{class_stem}_{stem}Call")),
             );
         }
@@ -487,24 +491,21 @@ impl Class {
                 .filter(|group| {
                     matches!(
                         &group.owner,
-                        crate::overload::CallableOwner::Class(owner)
+                        CallableOwner::Class(owner)
                             if owner == &self.name.to_py()
                     )
                 });
             for group in overload_groups {
                 for overload in &group.signatures {
-                    let method_ident = crate::overload::allocate_overload_name(
+                    let method_ident = overload::allocate_overload_name(
                         &overload.function,
                         overload.ordinal,
                         &mut names,
                     );
-                    let stem = crate::syntax::call_builder::name_stem(&method_ident);
+                    let stem = call_builder::name_stem(&method_ident);
                     reserved.insert(
                         (
-                            crate::syntax::selected::qualified_member(
-                                &self.name,
-                                &overload.function.name,
-                            ),
+                            selected::qualified_member(&self.name, &overload.function.name),
                             Some(overload.ordinal),
                         ),
                         builder_types.allocate(&format!("{class_stem}_{stem}Call")),
@@ -561,16 +562,16 @@ impl Class {
             else {
                 continue;
             };
-            let member = crate::syntax::selected::qualified_member(
+            let member = selected::qualified_member(
                 &collision.winner,
                 &Path::from(Ident::from_py(&collision.name)),
             );
-            let stem = crate::syntax::call_builder::name_stem(method_ident);
+            let stem = call_builder::name_stem(method_ident);
             reserved.insert(
                 (member, None),
                 builder_types.allocate(&format!(
                     "{}_{stem}Call",
-                    crate::syntax::call_builder::name_stem(struct_ident)
+                    call_builder::name_stem(struct_ident)
                 )),
             );
         }
@@ -589,14 +590,14 @@ impl Class {
 
     pub(super) fn emitted_signature(
         owners: &rustc_hash::FxHashMap<&str, &Path>,
-        signature: std::rc::Rc<crate::syntax::common::function_definition::Signature>,
+        signature: Rc<Signature>,
         bound_owner: &Path,
-        locations: Vec<crate::syntax::common::function_definition::MemberLocation>,
-    ) -> crate::syntax::common::function_definition::EmittedSignature {
+        locations: Vec<MemberLocation>,
+    ) -> EmittedSignature {
         let name = signature.member.name();
         let bound_member = bound_owner.join(&name.clone().into());
         let declaring_class = owners.get(name.as_py()).copied().cloned();
-        crate::syntax::common::function_definition::EmittedSignature {
+        EmittedSignature {
             bound_member,
             rust_module: None,
             declaring_class,
@@ -610,35 +611,31 @@ impl Class {
         reason = "mirrors the finalized builder observation fields"
     )]
     pub(super) fn record_builder(
-        decisions: &mut Option<
-            &mut Vec<crate::syntax::common::function_definition::BuilderDecision>,
-        >,
+        decisions: &mut Option<&mut Vec<BuilderDecision>>,
         bound_member: Path,
-        signature: &std::rc::Rc<crate::syntax::common::function_definition::Signature>,
+        signature: &Rc<Signature>,
         type_ident: &syn::Ident,
         entry_ident: &syn::Ident,
         rust_module_segments: Vec<String>,
         class: Option<&syn::Ident>,
-        locations: Vec<crate::syntax::common::function_definition::MemberLocation>,
+        locations: Vec<MemberLocation>,
         setters: Vec<syn::Ident>,
-        parameters: Vec<crate::syntax::call_builder::BuilderParameter>,
+        parameters: Vec<BuilderParameter>,
         dispatcher: proc_macro2::TokenStream,
     ) {
         if let Some(decisions) = decisions.as_mut() {
-            decisions.push(
-                crate::syntax::common::function_definition::BuilderDecision {
-                    bound_member,
-                    signature: signature.clone(),
-                    type_ident: type_ident.clone(),
-                    entry_ident: entry_ident.clone(),
-                    rust_module_segments,
-                    class: class.cloned(),
-                    locations,
-                    setters,
-                    parameters,
-                    dispatcher,
-                },
-            );
+            decisions.push(BuilderDecision {
+                bound_member,
+                signature: signature.clone(),
+                type_ident: type_ident.clone(),
+                entry_ident: entry_ident.clone(),
+                rust_module_segments,
+                class: class.cloned(),
+                locations,
+                setters,
+                parameters,
+                dispatcher,
+            });
         }
     }
 }

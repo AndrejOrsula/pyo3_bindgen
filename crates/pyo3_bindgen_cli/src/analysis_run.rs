@@ -19,7 +19,9 @@ use pyo3_bindgen::{
     GenerationOptions, GenerationReport, OutputMetadata,
 };
 use std::fs::File;
+use std::io;
 use std::path::PathBuf;
+use tracing::field::Empty;
 
 enum Publication {
     Ordinary(Session),
@@ -182,7 +184,7 @@ impl Publication {
         match (self, artifacts) {
             (Self::Ordinary(session), Artifacts::Rust(output)) => {
                 if session.output_path().is_none() {
-                    session.write_stdout(&output.artifact, &mut std::io::stdout())
+                    session.write_stdout(&output.artifact, &mut io::stdout())
                 } else if write_if_changed {
                     session
                         .publish_output_if_changed(&output.artifact)
@@ -196,7 +198,7 @@ impl Publication {
                 if session.output_path().is_some() {
                     session.publish_output(output)
                 } else {
-                    session.write_stdout(output, &mut std::io::stdout())
+                    session.write_stdout(output, &mut io::stdout())
                 }
                 .map_err(Into::into)
             }
@@ -204,7 +206,7 @@ impl Publication {
                 if session.output_path().is_some() {
                     session.publish_output(output)
                 } else {
-                    session.write_stdout(output, &mut std::io::stdout())
+                    session.write_stdout(output, &mut io::stdout())
                 }
                 .map_err(Into::into)
             }
@@ -353,7 +355,7 @@ pub(crate) fn run(
 ) -> CliOutcome {
     let span = tracing::info_span!(
         "pyo3_bindgen.cli.run",
-        operation_id = tracing::field::Empty,
+        operation_id = Empty,
         source = if args.ir.is_some() {
             "external_ir"
         } else {

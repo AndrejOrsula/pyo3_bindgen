@@ -5,6 +5,8 @@
 //! [`NormalizedAnnotation`] from either captured runtime facts or IR text before
 //! asking this leaf to plan a helper.
 
+use crate::lexical;
+use crate::syntax::naming::NameAllocator;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::cell::{Cell, RefCell};
@@ -108,7 +110,7 @@ pub(crate) struct Plan {
 /// Module-scoped helper reuse and collision-safe names. Its allocator is shared
 /// with generated call-builder types so neither generated namespace can collide.
 pub(crate) struct HelperRegistry {
-    names: Rc<RefCell<crate::syntax::naming::NameAllocator>>,
+    names: Rc<RefCell<NameAllocator>>,
     helpers: RefCell<BTreeMap<String, (Ident, Plan)>>,
     /// Number of helper identity requests, including reuse of an existing helper.
     requests: Cell<u64>,
@@ -117,7 +119,7 @@ pub(crate) struct HelperRegistry {
 }
 
 impl HelperRegistry {
-    pub(crate) fn new(names: Rc<RefCell<crate::syntax::naming::NameAllocator>>) -> Self {
+    pub(crate) fn new(names: Rc<RefCell<NameAllocator>>) -> Self {
         Self {
             names,
             helpers: RefCell::new(BTreeMap::new()),
@@ -604,10 +606,8 @@ fn parse_python_integer(source: &str) -> Result<i64, FallbackReason> {
 /// strings may contain both. Unknown escapes and malformed Unicode escapes are
 /// rejected rather than silently changing the declared value.
 fn parse_python_string(source: &str) -> Result<String, FallbackReason> {
-    let width = crate::lexical::quote_width(source, 0).ok_or(FallbackReason::UnsupportedSyntax)?;
-    if crate::lexical::quoted_span(source, 0) != Some((source.len(), true))
-        || source.len() < 2 * width
-    {
+    let width = lexical::quote_width(source, 0).ok_or(FallbackReason::UnsupportedSyntax)?;
+    if lexical::quoted_span(source, 0) != Some((source.len(), true)) || source.len() < 2 * width {
         return Err(FallbackReason::UnsupportedSyntax);
     }
     let triple = width == 3;
@@ -676,7 +676,7 @@ fn parse_hex_escape(
 /// parsing or repeated outer-parenthesis scans begin.
 fn validate_structure(source: &str) -> Result<(), FallbackReason> {
     let mut delimiters = Vec::new();
-    let mut characters = crate::lexical::unquoted_chars(source);
+    let mut characters = lexical::unquoted_chars(source);
     for (_, character) in characters.by_ref() {
         match character {
             '[' | '(' => {
@@ -704,7 +704,7 @@ fn split_top_level(source: &str, separator: char) -> Result<Vec<&str>, FallbackR
     let mut output = Vec::new();
     let mut delimiters = Vec::new();
     let mut start = 0usize;
-    let mut characters = crate::lexical::unquoted_chars(source);
+    let mut characters = lexical::unquoted_chars(source);
     for (index, character) in characters.by_ref() {
         match character {
             '[' | '(' => {

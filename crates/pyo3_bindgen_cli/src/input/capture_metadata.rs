@@ -2,7 +2,7 @@
 
 use pyo3_bindgen::selection::ProducerAssessment;
 use pyo3_bindgen::{Config, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, SchemaIr};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -176,7 +176,7 @@ impl<'de> Deserialize<'de> for Unsigned {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
         unsigned_value(raw.get())
             .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("expected an unsigned integer"))
+            .ok_or_else(|| de::Error::custom("expected an unsigned integer"))
     }
 }
 

@@ -2,11 +2,13 @@
 
 use super::SubmoduleParseContext;
 use crate::annotation::AnnotationFacts;
+use crate::report;
 use crate::report::DomainDiagnostic;
-use crate::selection::acquisition::DescendantScope;
+use crate::selection::acquisition::{BlockedKind, DescendantScope};
 use crate::syntax::{Class, Function, Ident, Import, Module, Path, Property, PyEnum, TypeVar};
 use itertools::Itertools;
 use pyo3::prelude::*;
+use std::mem;
 
 fn acquired_binding(
     path: &Path,
@@ -83,11 +85,7 @@ impl<'py> SubmoduleParseContext<'_, 'py> {
                 ) {
                     continue;
                 }
-                selection.record_blocked(
-                    path,
-                    crate::selection::acquisition::BlockedKind::Disabled,
-                    DescendantScope::Subtree,
-                );
+                selection.record_blocked(path, BlockedKind::Disabled, DescendantScope::Subtree);
             }
         }
     }
@@ -308,7 +306,7 @@ impl<'py> SubmoduleParseContext<'_, 'py> {
             if let Some(selection) = facts.selection_mut() {
                 selection.record_blocked(
                     full_submodule_name.clone(),
-                    crate::selection::acquisition::BlockedKind::Disabled,
+                    BlockedKind::Disabled,
                     DescendantScope::Subtree,
                 );
             }
@@ -333,7 +331,7 @@ impl<'py> SubmoduleParseContext<'_, 'py> {
         // recovered below; any OTHER members of the submodule are
         // unreachable through this name and are dropped. Surface that,
         // rather than dropping the whole submodule silently.
-        crate::report::warn(
+        report::warn(
             &mut self.diagnostics.borrow_mut(),
             "submodule_shadowed_by_import",
             full_submodule_name_py.clone(),
@@ -378,7 +376,7 @@ impl<'py> SubmoduleParseContext<'_, 'py> {
         if let Some(selection) = facts.selection_mut() {
             selection.record_blocked(
                 full_submodule_name.clone(),
-                crate::selection::acquisition::BlockedKind::Unacquired,
+                BlockedKind::Unacquired,
                 DescendantScope::Subtree,
             );
         }
@@ -391,7 +389,7 @@ impl<'py> SubmoduleParseContext<'_, 'py> {
 
     pub(super) fn parse_children(&mut self) -> Vec<Module> {
         let conflicting_imports = self.conflicting_imports;
-        let mut submodules_to_process = std::mem::take(&mut self.submodules_to_process)
+        let mut submodules_to_process = mem::take(&mut self.submodules_to_process)
             .into_iter()
             .collect_vec();
         submodules_to_process.sort_unstable();

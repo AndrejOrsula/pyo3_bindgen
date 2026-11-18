@@ -4,6 +4,7 @@ use pyo3_bindgen::SchemaIr;
 use std::{fmt, io};
 
 use super::{CaptureMetadata, StubMetadata};
+use std::error;
 
 pub(super) const BARE_WARNING_PATH_LIMIT: usize = 256;
 
@@ -102,8 +103,8 @@ impl fmt::Display for ExternalIrInputError {
     }
 }
 
-impl std::error::Error for ExternalIrInputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for ExternalIrInputError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         if let Self::Read(error) = self {
             return Some(error);
         }

@@ -8,29 +8,40 @@ use super::{
     ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, ArtifactWriteReceipt, RustArtifact,
     StagingScope, TextArtifact,
 };
-use std::fmt;
-use std::fs::{File, OpenOptions};
+#[cfg(windows)]
+use crate::publication;
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
+use std::ffi::OsStr;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, error, fmt, fs, process};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
-    static INJECT_PARENT_DIRECTORY_SYNC_FAILURE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    static INJECT_UNSUPPORTED_DIRECTORY_SYNC: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    static INJECT_STAGED_PATH_SUBSTITUTION: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    static INJECT_STAGING_UNWIND: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    static INJECT_STAGING_ABORT: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    static DIRECTORY_SYNC_TRACE: std::cell::RefCell<Vec<PathBuf>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static INJECT_PARENT_DIRECTORY_SYNC_FAILURE: Cell<bool> =
+        const { Cell::new(false) };
+    static INJECT_UNSUPPORTED_DIRECTORY_SYNC: Cell<bool> =
+        const { Cell::new(false) };
+    static INJECT_STAGED_PATH_SUBSTITUTION: Cell<bool> =
+        const { Cell::new(false) };
+    static INJECT_STAGING_UNWIND: Cell<bool> =
+        const { Cell::new(false) };
+    static INJECT_STAGING_ABORT: Cell<bool> =
+        const { Cell::new(false) };
+    static DIRECTORY_SYNC_TRACE: RefCell<Vec<PathBuf>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 // Win32 `ReplaceFileW` partial-transition errors. Keep the documented numeric
@@ -106,7 +117,7 @@ impl ReplaceFailure {
 /// Removes an unpublished staging file. A failed removal is appended to the primary
 /// error, which keeps its kind and stays the error source; an absent file is clean.
 fn discard_staged(error: io::Error, staged: &Path) -> io::Error {
-    match std::fs::remove_file(staged) {
+    match fs::remove_file(staged) {
         Err(cleanup) if cleanup.kind() != io::ErrorKind::NotFound => io::Error::new(
             error.kind(),
             StagingCleanupFailed {
@@ -166,7 +177,7 @@ impl Drop for StagingGuard {
     fn drop(&mut self) {
         self.close_file();
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -191,8 +202,8 @@ impl fmt::Display for StagingCleanupFailed {
     }
 }
 
-impl std::error::Error for StagingCleanupFailed {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for StagingCleanupFailed {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         Some(&self.primary)
     }
 }
@@ -305,16 +316,18 @@ impl TextArtifact {
 mod artifact_check_tests {
     use super::{ArtifactStatus, RustArtifact, TEMP_FILE_COUNTER, TextArtifact};
     use std::fs::File;
+    use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+    use std::{env, fs, process};
 
-    fn output(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let directory = std::env::temp_dir().join(format!(
+    fn output(name: &str) -> (PathBuf, PathBuf) {
+        let directory = env::temp_dir().join(format!(
             "pyo3_bindgen_artifact_check_{name}_{}_{}",
-            std::process::id(),
+            process::id(),
             TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
         let output = directory.join("bindings.rs");
         (directory, output)
     }
@@ -322,14 +335,14 @@ mod artifact_check_tests {
     #[test]
     fn invalid_utf8_destination_is_drifted() {
         let (directory, output) = output("invalid_utf8");
-        std::fs::write(&output, [0xff, 0xfe]).unwrap();
+        fs::write(&output, [0xff, 0xfe]).unwrap();
 
         assert_eq!(
             TextArtifact::new("bindings").check(&output).unwrap(),
             ArtifactStatus::Drifted
         );
 
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -342,7 +355,7 @@ mod artifact_check_tests {
             ArtifactStatus::Drifted
         );
 
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -350,17 +363,17 @@ mod artifact_check_tests {
         let (directory, output) = output("equal");
         let text = TextArtifact::new("bindings");
         let rust = RustArtifact::from_tokens(quote::quote! { pub fn bindings() {} }).unwrap();
-        std::fs::write(&output, rust.bytes()).unwrap();
+        fs::write(&output, rust.bytes()).unwrap();
 
         assert_eq!(rust.check(&output).unwrap(), ArtifactStatus::Current);
-        std::fs::write(&output, text.bytes()).unwrap();
+        fs::write(&output, text.bytes()).unwrap();
         assert_eq!(text.check(&output).unwrap(), ArtifactStatus::Current);
 
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 }
 
-fn reject_non_regular_path(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
+fn reject_non_regular_path(path: &Path, metadata: &Metadata) -> io::Result<()> {
     if metadata.file_type().is_symlink() {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -386,7 +399,7 @@ fn reject_non_regular_path(path: &Path, metadata: &std::fs::Metadata) -> io::Res
 pub(crate) fn open_regular_file(path: &Path, _for_sync: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
+    reject_non_regular_path(path, &fs::symlink_metadata(path)?)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -400,7 +413,7 @@ pub(crate) fn open_regular_file(path: &Path, for_sync: bool) -> io::Result<File>
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
-    reject_non_regular_path(path, &std::fs::symlink_metadata(path)?)?;
+    reject_non_regular_path(path, &fs::symlink_metadata(path)?)?;
     let file = OpenOptions::new()
         .read(true)
         // FlushFileBuffers requires write access, even when all bytes are retained.
@@ -491,7 +504,7 @@ const LOCKED_STAGING_PREFIX: &str = ".pyo3-bindgen.locked.";
 const STAGING_SUFFIX: &str = ".tmp";
 
 /// Hash binding locked staging names to one lock namespace and one output file name.
-fn locked_staging_tag(namespace: &[u8], file_name: &std::ffi::OsStr) -> String {
+fn locked_staging_tag(namespace: &[u8], file_name: &OsStr) -> String {
     let mut input = namespace.to_vec();
     input.push(0);
     input.extend_from_slice(file_name.as_encoded_bytes());
@@ -501,7 +514,7 @@ fn locked_staging_tag(namespace: &[u8], file_name: &std::ffi::OsStr) -> String {
 
 pub(crate) fn staging_file_name(
     scope: StagingScope<'_>,
-    file_name: &std::ffi::OsStr,
+    file_name: &OsStr,
     pid: u32,
     created_unix_nanos: u128,
     nonce: u64,
@@ -518,7 +531,7 @@ pub(crate) fn staging_file_name(
 
 /// Whether `name` is exactly a locked staging name for `tag`: the tagged prefix followed by
 /// 8, 32, and 16 lowercase hex digits separated by dots, then `.tmp`.
-fn is_locked_staging_name(name: &std::ffi::OsStr, tag: &str) -> bool {
+fn is_locked_staging_name(name: &OsStr, tag: &str) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
@@ -545,9 +558,9 @@ fn is_locked_staging_name(name: &std::ffi::OsStr, tag: &str) -> bool {
 /// Only regular files (not symlinks or directories) whose names match
 /// [`is_locked_staging_name`] for this namespace and output are removed. The sweep never
 /// fails publication: unreadable directories and removal errors are logged and skipped.
-fn sweep_stale_locked_staging(parent: &Path, file_name: &std::ffi::OsStr, namespace: &[u8]) {
+fn sweep_stale_locked_staging(parent: &Path, file_name: &OsStr, namespace: &[u8]) {
     let tag = locked_staging_tag(namespace, file_name);
-    let entries = match std::fs::read_dir(parent) {
+    let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(
@@ -564,11 +577,11 @@ fn sweep_stale_locked_staging(parent: &Path, file_name: &std::ffi::OsStr, namesp
             continue;
         }
         let stale = entry.path();
-        match std::fs::symlink_metadata(&stale) {
+        match fs::symlink_metadata(&stale) {
             Ok(metadata) if metadata.file_type().is_file() => {}
             _ => continue,
         }
-        match std::fs::remove_file(&stale) {
+        match fs::remove_file(&stale) {
             Ok(()) => {
                 tracing::info!(path_hash = %crate::stable_hash(stale.as_os_str().as_encoded_bytes()), "removed stale staging file");
             }
@@ -614,7 +627,7 @@ fn write_atomically_detailed(
             format!("artifact path {} has no file name", path.display()),
         )
     })?;
-    let destination_metadata = match std::fs::symlink_metadata(path) {
+    let destination_metadata = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(ArtifactWriteFailure::NotPublished(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -637,9 +650,7 @@ fn write_atomically_detailed(
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
-    let destination_permissions = destination_metadata
-        .as_ref()
-        .map(std::fs::Metadata::permissions);
+    let destination_permissions = destination_metadata.as_ref().map(Metadata::permissions);
 
     let parent = path
         .parent()
@@ -664,7 +675,7 @@ fn write_atomically_detailed(
         let temp_path = parent.join(staging_file_name(
             scope,
             file_name,
-            std::process::id(),
+            process::id(),
             created_unix_nanos,
             nonce,
         ));
@@ -877,7 +888,7 @@ fn replace_file(
     destination: &Path,
     _destination_exists: bool,
 ) -> Result<(), ReplaceFailure> {
-    std::fs::rename(staged, destination).map_err(ReplaceFailure::unchanged)
+    fs::rename(staged, destination).map_err(ReplaceFailure::unchanged)
 }
 
 #[cfg(windows)]
@@ -989,13 +1000,13 @@ fn parent_directories_durability(parent: &Path, created: &[PathBuf]) -> Artifact
 /// A directory that was missing but appeared concurrently is included too, because its
 /// creator may not have synchronized its entry yet.
 fn create_parent_directories(parent: &Path) -> io::Result<Vec<PathBuf>> {
-    if std::fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir()) {
+    if fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(Vec::new());
     }
     let absolute = if parent.is_absolute() {
         parent.to_path_buf()
     } else {
-        std::env::current_dir()?.join(parent)
+        env::current_dir()?.join(parent)
     };
     let mut created = Vec::new();
     create_missing_directory(&absolute, &mut created)?;
@@ -1003,13 +1014,13 @@ fn create_parent_directories(parent: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn create_missing_directory(directory: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
-    match std::fs::create_dir(directory) {
+    match fs::create_dir(directory) {
         Ok(()) => {
             created.push(directory.to_path_buf());
             return Ok(());
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return if std::fs::metadata(directory)?.is_dir() {
+            return if fs::metadata(directory)?.is_dir() {
                 created.push(directory.to_path_buf());
                 Ok(())
             } else {
@@ -1028,13 +1039,13 @@ fn create_missing_directory(directory: &Path, created: &mut Vec<PathBuf>) -> io:
             format!("cannot create directory {}", directory.display()),
         ));
     };
-    if !std::fs::metadata(ancestor).is_ok_and(|metadata| metadata.is_dir()) {
+    if !fs::metadata(ancestor).is_ok_and(|metadata| metadata.is_dir()) {
         create_missing_directory(ancestor, created)?;
     }
-    match std::fs::create_dir(directory) {
+    match fs::create_dir(directory) {
         Ok(()) => created.push(directory.to_path_buf()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if !std::fs::metadata(directory)?.is_dir() {
+            if !fs::metadata(directory)?.is_dir() {
                 return Err(error);
             }
             created.push(directory.to_path_buf());
@@ -1048,7 +1059,7 @@ fn create_missing_directory(directory: &Path, created: &mut Vec<PathBuf>) -> io:
 fn staged_path_matches_handle(path: &Path, file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let open = file.metadata()?;
-    let staged = std::fs::symlink_metadata(path)?;
+    let staged = fs::symlink_metadata(path)?;
     Ok(staged.file_type().is_file() && open.dev() == staged.dev() && open.ino() == staged.ino())
 }
 
@@ -1056,9 +1067,9 @@ fn staged_path_matches_handle(path: &Path, file: &File) -> io::Result<bool> {
 fn staged_path_matches_handle(path: &Path, file: &File) -> io::Result<bool> {
     // `FileIdInfo` needs no access right, so the write-only, unshared staging handle and
     // an attribute-only path reference can both be queried while the handle is open.
-    let open = crate::publication::opened_file_identity(file, path).map_err(io::Error::other)?;
-    let staged = std::fs::symlink_metadata(path)?;
-    let current = crate::publication::existing_file_identity(path).map_err(io::Error::other)?;
+    let open = publication::opened_file_identity(file, path).map_err(io::Error::other)?;
+    let staged = fs::symlink_metadata(path)?;
+    let current = publication::existing_file_identity(path).map_err(io::Error::other)?;
     Ok(staged.file_type().is_file() && current.as_ref() == Some(&open))
 }
 
@@ -1097,7 +1108,7 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
         }
     }
 
-    let path = std::ffi::CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+    let path = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "artifact path contains a NUL byte",
@@ -1116,7 +1127,7 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty());
     for name in names {
-        let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
+        let name = CString::new(name).map_err(io::Error::other)?;
         let value = match read_xattr_buffer(|buffer, size| unsafe {
             // SAFETY: both strings are NUL-terminated; `buffer` is null with size zero or
             // writable for `size` bytes.
@@ -1153,7 +1164,7 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
 #[cfg(target_os = "linux")]
 fn read_xattr_buffer(mut call: impl FnMut(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
     loop {
-        let size = call(std::ptr::null_mut(), 0);
+        let size = call(ptr::null_mut(), 0);
         let Ok(size) = usize::try_from(size) else {
             return Err(io::Error::last_os_error());
         };
@@ -1229,8 +1240,8 @@ fn maybe_substitute_staged_path(path: &Path) {
         enabled
     }) {
         let moved = path.with_extension("moved");
-        std::fs::rename(path, moved).unwrap();
-        std::fs::write(path, b"substituted staging path").unwrap();
+        fs::rename(path, moved).unwrap();
+        fs::write(path, b"substituted staging path").unwrap();
     }
 }
 
@@ -1243,7 +1254,7 @@ pub(crate) fn inject_staging_abort() {
 
 #[cfg(test)]
 fn maybe_inject_staging_unwind() {
-    if INJECT_STAGING_ABORT.with(std::cell::Cell::get) {
+    if INJECT_STAGING_ABORT.with(Cell::get) {
         // A deliberate abort must not dump core: a bounded core store such as apport's keeps
         // only a few, so each run would evict a real crash's core.
         #[cfg(unix)]
@@ -1259,7 +1270,7 @@ fn maybe_inject_staging_unwind() {
                 0
             );
         }
-        std::process::abort();
+        process::abort();
     }
     if INJECT_STAGING_UNWIND.with(|flag| {
         let enabled = flag.get();
@@ -1292,19 +1303,20 @@ mod windows_tests {
 #[cfg(test)]
 mod replace_failure_tests {
     use super::{ArtifactWriteFailure, ReplaceFailure};
-    use std::io;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::{env, fs, io, process};
 
     fn staged_file(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = env::temp_dir().join(format!(
             "pyo3_bindgen_replace_failure_{name}_{}_{}",
-            std::process::id(),
-            super::TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            process::id(),
+            super::TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
         let staged = directory.join("replacement.tmp");
-        std::fs::write(&staged, b"replacement bytes").unwrap();
+        fs::write(&staged, b"replacement bytes").unwrap();
         staged
     }
 
@@ -1315,12 +1327,12 @@ mod replace_failure_tests {
         let error =
             ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1176)).finish(&staged);
 
-        assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
+        assert_eq!(fs::read(&staged).unwrap(), b"replacement bytes");
         assert!(error.to_string().contains("staged replacement preserved"));
         assert!(error.to_string().contains(&staged.display().to_string()));
         assert!(error.to_string().contains("destination may be absent"));
         assert!(!error.to_string().contains("inherited metadata"));
-        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+        let _ = fs::remove_dir_all(staged.parent().unwrap());
     }
 
     #[test]
@@ -1330,7 +1342,7 @@ mod replace_failure_tests {
         let error =
             ReplaceFailure::from_windows_error(io::Error::from_raw_os_error(1177)).finish(&staged);
 
-        assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
+        assert_eq!(fs::read(&staged).unwrap(), b"replacement bytes");
         assert!(error.to_string().contains("staged replacement preserved"));
         assert!(error.to_string().contains(&staged.display().to_string()));
         assert!(
@@ -1340,7 +1352,7 @@ mod replace_failure_tests {
         );
         assert!(error.to_string().contains("inherited metadata"));
         assert!(!error.to_string().contains("destination may be absent"));
-        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+        let _ = fs::remove_dir_all(staged.parent().unwrap());
     }
 
     #[test]
@@ -1352,7 +1364,7 @@ mod replace_failure_tests {
 
         assert!(!staged.exists());
         assert_eq!(error.raw_os_error(), Some(1175));
-        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+        let _ = fs::remove_dir_all(staged.parent().unwrap());
     }
 
     #[test]
@@ -1389,7 +1401,7 @@ mod replace_failure_tests {
             assert_eq!(error.raw_os_error(), Some(1175));
             assert!(!staged.exists());
         }
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1408,8 +1420,8 @@ mod replace_failure_tests {
                 panic!("known partial replacement must be possibly published")
             }
         }
-        assert_eq!(std::fs::read(&staged).unwrap(), b"replacement bytes");
-        let _ = std::fs::remove_dir_all(staged.parent().unwrap());
+        assert_eq!(fs::read(&staged).unwrap(), b"replacement bytes");
+        let _ = fs::remove_dir_all(staged.parent().unwrap());
     }
 }
 
@@ -1417,16 +1429,26 @@ mod replace_failure_tests {
 #[cfg(test)]
 mod detailed_write_tests {
     use super::{ArtifactDurability, TextArtifact};
-    use std::io;
+    #[cfg(target_os = "linux")]
+    use std::ffi::CStr;
+    #[cfg(target_os = "linux")]
+    use std::ffi::CString;
+    use std::ffi::OsStr;
+    #[cfg(any(target_os = "linux", unix))]
+    use std::os::unix;
+    use std::panic::AssertUnwindSafe;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::{env, fs, io, panic, process};
 
-    fn output(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let directory = std::env::temp_dir().join(format!(
+    fn output(name: &str) -> (PathBuf, PathBuf) {
+        let directory = env::temp_dir().join(format!(
             "pyo3_bindgen_artifact_detailed_{name}_{}_{}",
-            std::process::id(),
-            super::TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            process::id(),
+            super::TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
         let output = directory.join("bindings.rs");
         (directory, output)
     }
@@ -1446,11 +1468,8 @@ mod detailed_write_tests {
             }
             durability => panic!("expected durability failure, got {durability:?}"),
         }
-        assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            artifact.contents()
-        );
-        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(fs::read_to_string(&output).unwrap(), artifact.contents());
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1462,11 +1481,8 @@ mod detailed_write_tests {
         let error = artifact.write(&output).unwrap_err();
 
         assert!(error.to_string().contains("replacement already occurred"));
-        assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
-            artifact.contents()
-        );
-        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(fs::read_to_string(&output).unwrap(), artifact.contents());
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1483,18 +1499,18 @@ mod detailed_write_tests {
             ArtifactDurability::PlatformUnsupported
         ));
         assert_eq!(
-            std::fs::read_to_string(&output).unwrap(),
+            fs::read_to_string(&output).unwrap(),
             "published despite unsupported sync"
         );
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
     fn created_parent_entries_are_synchronized_from_top_down() {
-        let root = std::env::temp_dir().join(format!(
+        let root = env::temp_dir().join(format!(
             "pyo3_bindgen_artifact_nested_{}_{}",
-            std::process::id(),
-            super::TEMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            process::id(),
+            super::TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed),
         ));
         let output = root.join("level_one/level_two/bindings.rs");
         super::DIRECTORY_SYNC_TRACE.with(|trace| trace.borrow_mut().clear());
@@ -1517,13 +1533,13 @@ mod detailed_write_tests {
                 root.join("level_one/level_two"),
             ]
         );
-        let _ = std::fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn staged_path_identity_change_is_rejected_without_deleting_substitution() {
         let (directory, output) = output("stage_identity");
-        std::fs::write(&output, b"original destination").unwrap();
+        fs::write(&output, b"original destination").unwrap();
         super::INJECT_STAGED_PATH_SUBSTITUTION.with(|flag| flag.set(true));
 
         let error = TextArtifact::new("new destination")
@@ -1538,18 +1554,15 @@ mod detailed_write_tests {
                 panic!("identity mismatch must be classified as not published")
             }
         }
-        assert_eq!(std::fs::read(&output).unwrap(), b"original destination");
-        let substituted = std::fs::read_dir(&directory)
+        assert_eq!(fs::read(&output).unwrap(), b"original destination");
+        let substituted = fs::read_dir(&directory)
             .unwrap()
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|extension| extension == "tmp"))
             .expect("substituted staging path must not be removed");
-        assert_eq!(
-            std::fs::read(substituted).unwrap(),
-            b"substituted staging path"
-        );
-        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(fs::read(substituted).unwrap(), b"substituted staging path");
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1557,18 +1570,18 @@ mod detailed_write_tests {
         let (directory, output) = output("stage_unwind");
         super::INJECT_STAGING_UNWIND.with(|flag| flag.set(true));
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
             let _ = TextArtifact::new("unwind").write_detailed(&output);
         }));
 
         assert!(result.is_err());
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[cfg(target_os = "linux")]
-    fn set_test_xattr(path: &std::ffi::CStr, name: &str, value: &[u8]) -> io::Result<()> {
-        let name = std::ffi::CString::new(name).unwrap();
+    fn set_test_xattr(path: &CStr, name: &str, value: &[u8]) -> io::Result<()> {
+        let name = CString::new(name).unwrap();
         let set = unsafe {
             // SAFETY: both strings are NUL-terminated and `value` is readable for its length.
             libc::setxattr(
@@ -1587,8 +1600,8 @@ mod detailed_write_tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn get_test_xattr(path: &std::ffi::CStr, name: &str) -> Option<Vec<u8>> {
-        let name = std::ffi::CString::new(name).unwrap();
+    fn get_test_xattr(path: &CStr, name: &str) -> Option<Vec<u8>> {
+        let name = CString::new(name).unwrap();
         super::read_xattr_buffer(|buffer, size| unsafe {
             // SAFETY: both strings are NUL-terminated and `buffer` is null or writable for
             // `size` bytes.
@@ -1606,8 +1619,8 @@ mod detailed_write_tests {
         const ACL: &str = "system.posix_acl_access";
         const USER_XATTR: &str = "user.pyo3_bindgen_test";
         let (directory, output) = output("linux_metadata");
-        std::fs::write(&output, b"old").unwrap();
-        let path = std::ffi::CString::new(output.as_os_str().as_bytes()).unwrap();
+        fs::write(&output, b"old").unwrap();
+        let path = CString::new(output.as_os_str().as_bytes()).unwrap();
 
         // Move the destination to a supplementary group, if the user has one.
         let mut groups: Vec<libc::gid_t> = vec![0; 256];
@@ -1619,18 +1632,18 @@ mod detailed_write_tests {
             )
         };
         groups.truncate(usize::try_from(count).unwrap());
-        let primary = std::fs::metadata(&output).unwrap().gid();
+        let primary = fs::metadata(&output).unwrap().gid();
         let expected_group =
             groups
                 .into_iter()
                 .find(|group| *group != primary)
                 .map_or(primary, |group| {
-                    std::os::unix::fs::chown(&output, None, Some(group)).unwrap();
+                    unix::fs::chown(&output, None, Some(group)).unwrap();
                     group
                 });
 
         // An access ACL granting the owner read-only access through a named-user entry.
-        let uid = std::fs::metadata(&output).unwrap().uid();
+        let uid = fs::metadata(&output).unwrap().uid();
         let mut acl = 2_u32.to_le_bytes().to_vec();
         for (tag, perm, id) in [
             (0x01_u16, 6_u16, u32::MAX),
@@ -1657,12 +1670,12 @@ mod detailed_write_tests {
         let user_xattr = supported(set_test_xattr(&path, USER_XATTR, b"metadata"));
         let acl_set = supported(set_test_xattr(&path, ACL, &acl));
         let old_acl = get_test_xattr(&path, ACL);
-        let old_mode = std::fs::metadata(&output).unwrap().permissions().mode() & 0o7777;
+        let old_mode = fs::metadata(&output).unwrap().permissions().mode() & 0o7777;
 
         TextArtifact::new("new").write_detailed(&output).unwrap();
 
-        let metadata = std::fs::metadata(&output).unwrap();
-        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        let metadata = fs::metadata(&output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"new");
         assert_eq!(metadata.gid(), expected_group, "group owner was not copied");
         assert_eq!(metadata.permissions().mode() & 0o7777, old_mode);
         if user_xattr {
@@ -1680,13 +1693,13 @@ mod detailed_write_tests {
                 "access ACL was not copied"
             );
         }
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 
     fn locked_name(namespace: &[u8], file_name: &str, nonce: u64) -> String {
         super::staging_file_name(
             super::StagingScope::Locked { namespace },
-            std::ffi::OsStr::new(file_name),
+            OsStr::new(file_name),
             0x1234,
             0xabc,
             nonce,
@@ -1700,28 +1713,28 @@ mod detailed_write_tests {
         // A killed lock holder left these behind: one plain, one read-only.
         let stale = directory.join(locked_name(namespace, "bindings.rs", 1));
         let read_only = directory.join(locked_name(namespace, "bindings.rs", 2));
-        std::fs::write(&stale, b"partial").unwrap();
-        std::fs::write(&read_only, b"partial").unwrap();
-        let mut permissions = std::fs::metadata(&read_only).unwrap().permissions();
+        fs::write(&stale, b"partial").unwrap();
+        fs::write(&read_only, b"partial").unwrap();
+        let mut permissions = fs::metadata(&read_only).unwrap().permissions();
         permissions.set_readonly(true);
-        std::fs::set_permissions(&read_only, permissions).unwrap();
+        fs::set_permissions(&read_only, permissions).unwrap();
 
         TextArtifact::new("published")
             .write_detailed_locked(&output, namespace)
             .unwrap();
 
-        assert_eq!(std::fs::read(&output).unwrap(), b"published");
+        assert_eq!(fs::read(&output).unwrap(), b"published");
         assert!(!stale.exists(), "stale staging file survived");
         assert!(!read_only.exists(), "read-only stale staging file survived");
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
     fn locked_publication_sweep_spares_other_outputs_and_non_matching_files() {
         let (directory, output) = output("stale_sweep_negative");
         let namespace = b"host\0/locks";
-        let tag = super::locked_staging_tag(namespace, std::ffi::OsStr::new("bindings.rs"));
+        let tag = super::locked_staging_tag(namespace, OsStr::new("bindings.rs"));
         let kept = [
             // Another output's, another lock namespace's, and a direct writer's staging files.
             locked_name(namespace, "other.rs", 1),
@@ -1740,15 +1753,15 @@ mod detailed_write_tests {
             "notes.tmp".to_owned(),
         ];
         for name in &kept {
-            std::fs::write(directory.join(name), b"keep").unwrap();
+            fs::write(directory.join(name), b"keep").unwrap();
         }
         // A matching directory and a matching symlink are never removed.
         let matching_directory = directory.join(locked_name(namespace, "bindings.rs", 7));
-        std::fs::create_dir(&matching_directory).unwrap();
+        fs::create_dir(&matching_directory).unwrap();
         #[cfg(unix)]
         let matching_link = {
             let link = directory.join(locked_name(namespace, "bindings.rs", 8));
-            std::os::unix::fs::symlink(directory.join("notes.tmp"), &link).unwrap();
+            unix::fs::symlink(directory.join("notes.tmp"), &link).unwrap();
             link
         };
 
@@ -1758,7 +1771,7 @@ mod detailed_write_tests {
 
         for name in &kept {
             assert_eq!(
-                std::fs::read(directory.join(name)).unwrap(),
+                fs::read(directory.join(name)).unwrap(),
                 b"keep",
                 "{name} was removed"
             );
@@ -1766,16 +1779,16 @@ mod detailed_write_tests {
         assert!(matching_directory.is_dir());
         #[cfg(unix)]
         assert!(
-            std::fs::symlink_metadata(&matching_link)
+            fs::symlink_metadata(&matching_link)
                 .unwrap()
                 .file_type()
                 .is_symlink()
         );
         // The direct writer never sweeps, even for its own output's locked names.
         let stale = directory.join(locked_name(namespace, "bindings.rs", 9));
-        std::fs::write(&stale, b"partial").unwrap();
+        fs::write(&stale, b"partial").unwrap();
         TextArtifact::new("direct").write_detailed(&output).unwrap();
         assert!(stale.exists());
-        let _ = std::fs::remove_dir_all(directory);
+        let _ = fs::remove_dir_all(directory);
     }
 }
