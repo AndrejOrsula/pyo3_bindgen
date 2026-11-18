@@ -17,9 +17,13 @@ pub enum SemanticOperationCode {
     Operation(OperationCode),
     /// An optional analysis-sidecar failure in the same publication session.
     Analysis(super::AnalysisOperationCode),
+    /// Verifying the existing semantic manifest failed.
     CheckFailed,
+    /// Writing the semantic manifest failed before it became visible.
     WriteFailed,
+    /// The semantic manifest may or may not have been published.
     PublicationUncertain,
+    /// The semantic manifest is visible but its durability could not be confirmed.
     DurabilityFailed,
 }
 
@@ -59,16 +63,19 @@ pub struct SemanticOperationFailure {
 }
 
 impl SemanticOperationFailure {
+    /// Creates a failure from an operation code and a human-readable message.
     pub fn new(code: SemanticOperationCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
+    /// Returns the typed operation code of this failure.
     #[must_use]
     pub const fn code(&self) -> SemanticOperationCode {
         self.code
     }
+    /// Returns the human-readable message describing this failure.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
@@ -116,6 +123,7 @@ pub struct SemanticDeliveryReceipt {
 }
 
 impl SemanticDeliveryReceipt {
+    /// Returns the destination path of the semantic manifest.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -125,10 +133,12 @@ impl SemanticDeliveryReceipt {
     pub fn hash(&self) -> &str {
         &self.hash
     }
+    /// Returns the size of the semantic manifest in bytes.
     #[must_use]
     pub const fn bytes(&self) -> usize {
         self.bytes
     }
+    /// Returns the durability level reached by the semantic delivery.
     #[must_use]
     pub const fn durability(&self) -> &DeliveryDurability {
         &self.durability
@@ -148,15 +158,24 @@ impl SemanticDeliveryReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SemanticDeliveryState {
+    /// No semantic delivery was requested.
     NotRequested,
+    /// The semantic manifest was requested but nothing was published.
     NotPublished {
+        /// Destination path of the semantic manifest.
         path: PathBuf,
     },
+    /// The existing semantic manifest matched the expected bytes and was left unchanged.
     Verified(SemanticDeliveryReceipt),
+    /// The semantic manifest was written and is visible at its destination.
     Published(SemanticDeliveryReceipt),
+    /// The semantic manifest may be visible, but publication could not be confirmed.
     PossiblyPublished {
+        /// Destination path of the semantic manifest.
         path: PathBuf,
+        /// Path of the staged file that may still hold the manifest bytes.
         staged_path: PathBuf,
+        /// Human-readable description of why publication is uncertain.
         message: String,
     },
 }
@@ -170,14 +189,17 @@ pub struct SemanticPublicationAttempt {
 }
 
 impl SemanticPublicationAttempt {
+    /// Returns the known delivery state of the semantic manifest.
     #[must_use]
     pub const fn delivery(&self) -> &SemanticDeliveryState {
         &self.delivery
     }
+    /// Returns the failure retained by this attempt, if any.
     #[must_use]
     pub const fn failure(&self) -> Option<&SemanticOperationFailure> {
         self.failure.as_ref()
     }
+    /// Splits this attempt into its delivery state and optional failure.
     #[must_use]
     pub fn into_parts(self) -> (SemanticDeliveryState, Option<SemanticOperationFailure>) {
         (self.delivery, self.failure)

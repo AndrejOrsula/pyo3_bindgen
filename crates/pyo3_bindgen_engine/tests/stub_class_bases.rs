@@ -9,7 +9,7 @@ use std::path::Path;
 mod bounded_consumer;
 
 fn profile() -> StubTargetProfile {
-    StubTargetProfile::new(3, 12, "linux").unwrap()
+    StubTargetProfile::try_new(3, 12, "linux").unwrap()
 }
 
 fn write_source(root: &Path, name: &str, source: &str) {

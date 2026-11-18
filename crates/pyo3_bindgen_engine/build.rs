@@ -1,3 +1,5 @@
+//! Build script of the engine: records the resolved `PyO3` version for build metadata.
+
 mod build_support;
 
 use std::path::PathBuf;

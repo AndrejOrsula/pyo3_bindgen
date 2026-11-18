@@ -7,7 +7,7 @@ fn produce(source: &str) -> StubOutput {
     let root = bounded_consumer::OwnedTempDir::allocate("guard_stages").expect("temporary root");
     fs::write(root.path().join("sample.pyi"), source).expect("write stub");
     produce_stubs(
-        StubOptions::new(StubTargetProfile::new(3, 12, "linux").expect("valid target"))
+        StubOptions::new(StubTargetProfile::try_new(3, 12, "linux").expect("valid target"))
             .with_source_root(root.path())
             .with_module_name("sample")
             .allow_partial(true),

@@ -24,7 +24,7 @@ fn options_for(
     python_minor: u8,
     platform: &str,
 ) -> StubOptions {
-    StubOptions::new(StubTargetProfile::new(python_major, python_minor, platform).unwrap())
+    StubOptions::new(StubTargetProfile::try_new(python_major, python_minor, platform).unwrap())
         .with_source_root(root)
         .with_module_name(module)
 }

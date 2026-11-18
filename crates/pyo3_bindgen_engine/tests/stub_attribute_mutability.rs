@@ -9,7 +9,7 @@ use std::{env, fs};
 mod bounded_consumer;
 
 fn options(root: &bounded_consumer::OwnedTempDir) -> StubOptions {
-    StubOptions::new(StubTargetProfile::new(3, 8, "linux").unwrap())
+    StubOptions::new(StubTargetProfile::try_new(3, 8, "linux").unwrap())
         .with_source_root(root.path())
         .with_module_name("attribute_views")
 }
@@ -187,7 +187,7 @@ fn unimported_final_spelling_remains_an_ordinary_annotation() {
     )
     .unwrap();
     let output = pyo3_bindgen_engine::produce_stubs(
-        StubOptions::new(StubTargetProfile::new(3, 8, "linux").unwrap())
+        StubOptions::new(StubTargetProfile::try_new(3, 8, "linux").unwrap())
             .with_source_root(root.path())
             .with_module_name("unimported_final"),
     )

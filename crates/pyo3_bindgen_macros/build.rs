@@ -1,3 +1,5 @@
+//! Build script of the macros: exposes the `cfg` flags of `PyO3` and selects extension-module mode.
+
 use std::env;
 
 fn main() {

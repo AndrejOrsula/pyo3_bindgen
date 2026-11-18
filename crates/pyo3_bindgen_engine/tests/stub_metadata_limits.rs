@@ -38,7 +38,7 @@ impl Drop for OwnedTempDir {
 }
 
 fn options(root: &OwnedTempDir, module: &str, allow_partial: bool) -> StubOptions {
-    StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
+    StubOptions::new(StubTargetProfile::try_new(3, 12, "linux").unwrap())
         .with_source_root(&root.0)
         .with_module_name(module)
         .allow_partial(allow_partial)
@@ -248,7 +248,7 @@ fn raised_programmatic_source_limit_is_accepted_but_wire_serialization_is_bounde
     let source = format!("#{}\ndef value() -> int: ...\n", "x".repeat(source_limit));
     fs::write(root.0.join("limits.pyi"), source).unwrap();
     let output = pyo3_bindgen_engine::produce_stubs(
-        StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
+        StubOptions::new(StubTargetProfile::try_new(3, 12, "linux").unwrap())
             .with_source_root(&root.0)
             .with_module_name("limits")
             .with_limits(

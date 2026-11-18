@@ -27,53 +27,53 @@ struct CaptureArgs {
     /// Write the capture envelope to this file [default: STDOUT]
     #[arg(short, long, value_parser = crate::args::FilePath)]
     output: Option<PathBuf>,
-    /// Require the output file to contain exactly the captured bytes, without replacement
+    /// Require the output file to contain exactly the captured bytes, without replacement.
     #[arg(long, requires = "output", conflicts_with = "write_if_changed")]
     check: bool,
-    /// Synchronize byte-identical file contents without replacing them
+    /// Synchronize byte-identical file contents without replacing them.
     #[arg(long, requires = "output", conflicts_with = "check")]
     write_if_changed: bool,
-    /// Accept a validated subset with explicit source uncertainty and representation losses
+    /// Accept a validated subset with explicit source uncertainty and representation losses.
     #[arg(long)]
     allow_partial: bool,
-    /// Inclusive envelope-byte limit, including its final newline
+    /// Inclusive envelope-byte limit, including its final newline.
     #[arg(long, default_value_t = CaptureOptions::default().max_bytes())]
     max_capture_bytes: usize,
-    /// Explicit distribution name whose optional version should be recorded; repeat as needed
+    /// Explicit distribution name whose optional version should be recorded; repeat as needed.
     #[arg(long = "distribution")]
     distributions: Vec<String>,
-    /// Explicit caller provenance as KEY=VALUE; repeat with distinct keys
+    /// Explicit caller provenance as KEY=VALUE; repeat with distinct keys.
     #[arg(long, value_name = "KEY=VALUE")]
     provenance: Vec<String>,
-    /// Include private Python attributes during acquisition
+    /// Include private Python attributes during acquisition.
     #[arg(long)]
     include_private: bool,
-    /// Do not recursively acquire submodules
+    /// Do not recursively acquire submodules.
     #[arg(long)]
     no_traverse_submodules: bool,
-    /// Replace the default blocked attribute names; repeat as needed
+    /// Replace the default blocked attribute names; repeat as needed.
     #[arg(long = "blocklist-name")]
     blocklist_names: Vec<String>,
-    /// Attempt the existing one-pass dependency acquisition
+    /// Attempt the existing one-pass dependency acquisition.
     #[arg(long)]
     generate_dependencies: bool,
-    /// Omit Python docstrings from the captured schema
+    /// Omit Python docstrings from the captured schema.
     #[arg(long)]
     no_docstrings: bool,
-    /// Retain supported typed `NumPy` annotation facts during acquisition
+    /// Retain supported typed `NumPy` annotation facts during acquisition.
     #[cfg(feature = "numpy")]
     #[arg(long)]
     typed_numpy: bool,
-    /// Retain bounded Literal and scalar-union facts during acquisition
+    /// Retain bounded Literal and scalar-union facts during acquisition.
     #[arg(long)]
     literal_unions: bool,
-    /// Retain supported overload signatures during acquisition
+    /// Retain supported overload signatures during acquisition.
     #[arg(long)]
     overloads: bool,
-    /// Retain supported awaited-return metadata during acquisition
+    /// Retain supported awaited-return metadata during acquisition.
     #[arg(long)]
     async_adapters: bool,
-    /// Retain supported flag enum values during acquisition
+    /// Retain supported flag enum values during acquisition.
     #[arg(long)]
     flag_enum_values: bool,
     /// Retain supported open integer enum values during live acquisition.
@@ -81,10 +81,10 @@ struct CaptureArgs {
     /// Open string enum mappings are selected only during external-IR generation.
     #[arg(long)]
     open_enum_values: bool,
-    /// Retain canonical identity for imported enum aliases during acquisition
+    /// Retain canonical identity for imported enum aliases during acquisition.
     #[arg(long)]
     enum_alias_identity: bool,
-    /// Retain nested class ownership metadata during acquisition
+    /// Retain nested class ownership metadata during acquisition.
     #[arg(long)]
     nested_classes: bool,
 }

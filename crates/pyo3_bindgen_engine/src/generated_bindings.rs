@@ -7,6 +7,7 @@ use crate::report::GenerationReport;
 /// The token stream is the canonical generated source before formatting. The report
 /// records generation diagnostics, provenance, output identity, and selected policy.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GeneratedBindings {
     /// Generated Rust tokens. Use [`crate::GeneratedArtifact`] when canonical source text is needed.
     pub tokens: proc_macro2::TokenStream,

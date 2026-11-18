@@ -205,8 +205,11 @@ pub(crate) fn enum_variant_ident(python_name: &str) -> Option<Ident> {
 
 /// Owned, public representation of one planned enum variant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnumVariantPlan {
+    /// Stores the original Python enum member spelling.
     pub python_name: String,
+    /// Stores the planned canonical Rust variant identifier.
     pub rust_name: String,
 }
 

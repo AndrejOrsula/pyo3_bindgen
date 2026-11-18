@@ -28,7 +28,7 @@ fn produce(
     let temp = bounded_consumer::OwnedTempDir::allocate("stub_version_guards").unwrap();
     fs::write(temp.path().join(format!("{name}.pyi")), source).unwrap();
     produce_stubs(
-        StubOptions::new(StubTargetProfile::new(major, minor, "linux").unwrap())
+        StubOptions::new(StubTargetProfile::try_new(major, minor, "linux").unwrap())
             .with_source_root(temp.path())
             .with_module_name(name)
             .allow_partial(partial),

@@ -6,8 +6,8 @@
 
 use pyo3::Python;
 use pyo3_bindgen_engine::{
-    ClassIr, Codegen, GeneratedArtifact, GenerationBudget, GenerationReport, GenerationWork,
-    PyBindgenError, ResourceKind, ResourcePhase, SchemaIr,
+    ClassIr, Codegen, GeneratedArtifact, GenerationBudget, GenerationReport, PyBindgenError,
+    ResourceKind, ResourcePhase, SchemaIr,
 };
 use std::env;
 use std::fmt::{self, Debug, Display};
@@ -413,15 +413,11 @@ fn combined_external_ir_is_deterministic_and_registration_equivalent() {
 
     assert_combined_artifacts_equal(&first, &second);
     assert_combined_artifacts_equal(&first, &incremental);
-    assert_eq!(
-        first.work,
-        GenerationWork {
-            validation_lowering_passes: 1,
-            normalization_passes: 1,
-            module_tree_clones: 0,
-            canonical_renders: 1,
-        }
-    );
+    let work = &first.work;
+    assert_eq!(work.validation_lowering_passes, 1);
+    assert_eq!(work.normalization_passes, 1);
+    assert_eq!(work.module_tree_clones, 0);
+    assert_eq!(work.canonical_renders, 1);
     assert!(first.report.modules.iter().any(|module| {
         module.name == "scale_combined.model"
             && module.counts.classes == COMBINED_FUNCTIONAL_SCALE + 3

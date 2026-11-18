@@ -114,9 +114,15 @@ pub enum SymbolKind {
 #[non_exhaustive]
 pub enum PositionKind {
     /// A declared callable parameter; `ordinal` is its zero-based original signature index.
-    Parameter { ordinal: usize },
+    Parameter {
+        /// Stores the zero-based index in the original callable signature.
+        ordinal: usize,
+    },
     /// A finalized Rust parameter with no source slot; `ordinal` is its zero-based finalized index.
-    SyntheticParameter { ordinal: usize },
+    SyntheticParameter {
+        /// Stores the zero-based index in the finalized Rust parameter list.
+        ordinal: usize,
+    },
     /// The immediate result of a callable.
     Return,
     /// The value produced by reading a property.
@@ -732,16 +738,19 @@ pub enum TypeOrigin {
 pub enum RustScope {
     /// A declaration emitted directly in a Rust module.
     Module,
+    /// Identifies an inherent declaration on a class, optionally forwarding a trait member.
     Inherent {
         /// Class receiving the inherent declaration or forwarder.
         class: String,
         /// Trait-provided member forwarded by this inherent method, when present.
         delegate: Option<String>,
     },
+    /// Identifies the generated trait containing the declaration.
     Trait {
         /// Generated trait containing the declaration.
         name: String,
     },
+    /// Identifies a generated trait implementation for a class.
     TraitImplementation {
         /// Class receiving the implementation.
         class: String,

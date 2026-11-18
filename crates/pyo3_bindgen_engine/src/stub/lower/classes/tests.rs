@@ -14,7 +14,7 @@ fn missing_class_name_diagnoses_without_mutating_class_state() {
     .expect("valid statements");
     let node = syntax::named_children(parsed.root())[0];
     let mut module = types::empty_module("sample".to_owned(), false);
-    let profile = StubTargetProfile::new(3, 12, "linux").expect("valid target");
+    let profile = StubTargetProfile::try_new(3, 12, "linux").expect("valid target");
     let mut diagnostics = StubDiagnostics::new(10_000);
     let mut overloads = Vec::new();
     let mut class_facts = BTreeMap::new();

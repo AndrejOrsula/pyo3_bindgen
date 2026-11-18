@@ -170,8 +170,11 @@ pub struct Codegen {
 
 /// Canonically formatted bindings and their structured generation report.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GeneratedArtifact {
+    /// Contains the canonically formatted Rust bindings produced by generation.
     pub artifact: crate::RustArtifact,
+    /// Contains the structured generation report for the produced bindings.
     pub report: GenerationReport,
     /// Deterministic whole-operation work accounting for scale evidence.
     pub work: GenerationWork,
@@ -255,6 +258,7 @@ impl error::Error for GeneratedArtifactFailure {
 
 /// Deterministic terminal work performed by one generation operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct GenerationWork {
     /// Complete external graphs validated and lowered. Live generation records zero.
     pub validation_lowering_passes: usize,

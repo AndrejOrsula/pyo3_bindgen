@@ -1,3 +1,6 @@
+//! Command-line interface of `pyo3_bindgen`: generates Rust bindings for Python modules and
+//! provides the `capture`, `compare`, `doctor`, `name-plan` and `stub` subcommands.
+
 #![warn(clippy::panic, clippy::unreachable)]
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};

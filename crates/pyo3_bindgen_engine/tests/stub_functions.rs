@@ -15,7 +15,7 @@ fn produce(source: &str, partial: bool) -> Result<StubOutput, StubFailure> {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_functions").unwrap();
     fs::write(root.path().join("sample.pyi"), source).unwrap();
     produce_stubs(
-        StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
+        StubOptions::new(StubTargetProfile::try_new(3, 12, "linux").unwrap())
             .with_source_root(root.path())
             .with_module_name("sample")
             .allow_partial(partial),

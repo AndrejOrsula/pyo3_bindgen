@@ -146,6 +146,7 @@ impl StubDiagnostic {
 
 /// Failure to acquire or represent a bounded static stub source.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StubFailure {
     /// The target profile is malformed.
     #[error("invalid static-stub target profile")]
@@ -178,15 +179,23 @@ pub enum StubFailure {
     Limit(String),
     /// A source file could not be read.
     #[error("could not read static stub '{path}': {message}")]
-    Read { path: String, message: String },
+    Read {
+        /// Identifies the source path associated with the failed read.
+        path: String,
+        /// Stores the display text of the underlying read error.
+        message: String,
+    },
     /// Source bytes were not valid UTF-8.
     #[error("static stub '{0}' is not valid UTF-8")]
     InvalidUtf8(String),
     /// Tree-sitter rejected malformed syntax.
     #[error("malformed Python stub syntax in '{path}' at {line}:{column}")]
     MalformedSyntax {
+        /// Identifies the source file containing malformed syntax.
         path: String,
+        /// Identifies the one-based source line where malformed syntax was reported.
         line: usize,
+        /// Identifies the one-based source column where malformed syntax was reported.
         column: usize,
     },
     /// A strict request encountered incomplete representation.

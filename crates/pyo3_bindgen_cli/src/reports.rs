@@ -15,26 +15,21 @@ pub(crate) fn attach_external_ir_provenance(
 ) {
     report.diagnostics.insert(
         0,
-        GenerationDiagnostic {
-            severity: DiagnosticSeverity::Info,
-            code: "external_ir_input".to_owned(),
-            path: Some(sha256.to_owned()),
-            message: format!(
+        GenerationDiagnostic::new(DiagnosticSeverity::Info, "external_ir_input", Some(sha256.to_owned()), format!(
                 "captured {raw_bytes} bytes of authoritative external IR input under a {byte_limit}-byte acquisition limit"
-            ),
-        },
+            )),
     );
 }
 
 pub(crate) fn attach_external_ir_warnings(report: &mut GenerationReport, paths: &[String]) {
-    report
-        .diagnostics
-        .extend(paths.iter().map(|path| GenerationDiagnostic {
-            severity: DiagnosticSeverity::Warning,
-            code: "ir_bare_unknown_field".to_owned(),
-            path: Some(path.clone()),
-            message: "bare external IR contains an unknown field; it was ignored".to_owned(),
-        }));
+    report.diagnostics.extend(paths.iter().map(|path| {
+        GenerationDiagnostic::new(
+            DiagnosticSeverity::Warning,
+            "ir_bare_unknown_field",
+            Some(path.clone()),
+            "bare external IR contains an unknown field; it was ignored",
+        )
+    }));
 }
 
 const BARE_WARNING_SUMMARY_CODE: &str = "ir_bare_unknown_field_summary";
@@ -47,17 +42,17 @@ pub(crate) fn attach_external_ir_warning_summary(
     // Untruncated inputs keep their pre-cap report bytes; only a truncated warning set
     // records the exact count beside the retained prefix.
     if summary.truncated {
-        report.diagnostics.push(GenerationDiagnostic {
-            severity: DiagnosticSeverity::Info,
-            code: BARE_WARNING_SUMMARY_CODE.to_owned(),
-            path: None,
-            message: format!(
+        report.diagnostics.push(GenerationDiagnostic::new(
+            DiagnosticSeverity::Info,
+            BARE_WARNING_SUMMARY_CODE,
+            None,
+            format!(
                 "count={};retained={};truncated={}",
                 summary.count,
                 summary.paths.len(),
                 summary.truncated
             ),
-        });
+        ));
     }
 }
 

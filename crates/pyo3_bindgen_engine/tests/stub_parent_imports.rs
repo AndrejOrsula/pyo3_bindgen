@@ -8,7 +8,7 @@ use std::fs;
 mod bounded_consumer;
 
 fn options(root: &bounded_consumer::OwnedTempDir, module: &str) -> StubOptions {
-    StubOptions::new(StubTargetProfile::new(3, 12, "linux").unwrap())
+    StubOptions::new(StubTargetProfile::try_new(3, 12, "linux").unwrap())
         .with_source_root(root.path())
         .with_module_name(module)
 }
@@ -299,7 +299,7 @@ fn non_ascii_imported_module_names_are_diagnosed_instead_of_dropped() {
 fn requests_without_roots_or_names_or_with_invalid_names_are_rejected() {
     let root = bounded_consumer::OwnedTempDir::allocate("stub_request_checks").unwrap();
     fs::write(root.path().join("host.pyi"), "def value() -> int: ...\n").unwrap();
-    let profile = || StubTargetProfile::new(3, 12, "linux").unwrap();
+    let profile = || StubTargetProfile::try_new(3, 12, "linux").unwrap();
 
     let no_roots = StubOptions::new(profile()).with_module_name("host");
     assert!(matches!(

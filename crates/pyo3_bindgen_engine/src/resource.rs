@@ -95,6 +95,7 @@ pub(crate) struct StructuralResources {
 
 /// Resource categories that can be bounded by a [`GenerationBudget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ResourceKind {
     /// Number of definitions in the complete generation operation.
     Definitions,
@@ -133,6 +134,7 @@ impl fmt::Display for ResourceKind {
 
 /// Generation phase at which a resource checkpoint is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ResourcePhase {
     /// Source registration and bounded acquisition bookkeeping.
     Registration,
@@ -169,6 +171,7 @@ impl fmt::Display for ResourcePhase {
 /// A typed failure recording an observed value above its configured limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[error("resource limit exceeded for {kind} during {phase}: observed {observed}, limit {limit}")]
+#[non_exhaustive]
 pub struct ResourceLimitExceeded {
     /// Resource category that exceeded its budget.
     pub kind: ResourceKind,
@@ -186,6 +189,7 @@ pub struct ResourceLimitExceeded {
 /// that the operation exceeded its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[error("resource measurement unavailable for {kind} during {phase}: limit {limit}")]
+#[non_exhaustive]
 pub struct ResourceMeasurementUnavailable {
     /// Resource category whose measurement was requested.
     pub kind: ResourceKind,

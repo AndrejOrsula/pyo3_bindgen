@@ -26,40 +26,40 @@ struct StubArgs {
     /// Explicit source roots; repeat to add roots (a module found under two roots is an error)
     #[arg(long = "source-root", required = true, action = clap::ArgAction::Append, value_parser = crate::args::FilePath)]
     source_roots: Vec<PathBuf>,
-    /// Requested dotted Python module names; repeat as needed
+    /// Requested dotted Python module names; repeat as needed.
     #[arg(long = "module-name", required = true, action = clap::ArgAction::Append, value_parser = module_name)]
     module_names: Vec<String>,
-    /// Target Python major.minor version, for example 3.14
+    /// Target Python major.minor version, for example 3.14.
     #[arg(long, required = true, value_parser = python_version)]
     python_version: (u8, u8),
-    /// Target sys.platform profile, for example linux
+    /// Target sys.platform profile, for example linux.
     #[arg(long, required = true, value_parser = platform_name)]
     platform: String,
-    /// Retain the representable subset when unsupported declarations are diagnosed
+    /// Retain the representable subset when unsupported declarations are diagnosed.
     #[arg(long)]
     allow_partial: bool,
-    /// Maximum number of distinct stub files, including imported stubs
+    /// Maximum number of distinct stub files, including imported stubs.
     #[arg(long, default_value_t = 1_024)]
     max_files: usize,
-    /// Maximum bytes accepted from one stub file
+    /// Maximum bytes accepted from one stub file.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     max_file_bytes: usize,
-    /// Maximum combined bytes accepted from stub files
+    /// Maximum combined bytes accepted from stub files.
     #[arg(long, default_value_t = 32 * 1024 * 1024)]
     max_total_bytes: usize,
-    /// Maximum syntax nodes accepted in one stub file
+    /// Maximum syntax nodes accepted in one stub file.
     #[arg(long, default_value_t = 100_000)]
     max_syntax_nodes: usize,
-    /// Maximum syntax nesting depth accepted in one stub file
+    /// Maximum syntax nesting depth accepted in one stub file.
     #[arg(long, default_value_t = 64)]
     max_nesting: usize,
     /// Write the IR envelope to this file [default: STDOUT]
     #[arg(short, long, value_parser = crate::args::FilePath)]
     output: Option<PathBuf>,
-    /// Require existing output to contain exactly this envelope
+    /// Require existing output to contain exactly this envelope.
     #[arg(long, requires = "output", conflicts_with = "write_if_changed")]
     check: bool,
-    /// Synchronize byte-identical output instead of replacing it
+    /// Synchronize byte-identical output instead of replacing it.
     #[arg(long, requires = "output", conflicts_with = "check")]
     write_if_changed: bool,
 }
@@ -125,7 +125,7 @@ fn platform_name(value: &str) -> Result<String, String> {
 impl StubArgs {
     fn options(&self) -> Result<StubOptions, String> {
         let (major, minor) = self.python_version;
-        let profile = StubTargetProfile::new(major, minor, self.platform.clone())
+        let profile = StubTargetProfile::try_new(major, minor, self.platform.clone())
             .map_err(|error| error.to_string())?;
         let limits = StubLimits::default()
             .with_max_files(self.max_files)

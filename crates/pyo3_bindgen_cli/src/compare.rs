@@ -41,21 +41,21 @@ impl From<Policy> for FailurePolicy {
     about = "Compare observed semantic APIs without executing Python"
 )]
 struct Args {
-    /// Previous semantic manifest; must be a regular file
+    /// Previous semantic manifest; must be a regular file.
     #[arg(value_parser = crate::args::FilePath)]
     old: PathBuf,
-    /// New semantic manifest with the same generation policy
+    /// New semantic manifest with the same generation policy.
     #[arg(value_parser = crate::args::FilePath)]
     new: PathBuf,
     #[arg(long, value_enum, default_value_t = Format::Human)]
     format: Format,
-    /// Reject breaking changes, review concerns, any change, or no valid changes
+    /// Reject breaking changes, review concerns, any change, or no valid changes.
     #[arg(long, value_enum, default_value_t = Policy::Breaking)]
     fail_on: Policy,
     /// Lower the inclusive per-input byte cap (maximum 64 MiB)
     #[arg(long, default_value_t = comparison::MAX_BYTES)]
     max_input_bytes: usize,
-    /// Lower the per-input JSON node cap, including object keys
+    /// Lower the per-input JSON node cap, including object keys.
     #[arg(long, default_value_t = 1_000_000)]
     max_nodes: usize,
     /// Lower the number of retained changes (maximum 100000)

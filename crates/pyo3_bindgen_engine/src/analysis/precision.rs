@@ -324,9 +324,13 @@ impl PrecisionArtifact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrecisionFailureKind {
+    /// The underlying binding generation operation failed.
     Generation,
+    /// The precision policy has invalid feature-dependent configuration.
     InvalidPolicy,
+    /// No emitted canonical source symbols matched the selected filters.
     EmptySelection,
+    /// The selected positions exceeded the configured precision maximum.
     LimitExceeded,
 }
 

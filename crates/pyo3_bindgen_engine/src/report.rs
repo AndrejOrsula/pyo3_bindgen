@@ -40,6 +40,7 @@ const fn report_complete_default() -> bool {
 /// [`GenerationReport`], including `operation_id` when that optional field is omitted; see the
 /// [report producer contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/docs/PRODUCER_SUPPORT.md#reportprovenance-consumers).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
 pub struct GenerationReportDocument {
     /// Typed report fields flattened into the document's root object.
     #[serde(flatten)]
@@ -86,6 +87,7 @@ impl GenerationReportDocument {
 
 /// Metadata about the generator build recorded in a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GeneratorMetadata {
     /// Generator package name.
     pub name: String,
@@ -97,6 +99,7 @@ pub struct GeneratorMetadata {
 
 /// Runtime interpreter metadata captured during live generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PythonMetadata {
     /// Interpreter implementation, such as `CPython`.
     pub implementation: String,
@@ -108,6 +111,7 @@ pub struct PythonMetadata {
 
 /// Provenance and emitted-item summary for one discovered module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModuleReport {
     /// Dotted module name.
     pub name: String,
@@ -126,6 +130,7 @@ pub struct ModuleReport {
 
 /// Details about an enum mirror emitted into a generated Rust artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnumReport {
     /// Python enum name.
     pub name: String,
@@ -139,6 +144,7 @@ pub struct EnumReport {
 
 /// One canonical Python enum value and its generated Rust identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnumVariantReport {
     /// Python member name.
     pub python_name: String,
@@ -150,6 +156,7 @@ pub struct EnumVariantReport {
 
 /// One Python enum alias and the canonical member it targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnumAliasReport {
     /// Python alias name.
     pub python_name: String,
@@ -165,6 +172,7 @@ pub struct EnumAliasReport {
 
 /// Counts of emitted items in one module after configuration and filtering.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GeneratedCounts {
     /// Imports emitted in the module.
     pub imports: usize,
@@ -184,6 +192,7 @@ pub struct GeneratedCounts {
 
 /// A diagnostic associated with generation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GenerationDiagnostic {
     /// Diagnostic classification.
     pub severity: DiagnosticSeverity,
@@ -198,6 +207,7 @@ pub struct GenerationDiagnostic {
 /// Classification of a generation diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DiagnosticSeverity {
     /// Non-failing information.
     Info,
@@ -509,6 +519,7 @@ impl From<DomainDiagnostic> for GenerationDiagnostic {
 
 /// Metadata for an artifact delivered by generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OutputMetadata {
     /// Artifact category, for example generated Rust source.
     pub kind: String,
@@ -599,6 +610,7 @@ impl GenerationReport {
         }
     }
 
+    /// Returns the number of diagnostics whose severity is `Warning`.
     #[must_use]
     pub fn warning_count(&self) -> usize {
         self.diagnostics
@@ -607,6 +619,7 @@ impl GenerationReport {
             .count()
     }
 
+    /// Returns the number of diagnostics whose severity is `Error`.
     #[must_use]
     pub fn error_count(&self) -> usize {
         self.diagnostics
@@ -615,22 +628,39 @@ impl GenerationReport {
             .count()
     }
 
+    /// Adds an error diagnostic with the supplied code, optional path, and message.
     pub fn push_error(
         &mut self,
         code: impl Into<String>,
         path: Option<String>,
         message: impl Into<String>,
     ) {
-        self.diagnostics.push(GenerationDiagnostic {
-            severity: DiagnosticSeverity::Error,
-            code: code.into(),
+        self.diagnostics.push(GenerationDiagnostic::new(
+            DiagnosticSeverity::Error,
+            code,
             path,
-            message: message.into(),
-        });
+            message,
+        ));
     }
 }
 
 impl GenerationDiagnostic {
+    /// Creates a diagnostic from its severity, stable code, optional path and message.
+    #[must_use]
+    pub fn new(
+        severity: DiagnosticSeverity,
+        code: impl Into<String>,
+        path: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity,
+            code: code.into(),
+            path,
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn typed_code(&self) -> DiagnosticCode {
         DiagnosticCode::from(self.code.clone())
     }
@@ -835,6 +865,9 @@ pub(crate) fn python_metadata(py: pyo3::Python<'_>) -> Option<PythonMetadata> {
 }
 
 #[cfg(test)]
+mod schema_parity_report;
+
+#[cfg(test)]
 mod tests {
     use super::{
         DiagnosticCode, DiscoveryOutcome, DiscoverySubject, GenerationDiagnostic, GenerationReport,
@@ -842,6 +875,18 @@ mod tests {
         stable_hash_display,
     };
     use serde_json::json;
+
+    #[test]
+    fn push_error_records_one_error_diagnostic() {
+        let mut report = GenerationReport::empty();
+        report.push_error("invalid_arguments", Some("pkg.f".to_owned()), "bad call");
+
+        assert_eq!(report.error_count(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.code, "invalid_arguments");
+        assert_eq!(diagnostic.path.as_deref(), Some("pkg.f"));
+        assert_eq!(diagnostic.message, "bad call");
+    }
 
     #[test]
     fn typed_diagnostic_codes_preserve_stable_and_unknown_strings() {

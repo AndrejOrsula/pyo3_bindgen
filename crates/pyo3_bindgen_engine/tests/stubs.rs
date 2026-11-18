@@ -20,7 +20,7 @@ fn fixture_root() -> PathBuf {
 }
 
 fn profile(major: u8, minor: u8, platform: &str) -> StubTargetProfile {
-    StubTargetProfile::new(major, minor, platform).unwrap()
+    StubTargetProfile::try_new(major, minor, platform).unwrap()
 }
 
 fn options(module: &str) -> StubOptions {

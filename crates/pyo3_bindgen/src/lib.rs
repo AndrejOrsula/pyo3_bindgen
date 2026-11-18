@@ -137,6 +137,8 @@
 //! pyo3_bindgen -m os sys numpy -o bindings.rs
 //! ```
 
+// Google Rust Style Guide: every public API item has a doc comment.
+#![warn(missing_docs)]
 #![warn(clippy::panic, clippy::unreachable)]
 
 // Public re-export of PyO3 for convenience

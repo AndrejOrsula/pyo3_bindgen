@@ -2,25 +2,36 @@
 use crate::resource;
 use std::{convert, io};
 
+/// Represents failures from Python binding generation and its supporting operations.
 #[must_use]
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum PyBindgenError {
+    /// An operating-system or filesystem operation failed.
     #[error(transparent)]
     IoError(#[from] io::Error),
+    /// A Python operation raised an exception.
     #[error(transparent)]
     PyError(#[from] pyo3::PyErr),
+    /// A Python object could not be cast to the expected Rust wrapper type.
     #[error("Failed to cast Python object")]
     PyDowncastError,
+    /// Rust syntax could not be parsed or constructed.
     #[error(transparent)]
     SynError(#[from] syn::Error),
+    /// Python source parsing failed with the supplied diagnostic.
     #[error("Failed to parse Python code: {0}")]
     ParseError(String),
+    /// Binding generation failed with the supplied diagnostic.
     #[error("Failed to generate Rust code: {0}")]
     CodegenError(String),
+    /// A configured resource limit was exceeded during generation.
     #[error(transparent)]
     ResourceLimitExceeded(#[from] resource::ResourceLimitExceeded),
+    /// A required resource measurement could not be obtained.
     #[error(transparent)]
     ResourceMeasurementUnavailable(#[from] resource::ResourceMeasurementUnavailable),
+    /// An operation returned an uninhabited error value.
     #[error(transparent)]
     Infallible(#[from] convert::Infallible),
 }

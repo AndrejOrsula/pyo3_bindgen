@@ -12,7 +12,7 @@ use std::{env, fs};
 mod bounded_consumer;
 
 fn options(root: &bounded_consumer::OwnedTempDir) -> StubOptions {
-    StubOptions::new(StubTargetProfile::new(3, 10, "linux").unwrap())
+    StubOptions::new(StubTargetProfile::try_new(3, 10, "linux").unwrap())
         .with_source_root(root.path())
         .with_module_name("stub_new_semantics")
 }

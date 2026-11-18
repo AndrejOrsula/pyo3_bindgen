@@ -122,8 +122,11 @@ impl AnalysisByteLimitExceeded {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnalysisOutputFailureKind {
+    /// The binding generation step failed before analysis output was produced.
     Generation,
+    /// The precision operation failed while validating policy or assessing output.
     Precision,
+    /// The serialized analysis output exceeded its configured byte limit.
     ByteLimit,
 }
 

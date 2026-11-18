@@ -194,24 +194,17 @@ fn facade_reexports_preserve_public_type_identities() {
         pyo3_bindgen::enum_variant_ident("café"),
         Some("Café".to_owned())
     );
-    assert_eq!(
-        pyo3_bindgen::plan_enum_variants(&[
-            "AL_PHA".to_owned(),
-            "al_pha".to_owned(),
-            "!!!".to_owned(),
-            "self".to_owned(),
-        ]),
-        vec![
-            pyo3_bindgen::EnumVariantPlan {
-                python_name: "AL_PHA".to_owned(),
-                rust_name: "AlPha".to_owned(),
-            },
-            pyo3_bindgen::EnumVariantPlan {
-                python_name: "self".to_owned(),
-                rust_name: "VSelf".to_owned(),
-            },
-        ]
-    );
+    let plans = pyo3_bindgen::plan_enum_variants(&[
+        "AL_PHA".to_owned(),
+        "al_pha".to_owned(),
+        "!!!".to_owned(),
+        "self".to_owned(),
+    ]);
+    let names: Vec<(&str, &str)> = plans
+        .iter()
+        .map(|plan| (plan.python_name.as_str(), plan.rust_name.as_str()))
+        .collect();
+    assert_eq!(names, [("AL_PHA", "AlPha"), ("self", "VSelf")]);
 
     let source = accepts_facade_source(pyo3_bindgen::SchemaIr { modules: vec![] })
         .expect("SchemaIr should implement the facade BindingSource identity");

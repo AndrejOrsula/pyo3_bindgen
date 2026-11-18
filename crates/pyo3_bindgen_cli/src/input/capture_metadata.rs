@@ -115,11 +115,8 @@ impl CaptureMetadata {
     }
 
     fn diagnostics(&self) -> Vec<GenerationDiagnostic> {
-        let diagnostic = |severity, code: &str, message: String| GenerationDiagnostic {
-            severity,
-            code: code.to_owned(),
-            path: Some(PATH.to_owned()),
-            message,
+        let diagnostic = |severity, code: &str, message: String| {
+            GenerationDiagnostic::new(severity, code, Some(PATH.to_owned()), message)
         };
         let warning = |code, message| diagnostic(DiagnosticSeverity::Warning, code, message);
         match self {

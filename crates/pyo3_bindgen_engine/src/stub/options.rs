@@ -15,7 +15,7 @@ impl StubTargetProfile {
     /// # Errors
     ///
     /// Returns an error if the version or platform value is invalid.
-    pub fn new(
+    pub fn try_new(
         python_major: u8,
         python_minor: u8,
         platform: impl Into<String>,

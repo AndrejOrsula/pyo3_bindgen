@@ -16,7 +16,7 @@ fn opaque_ancestors_stop_lookup_before_older_callable_declarations() {
         "from typing import overload\nclass Root:\n    @staticmethod\n    def choose() -> int: ...\n    @overload\n    @staticmethod\n    def make(value: int) -> int: ...\n    @overload\n    @staticmethod\n    def make(value: str) -> str: ...\nclass Barrier(Root):\n    if dynamic_guard:\n        ...\nclass Child(Barrier): ...\nclass Direct(Root): ...\n",
     )
     .expect("write fixture");
-    let profile = StubTargetProfile::new(3, 12, "linux").expect("valid profile");
+    let profile = StubTargetProfile::try_new(3, 12, "linux").expect("valid profile");
     let output = produce_stubs(
         StubOptions::new(profile)
             .with_source_root(temp.path())
@@ -75,7 +75,7 @@ fn c3_resource_exhaustion_remains_a_limit_even_when_partial_output_is_allowed() 
         writeln!(source, "class C{index}(C{}): ...", index - 1).expect("append class");
     }
     fs::write(temp.path().join("chain.pyi"), source).expect("write fixture");
-    let profile = StubTargetProfile::new(3, 12, "linux").expect("valid profile");
+    let profile = StubTargetProfile::try_new(3, 12, "linux").expect("valid profile");
     let result = produce_stubs(
         StubOptions::new(profile)
             .with_source_root(temp.path())

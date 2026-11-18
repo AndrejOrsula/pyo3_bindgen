@@ -123,9 +123,13 @@ impl Manifest {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Impact {
+    /// Records no compatibility impact on this caller surface and serializes as "none".
     None,
+    /// Records a compatible change on this surface (serialized as "compatible").
     Compatible,
+    /// Records a change requiring review on this surface (serialized as "review").
     Review,
+    /// Records a breaking impact on this caller surface (serialized as "breaking").
     Breaking,
 }
 
@@ -197,10 +201,14 @@ impl Change {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FailurePolicy {
+    /// Rejects a comparison with a breaking impact on either surface; serializes as "breaking".
     #[default]
     Breaking,
+    /// Rejects comparisons with breaking or review impacts; serializes as "review".
     Review,
+    /// Rejects a comparison containing any recorded change and serializes as "any".
     Any,
+    /// Never rejects a comparison based on impacts and serializes as "none".
     None,
 }
 

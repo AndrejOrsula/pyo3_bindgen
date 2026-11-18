@@ -1,5 +1,7 @@
 //! Procedural macros for automatic generation of Rust FFI bindings to Python modules.
 
+// Google Rust Style Guide: every public API item has a doc comment.
+#![warn(missing_docs)]
 #![warn(clippy::panic, clippy::unreachable)]
 
 #[cfg(not(pyo3_bindgen_extension_module))]

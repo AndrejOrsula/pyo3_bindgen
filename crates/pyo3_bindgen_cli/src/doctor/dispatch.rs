@@ -19,10 +19,10 @@ pub(super) struct DoctorArgs {
     /// Write a JSON diagnostic document.
     #[arg(long)]
     pub(super) json: bool,
-    /// Require an effective generator feature; repeat for multiple requirements
+    /// Require an effective generator feature; repeat for multiple requirements.
     #[arg(long = "require-feature", value_enum)]
     pub(super) required_features: Vec<RequiredFeature>,
-    /// Start trusted Python in a separate probe and inspect its resolved runtime paths
+    /// Start trusted Python in a separate probe and inspect its resolved runtime paths.
     #[arg(long)]
     pub(super) initialize: bool,
     /// Import a trusted module in the probe; implies initialization (repeat up to 32 times)

@@ -804,7 +804,7 @@ mod tests {
             limits.max_nesting,
         )
         .unwrap();
-        let profile = StubTargetProfile::new(3, 12, "linux").unwrap();
+        let profile = StubTargetProfile::try_new(3, 12, "linux").unwrap();
         local_imports(
             parsed.root(),
             &parsed.source,

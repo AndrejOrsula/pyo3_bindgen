@@ -1,10 +1,10 @@
 //! The report root remains extensible; typed report fields and nested records have exact parity.
-mod schema_support;
-use pyo3_bindgen_engine::{
+use super::{
     DiagnosticSeverity, EnumAliasReport, EnumReport, EnumVariantReport, GeneratedCounts,
     GenerationDiagnostic, GenerationReport, GenerationReportDocument, GeneratorMetadata,
     ModuleReport, OutputMetadata, PythonMetadata,
 };
+use crate::schema_parity_support::schema as schema_support;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -90,13 +90,13 @@ fn generation_report_wire_parity() {
         serde_json::to_value(absent).unwrap(),
     ];
     schema_support::check(
-        include_str!("../../../schemas/generation_report.json"),
+        include_str!("../../../../schemas/generation_report.json"),
         &documents,
         "",
         &[("", &["operation_id", "complete"])],
     );
     let schema: Value =
-        serde_json::from_str(include_str!("../../../schemas/generation_report.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../schemas/generation_report.json")).unwrap();
     assert_eq!(
         schema["additionalProperties"], true,
         "root extensions remain allowed"

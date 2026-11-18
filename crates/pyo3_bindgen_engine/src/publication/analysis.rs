@@ -15,9 +15,13 @@ use std::{error, fmt};
 pub enum AnalysisOperationCode {
     /// An existing operation category, including path revalidation or primary output failure.
     Operation(OperationCode),
+    /// Verifying the existing analysis artifact failed.
     CheckFailed,
+    /// Writing the analysis artifact failed before it became visible.
     WriteFailed,
+    /// The analysis artifact may or may not have been published.
     PublicationUncertain,
+    /// The analysis artifact is visible but its durability could not be confirmed.
     DurabilityFailed,
 }
 
@@ -55,16 +59,19 @@ pub struct AnalysisOperationFailure {
 }
 
 impl AnalysisOperationFailure {
+    /// Creates a failure from an operation code and a human-readable message.
     pub fn new(code: AnalysisOperationCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
+    /// Returns the typed operation code of this failure.
     #[must_use]
     pub const fn code(&self) -> AnalysisOperationCode {
         self.code
     }
+    /// Returns the human-readable message describing this failure.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
@@ -103,6 +110,7 @@ pub struct AnalysisDeliveryReceipt {
 }
 
 impl AnalysisDeliveryReceipt {
+    /// Returns the destination path of the analysis artifact.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -112,10 +120,12 @@ impl AnalysisDeliveryReceipt {
     pub fn hash(&self) -> &str {
         &self.hash
     }
+    /// Returns the size of the analysis artifact in bytes.
     #[must_use]
     pub const fn bytes(&self) -> usize {
         self.bytes
     }
+    /// Returns the durability level reached by the analysis delivery.
     #[must_use]
     pub const fn durability(&self) -> &DeliveryDurability {
         &self.durability
@@ -135,15 +145,24 @@ impl AnalysisDeliveryReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnalysisDeliveryState {
+    /// No analysis delivery was requested.
     NotRequested,
+    /// The analysis artifact was requested but nothing was published.
     NotPublished {
+        /// Destination path of the analysis artifact.
         path: PathBuf,
     },
+    /// The existing analysis artifact matched the expected bytes and was left unchanged.
     Verified(AnalysisDeliveryReceipt),
+    /// The analysis artifact was written and is visible at its destination.
     Published(AnalysisDeliveryReceipt),
+    /// The analysis artifact may be visible, but publication could not be confirmed.
     PossiblyPublished {
+        /// Destination path of the analysis artifact.
         path: PathBuf,
+        /// Path of the staged file that may still hold the analysis bytes.
         staged_path: PathBuf,
+        /// Human-readable description of why publication is uncertain.
         message: String,
     },
 }
@@ -157,14 +176,17 @@ pub struct AnalysisPublicationAttempt {
 }
 
 impl AnalysisPublicationAttempt {
+    /// Returns the known delivery state of the analysis artifact.
     #[must_use]
     pub const fn delivery(&self) -> &AnalysisDeliveryState {
         &self.delivery
     }
+    /// Returns the failure retained by this attempt, if any.
     #[must_use]
     pub const fn failure(&self) -> Option<&AnalysisOperationFailure> {
         self.failure.as_ref()
     }
+    /// Splits this attempt into its delivery state and optional failure.
     #[must_use]
     pub fn into_parts(self) -> (AnalysisDeliveryState, Option<AnalysisOperationFailure>) {
         (self.delivery, self.failure)

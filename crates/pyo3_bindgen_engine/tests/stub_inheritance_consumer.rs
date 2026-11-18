@@ -59,7 +59,7 @@ fn inherited_stub_bindings_run_against_python_runtime_in_both_editions() {
     runtime_fixture(runtime.path());
 
     let output = produce_stubs(
-        StubOptions::new(StubTargetProfile::new(3, 8, "linux").unwrap())
+        StubOptions::new(StubTargetProfile::try_new(3, 8, "linux").unwrap())
             .with_source_root(stubs.path())
             .with_module_name("pkg.child"),
     )

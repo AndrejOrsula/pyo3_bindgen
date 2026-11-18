@@ -17,7 +17,7 @@ fn stub_output_returns_the_requested_target_profile() {
     fs::write(root.join("accessor_fixture.pyi"), "answer: int\n")
         .expect("stub fixture must be written");
     let profile =
-        StubTargetProfile::new(3, 12, "linux").expect("fixture target profile must be valid");
+        StubTargetProfile::try_new(3, 12, "linux").expect("fixture target profile must be valid");
     let output = produce_stubs(
         StubOptions::new(profile.clone())
             .with_source_root(&root)
