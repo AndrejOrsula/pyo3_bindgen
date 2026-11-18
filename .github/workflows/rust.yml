@@ -44,6 +44,13 @@ jobs:
         run: cargo machete --skip-target-dir . examples/playground examples/playground/compiler examples/ir_service
       - name: cargo fmt
         run: cargo fmt --all --check --verbose
+      # Same pin and options as the `cargo-fmt-style-guide` pre-commit hook.
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: nightly-2026-07-26
+          components: rustfmt
+      - name: cargo fmt (style guide options)
+        run: cargo +nightly-2026-07-26 fmt --all --check --verbose -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
 
   cargo:
     needs: rustfmt

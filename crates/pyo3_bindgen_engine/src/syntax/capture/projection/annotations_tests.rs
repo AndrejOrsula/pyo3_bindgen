@@ -1,8 +1,9 @@
 use super::*;
+use crate::Config;
 use crate::annotation::PropertyAccessor;
+use crate::planning::Path;
 use crate::schema::ModuleIr;
 use crate::syntax::{IrSchemaAnnotations, Module};
-use crate::{Config, planning::Path};
 
 #[test]
 fn missing_observations_keep_types_and_report_each_annotation_loss() {

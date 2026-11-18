@@ -1,7 +1,6 @@
 //! Capture-manifest parity; `SchemaIr` and acquisition options have their own wire suites.
 use super::*;
-use crate::schema_parity_support::config as config_fixture;
-use crate::schema_parity_support::schema as schema_support;
+use crate::schema_parity_support::{config as config_fixture, schema as schema_support};
 use serde_json::Value;
 
 fn losses() -> Vec<CaptureLoss> {

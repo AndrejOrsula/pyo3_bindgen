@@ -1685,8 +1685,8 @@ fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
         rust_workflow
             .matches("uses: ./.github/actions/setup-rust")
             .count(),
-        12,
-        "every Rust job and selected cargo matrix lane should use the shared setup action"
+        13,
+        "every Rust job, selected cargo matrix lane and the rustfmt job's pinned nightly should use the shared setup action"
     );
     assert!(
         !rust_workflow.contains("uses: dtolnay/rust-toolchain@"),

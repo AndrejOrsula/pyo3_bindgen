@@ -651,8 +651,9 @@ pub(in crate::stub) fn resolve_relative_import(
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests {
-    use super::secure;
-    use super::{StubFailure, StubRoot, checked_roots, find_module, local_imports, read_bounded};
+    use super::{
+        StubFailure, StubRoot, checked_roots, find_module, local_imports, read_bounded, secure,
+    };
     use crate::stub::syntax::ParsedStub;
     use crate::stub::{StubLimits, StubTargetProfile};
     use std::fs;

@@ -1,8 +1,7 @@
 //! Shared values and error contracts for external IR input.
 
 use pyo3_bindgen::SchemaIr;
-use std::fmt;
-use std::io;
+use std::{fmt, io};
 
 use super::{CaptureMetadata, StubMetadata};
 

@@ -32,9 +32,9 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_READ_DATA: u32 = 0x0001;
-const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103_u32 as i32;
-const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32 as i32;
-const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+const STATUS_NOT_A_DIRECTORY: i32 = 0xc000_0103_u32 as i32;
+const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xc000_00ba_u32 as i32;
+const STATUS_INVALID_PARAMETER: i32 = 0xc000_000d_u32 as i32;
 
 #[derive(Clone, Copy)]
 enum ChildKind {

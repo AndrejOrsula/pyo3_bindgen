@@ -6,8 +6,7 @@
 //! private `write` implementation leaf.
 
 use super::{RustArtifact, TextArtifact};
-use crate::PyBindgenResult;
-use crate::report;
+use crate::{PyBindgenResult, report};
 use proc_macro2::TokenStream;
 
 impl TextArtifact {

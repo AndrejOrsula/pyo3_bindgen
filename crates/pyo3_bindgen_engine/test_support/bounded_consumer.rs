@@ -2,12 +2,11 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{io, thread};
 
 /// Names the environment variable that replaces [`DEFAULT_CARGO_COMMAND_TIMEOUT`] with a whole
 /// number of seconds from 1 to [`MAX_CARGO_COMMAND_TIMEOUT_SECS`].

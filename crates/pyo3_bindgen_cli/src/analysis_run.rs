@@ -2,9 +2,9 @@
 
 use crate::args::AnalysisArgs;
 use crate::input::{self, ExternalIrSnapshot, IrInputSession};
-use crate::reports;
 use crate::{
     Args, CliOperationCode, CliOperationFailure, CliOutcome, OperationCode, OperationFailure,
+    reports,
 };
 use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions};
 use pyo3_bindgen::publication::{

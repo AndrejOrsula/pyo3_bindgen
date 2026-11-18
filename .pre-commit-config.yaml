@@ -54,6 +54,13 @@ repos:
     rev: 33ae92ed9b1a4392c8ac5fdef46887640d866e1e # 0.5.0
     hooks:
       - id: cargo-fmt
+      # The Google Rust Style Guide's import, hex-literal and macro-matcher rules need
+      # nightly-only rustfmt options; the pinned nightly formats only, never builds.
+      - id: cargo-fmt
+        name: cargo fmt (style guide options)
+        alias: cargo-fmt-style-guide
+        entry: cargo +nightly-2026-07-26 fmt
+        args: ["--all", "--", "--config", "imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true"]
       - id: cargo-clippy
         args: ["--workspace", "--all-targets", "--all-features", "--locked", "--", "--deny=warnings"]
       - id: cargo-check

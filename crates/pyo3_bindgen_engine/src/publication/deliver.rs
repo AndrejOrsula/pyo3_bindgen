@@ -9,10 +9,9 @@ use super::session::{PublicationAttempt, PublicationPolicy, ReportWriteAttempt};
 use super::writers::write_report_artifact;
 use crate::artifact::{ArtifactDurability, ArtifactUpdate, ArtifactWriteFailure, TextArtifact};
 use crate::report::GenerationReport;
-use std::fmt;
 use std::fs::File;
-use std::io;
 use std::path::Path;
+use std::{fmt, io};
 
 /// Input-file open failure that distinguishes transport errors from identity races.
 #[doc(hidden)]
