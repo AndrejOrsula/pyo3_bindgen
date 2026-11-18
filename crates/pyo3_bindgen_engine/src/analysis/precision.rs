@@ -228,6 +228,7 @@ pub struct PrecisionAssessment {
 
 impl PrecisionAssessment {
     /// The validated policy used by this operation.
+    #[must_use = "the policy states which positions this assessment checked"]
     pub fn policy(&self) -> &PrecisionPolicy {
         &self.policy
     }
