@@ -165,14 +165,17 @@ impl PrecisionPolicy {
     }
 
     /// Inclusive maximum; zero requires no positions with selected reasons.
+    #[must_use]
     pub const fn maximum(&self) -> usize {
         self.maximum
     }
     /// Selected reasons, sorted by stable code and deduplicated.
+    #[must_use]
     pub fn reasons(&self) -> &[Reason] {
         &self.reasons
     }
     /// Sorted explicit patterns; empty means the implicit unfiltered scope.
+    #[must_use]
     pub fn symbols(&self) -> &[String] {
         &self.symbols
     }
@@ -207,6 +210,7 @@ impl PrecisionConfigError {
         }
     }
     /// Stable machine-readable configuration failure code.
+    #[must_use]
     pub const fn code(&self) -> &'static str {
         "invalid_precision_policy"
     }
@@ -228,19 +232,23 @@ impl PrecisionAssessment {
         &self.policy
     }
     /// Canonical positions in the explanation scope.
+    #[must_use]
     pub const fn positions(&self) -> usize {
         self.positions
     }
     /// Positions bearing any actual fallback, independent of selected reasons.
+    #[must_use]
     pub const fn fallback_positions(&self) -> usize {
         self.fallback_positions
     }
     /// Positions with distinguishable intentional Any in an emitted direction.
     /// This category may overlap fallback positions containing other components.
+    #[must_use]
     pub const fn explicit_any_positions(&self) -> usize {
         self.explicit_any_positions
     }
     /// Positions bearing at least one policy-selected reason in an emitted direction.
+    #[must_use]
     pub const fn matching_positions(&self) -> usize {
         self.matching_positions
     }
@@ -296,14 +304,17 @@ impl PrecisionArtifact {
         }
     }
     /// Canonical Rust, ordinary report, and scoped explanations.
+    #[must_use]
     pub const fn analyzed(&self) -> &AnalyzedArtifact {
         &self.analyzed
     }
     /// Canonical counts and the policy that was satisfied.
+    #[must_use]
     pub const fn assessment(&self) -> &PrecisionAssessment {
         &self.assessment
     }
     /// Take ownership without rerunning generation or precision assessment.
+    #[must_use]
     pub fn into_parts(self) -> (AnalyzedArtifact, PrecisionAssessment) {
         (self.analyzed, self.assessment)
     }
@@ -321,6 +332,7 @@ pub enum PrecisionFailureKind {
 
 impl PrecisionFailureKind {
     /// Stable machine-readable failure code.
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::Generation => "generation_failed",

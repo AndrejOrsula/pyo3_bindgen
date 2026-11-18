@@ -31,6 +31,8 @@ use pyo3::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
+#[cfg(test)]
+use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::{error, fmt};
 
@@ -184,16 +186,19 @@ pub struct BuildUpdate {
 
 impl BuildUpdate {
     /// Whether this build replaced the destination or retained equal bytes.
+    #[must_use]
     pub const fn update(&self) -> crate::ArtifactUpdate {
         self.update
     }
 
     /// The ordinary version-1 generation report for the delivered bytes.
+    #[must_use]
     pub const fn report(&self) -> &GenerationReport {
         &self.report
     }
 
     /// Take ownership of the ordinary generation report.
+    #[must_use]
     pub fn into_report(self) -> GenerationReport {
         self.report
     }
@@ -274,6 +279,52 @@ mod inventory_tests;
 mod live_baseline_tests;
 
 #[cfg(test)]
+/// Guard that calls `__exit__` on a Python context manager when dropped or exited explicitly.
+struct ContextExitGuard<'py> {
+    py: Python<'py>,
+    context: Option<Bound<'py, PyAny>>,
+}
+
+#[cfg(test)]
+impl<'py> ContextExitGuard<'py> {
+    fn enter(py: Python<'py>, context: Bound<'py, PyAny>) -> PyResult<(Self, Bound<'py, PyAny>)> {
+        let entered = context.call_method0("__enter__")?;
+        Ok((
+            Self {
+                py,
+                context: Some(context),
+            },
+            entered,
+        ))
+    }
+
+    fn exit(mut self) -> PyResult<()> {
+        if let Some(context) = self.context.take() {
+            context.call_method1("__exit__", (self.py.None(), self.py.None(), self.py.None()))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ContextExitGuard<'_> {
+    fn drop(&mut self) {
+        let Some(context) = self.context.take() else {
+            return;
+        };
+        let none = || self.py.None();
+        if let Err(error) = context.call_method1("__exit__", (none(), none(), none())) {
+            // Reached only on unwind, when the explicit `exit` did not run: report the
+            // cleanup failure beside the panic without panicking again.
+            let _ = writeln!(
+                io::stderr(),
+                "fixture context cleanup failed during unwind: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "codegen/capture_tests.rs"]
 mod capture_tests;
 
@@ -301,9 +352,8 @@ mod tests {
     use crate::{live_operation, normalized};
     use std::ffi::CString;
     use std::fmt::Write as _;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::process::Command;
-    use std::{env, io, panic};
+    use std::{env, io};
     use tracing::subscriber;
 
     fn annotation_fixture_config() -> Config {
@@ -418,43 +468,41 @@ mod tests {
                     pyo3::ffi::c_str!("annotation_recovery_setup"),
                 )?;
                 let context = fixture.getattr("package")?.call0()?;
-                let package = context.call_method0("__enter__")?.cast_into::<PyModule>().map_err(PyErr::from)?;
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    let earlier = Codegen::new(config.clone()).module_name("annotation_recovery.shadowed").unwrap();
-                    fixture.getattr("replace_unrecovered_definition").unwrap().call0().unwrap();
-                    let earlier = earlier.module(&package).unwrap();
-                    assert_eq!(earlier.annotation_facts.class_field("annotation_recovery.shadowed.Other.field").annotation, text_annotation("int"), "an unrecovered member must not overwrite an earlier registered module's observations");
-                    let codegen = Codegen::new(config).module(&package).unwrap();
-                    let recovered = codegen.annotation_facts.callable("annotation_recovery.shadowed.method", CallableKind::Method);
-                    assert_eq!(recovered.source_member, "annotation_recovery.shadowed.Widget.method");
-                    assert_eq!(recovered.parameters[1].annotation, text_annotation("int"));
-                    let recovered_field = codegen.annotation_facts.class_field("annotation_recovery.shadowed.value");
-                    assert_eq!(recovered_field.source_member, "annotation_recovery.shadowed.Widget.value");
-                    assert_eq!(recovered_field.annotation, text_annotation("int"));
-                    assert_eq!(codegen.annotation_facts.type_declaration("annotation_recovery.shadowed").source_member, "annotation_recovery.shadowed.Widget");
-                    let recovered_function = codegen.annotation_facts.callable("annotation_recovery.func", CallableKind::Function);
-                    assert_eq!(recovered_function.source_member, "annotation_recovery.func.original");
-                    for (target, original) in [("protocol", "Protocol"), ("enumeration", "Mode")] {
-                        let declaration = codegen.annotation_facts.get_type_declaration(&format!("annotation_recovery.{target}")).expect("recovered type declaration must follow its bound name");
-                        assert_eq!(declaration.source_member, format!("annotation_recovery.{target}.{original}"));
-                    }
-                    assert!(!format!("{:?}", codegen.annotation_facts).contains("annotation_recovery.broken.observed"));
-                    let emitted = codegen.clone().generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None).unwrap();
-                    decision_tests::assert_emitted_positions(&emitted);
-                    let analyzed = codegen.clone().generate_artifact_with_analysis().unwrap();
-                    let protocol = analyzed.analysis().positions().iter().find(|position| position.identity().symbol() == "annotation_recovery.protocol.Protocol" && position.identity().kind() == &PositionKind::TypeAlias).expect("recovered protocol must retain its canonical source identity");
-                    assert_eq!(protocol.mappings()[0].bound_symbol(), "annotation_recovery.protocol");
-                    assert_eq!(protocol.mappings()[0].components()[0].owned_reasons(), &[Reason::NonRuntimeProtocol]);
+                let (guard, entered) = ContextExitGuard::enter(py, context)?;
+                let package = entered.cast_into::<PyModule>().map_err(PyErr::from)?;
+                let earlier = Codegen::new(config.clone()).module_name("annotation_recovery.shadowed").unwrap();
+                fixture.getattr("replace_unrecovered_definition").unwrap().call0().unwrap();
+                let earlier = earlier.module(&package).unwrap();
+                assert_eq!(earlier.annotation_facts.class_field("annotation_recovery.shadowed.Other.field").annotation, text_annotation("int"), "an unrecovered member must not overwrite an earlier registered module's observations");
+                let codegen = Codegen::new(config).module(&package).unwrap();
+                let recovered = codegen.annotation_facts.callable("annotation_recovery.shadowed.method", CallableKind::Method);
+                assert_eq!(recovered.source_member, "annotation_recovery.shadowed.Widget.method");
+                assert_eq!(recovered.parameters[1].annotation, text_annotation("int"));
+                let recovered_field = codegen.annotation_facts.class_field("annotation_recovery.shadowed.value");
+                assert_eq!(recovered_field.source_member, "annotation_recovery.shadowed.Widget.value");
+                assert_eq!(recovered_field.annotation, text_annotation("int"));
+                assert_eq!(codegen.annotation_facts.type_declaration("annotation_recovery.shadowed").source_member, "annotation_recovery.shadowed.Widget");
+                let recovered_function = codegen.annotation_facts.callable("annotation_recovery.func", CallableKind::Function);
+                assert_eq!(recovered_function.source_member, "annotation_recovery.func.original");
+                for (target, original) in [("protocol", "Protocol"), ("enumeration", "Mode")] {
+                    let declaration = codegen.annotation_facts.get_type_declaration(&format!("annotation_recovery.{target}")).expect("recovered type declaration must follow its bound name");
+                    assert_eq!(declaration.source_member, format!("annotation_recovery.{target}.{original}"));
+                }
+                assert!(!format!("{:?}", codegen.annotation_facts).contains("annotation_recovery.broken.observed"));
+                let emitted = codegen.clone().generate_with_report_unemitted(EmissionPolicy::new(TokenStreamMetadata::Omitted), None).unwrap();
+                decision_tests::assert_emitted_positions(&emitted);
+                let analyzed = codegen.clone().generate_artifact_with_analysis().unwrap();
+                let protocol = analyzed.analysis().positions().iter().find(|position| position.identity().symbol() == "annotation_recovery.protocol.Protocol" && position.identity().kind() == &PositionKind::TypeAlias).expect("recovered protocol must retain its canonical source identity");
+                assert_eq!(protocol.mappings()[0].bound_symbol(), "annotation_recovery.protocol");
+                assert_eq!(protocol.mappings()[0].components()[0].owned_reasons(), &[Reason::NonRuntimeProtocol]);
 
-                    fixture.getattr("replace_definition").unwrap().call0().unwrap();
-                    let codegen = codegen.module_name("annotation_recovery.shadowed").unwrap();
-                    assert_eq!(codegen.annotation_facts.class_field("annotation_recovery.shadowed.value").annotation, text_annotation("int"));
-                    assert_eq!(codegen.annotation_facts.class_field("annotation_recovery.shadowed.Widget.value").annotation, text_annotation("str"));
-                    assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.method", CallableKind::Method).parameters[1].annotation, text_annotation("int"));
-                    assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.Widget.method", CallableKind::Method).parameters[1].annotation, text_annotation("str"));
-                }));
-                context.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-                if let Err(panic) = result { panic::resume_unwind(panic); }
+                fixture.getattr("replace_definition").unwrap().call0().unwrap();
+                let codegen = codegen.module_name("annotation_recovery.shadowed").unwrap();
+                assert_eq!(codegen.annotation_facts.class_field("annotation_recovery.shadowed.value").annotation, text_annotation("int"));
+                assert_eq!(codegen.annotation_facts.class_field("annotation_recovery.shadowed.Widget.value").annotation, text_annotation("str"));
+                assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.method", CallableKind::Method).parameters[1].annotation, text_annotation("int"));
+                assert_eq!(codegen.annotation_facts.callable("annotation_recovery.shadowed.Widget.method", CallableKind::Method).parameters[1].annotation, text_annotation("str"));
+                guard.exit()?;
                 Ok(())
             })
         }).unwrap();

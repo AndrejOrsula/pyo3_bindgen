@@ -82,7 +82,6 @@ float_cmp = "allow"
 fn_params_excessive_bools = "allow"
 many_single_char_names = "allow"
 module_name_repetitions = "allow"
-must_use_candidate = "allow"
 needless_pass_by_value = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
@@ -107,6 +106,11 @@ useless_let_if_seq = "warn"
 # functions, constants and ambiguous names are reached through their module, so
 # no path spells out a crate root deeper than `module::item`.
 absolute_paths = "warn"
+
+# Google Rust Style Guide: every unsafe block states why it is sound.
+undocumented_unsafe_blocks = "warn"
+# Google Rust Style Guide: a pure function is `#[must_use]`; ignoring its result is a bug.
+must_use_candidate = "warn"
 
 # Unfinished implementation markers never ship, and `unwrap` does not either:
 # impossible states are restructured away, returned as errors, or stated as

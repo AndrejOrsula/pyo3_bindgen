@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use std::{env, fs, panic, thread};
+use std::{env, fs, thread};
 
 #[path = "../test_support/python_fixture.rs"]
 mod python_fixture;
@@ -296,13 +296,14 @@ fn fixture_worker_is_joined_before_assertion_unwind_returns() {
     let _fixture = python_fixture::isolate();
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
-    let result = panic::catch_unwind(move || {
+    let result = thread::spawn(move || {
         let _worker = python_fixture::Worker::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             worker_finished.store(true, Ordering::Release);
         });
         panic!("injected parent assertion failure");
-    });
+    })
+    .join();
     assert!(result.is_err());
     assert!(finished.load(Ordering::Acquire));
 }

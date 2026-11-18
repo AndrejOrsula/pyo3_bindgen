@@ -14,7 +14,7 @@ mod bounded_consumer;
 use bounded_consumer::{OwnedTempDir, cargo_command_timeout};
 use pyo3::types::PyModule;
 use std::ffi::CString;
-use std::{env, fs, panic};
+use std::{env, fs, thread};
 
 /// A `ModuleIr` with every collection empty; individual tests fill in what they need.
 fn empty_module(name: &str, is_package: bool) -> ModuleIr {
@@ -1764,17 +1764,19 @@ fn malformed_root_module_paths_are_rejected_without_panicking() {
         "pkg::child",
         "pkg\0child",
     ] {
-        let outcome = panic::catch_unwind(|| {
+        let outcome = thread::spawn(move || {
             Codegen::new(Config::default())
                 .modules_from_ir(SchemaIr {
                     modules: vec![empty_module(malformed, false)],
                 })
                 .and_then(Codegen::generate)
-        });
+                .map(|_| ())
+        })
+        .join();
 
         match outcome {
             Ok(Err(_)) => {}
-            Ok(Ok(_)) => failures.push(format!("{malformed:?}: accepted")),
+            Ok(Ok(())) => failures.push(format!("{malformed:?}: accepted")),
             Err(_) => failures.push(format!("{malformed:?}: panicked")),
         }
     }

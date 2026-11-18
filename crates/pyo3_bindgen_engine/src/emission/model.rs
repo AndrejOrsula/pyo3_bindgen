@@ -146,11 +146,11 @@ impl EmittedBindings {
 /// filesystem paths.  `Config` is copied at the phase boundary so a candidate cannot observe
 /// later `Codegen` mutation.
 #[must_use = "emission policy configuration must be passed to emission"]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct EmissionPolicy {
     generation_options: crate::GenerationOptions,
-    enum_values: Option<Arc<BTreeMap<String, EnumValueEntry>>>,
-    enum_value_observations: Option<Arc<BTreeMap<String, LiveEnumValuesResult>>>,
+    enum_values: Option<BTreeMap<String, EnumValueEntry>>,
+    enum_value_observations: Option<BTreeMap<String, LiveEnumValuesResult>>,
     token_stream_metadata: bool,
     python_metadata: Option<PythonMetadata>,
     operation_id: Option<String>,
@@ -158,7 +158,7 @@ pub(crate) struct EmissionPolicy {
     precision: Option<Arc<PrecisionPolicy>>,
     analysis_max_bytes: Option<usize>,
     selection: Option<Arc<Request>>,
-    semantic_producer: Option<Arc<ProducerAssessment>>,
+    semantic_producer: Option<ProducerAssessment>,
 }
 
 pub(crate) enum TokenStreamMetadata {
@@ -189,13 +189,13 @@ impl EmissionPolicy {
     }
 
     pub(crate) fn with_semantic_producer(mut self, producer: ProducerAssessment) -> Self {
-        self.semantic_producer = Some(Arc::new(producer));
+        self.semantic_producer = Some(producer);
         self
     }
 
     #[must_use = "the semantic producer assessment controls semantic report projection"]
     pub(crate) fn semantic_producer(&self) -> Option<&ProducerAssessment> {
-        self.semantic_producer.as_deref()
+        self.semantic_producer.as_ref()
     }
 
     pub(crate) fn with_generation_options(mut self, options: crate::GenerationOptions) -> Self {
@@ -224,21 +224,21 @@ impl EmissionPolicy {
         entries: BTreeMap<String, EnumValueEntry>,
         observations: BTreeMap<String, LiveEnumValuesResult>,
     ) -> Self {
-        self.enum_values = Some(Arc::new(entries));
-        self.enum_value_observations = Some(Arc::new(observations));
+        self.enum_values = Some(entries);
+        self.enum_value_observations = Some(observations);
         self
     }
 
     #[must_use = "enum values carry source facts needed for emitted enum members"]
     pub(crate) fn enum_values(&self) -> Option<&BTreeMap<String, EnumValueEntry>> {
-        self.enum_values.as_deref()
+        self.enum_values.as_ref()
     }
 
     #[must_use = "enum observations carry live values needed for emitted enum members"]
     pub(crate) fn enum_value_observations(
         &self,
     ) -> Option<&BTreeMap<String, LiveEnumValuesResult>> {
-        self.enum_value_observations.as_deref()
+        self.enum_value_observations.as_ref()
     }
 
     pub(crate) const fn with_analysis(mut self) -> Self {

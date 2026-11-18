@@ -78,11 +78,11 @@ mod tests {
         );
         let non_identifiers = ["foo-bar", "foo.bar", "foo bar", "a+b"];
 
-        for value in keywords
+        let identifier_cases = keywords
             .split_whitespace()
             .chain(identifiers.split_whitespace())
-            .chain(non_identifiers)
-        {
+            .chain(non_identifiers);
+        for value in identifier_cases {
             assert_eq!(
                 Ident::from_py(value).as_rs(),
                 reference(value),

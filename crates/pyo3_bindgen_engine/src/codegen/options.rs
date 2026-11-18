@@ -37,6 +37,7 @@ impl GenerationOptions {
     }
 
     /// Whether generation adds the optional call-builder surface.
+    #[must_use]
     pub const fn call_builders(&self) -> bool {
         self.call_builders
     }
@@ -52,6 +53,7 @@ impl GenerationOptions {
     }
 
     /// Whether explicit Python `None` annotations lower to Rust unit.
+    #[must_use]
     pub const fn explicit_none(&self) -> bool {
         self.explicit_none
     }
@@ -66,6 +68,7 @@ impl GenerationOptions {
     }
 
     /// Whether supported, statically annotated `NumPy` arrays use typed handles.
+    #[must_use]
     pub const fn typed_numpy(&self) -> bool {
         self.typed_numpy
     }
@@ -77,6 +80,7 @@ impl GenerationOptions {
     }
 
     /// Whether bounded literal and scalar-union helpers are enabled.
+    #[must_use]
     pub const fn literal_unions(&self) -> bool {
         self.literal_unions
     }
@@ -88,6 +92,7 @@ impl GenerationOptions {
     }
 
     /// Whether retained overload signatures are emitted.
+    #[must_use]
     pub const fn overloads(&self) -> bool {
         self.overloads
     }
@@ -99,6 +104,7 @@ impl GenerationOptions {
     }
 
     /// Whether coroutine task adapters are enabled.
+    #[must_use]
     pub const fn async_adapters(&self) -> bool {
         self.async_adapters
     }
@@ -110,6 +116,7 @@ impl GenerationOptions {
     }
 
     /// Whether flag enums use checked bit-value wrappers when their metadata is supported.
+    #[must_use]
     pub const fn flag_enum_values(&self) -> bool {
         self.flag_enum_values
     }
@@ -125,6 +132,7 @@ impl GenerationOptions {
     /// Whether supported open integer and external-IR string enum values use checked wrappers.
     ///
     /// Live `StrEnum` declarations retain class identity and use the ordinary fallback.
+    #[must_use]
     pub const fn open_enum_values(&self) -> bool {
         self.open_enum_values
     }
@@ -136,6 +144,7 @@ impl GenerationOptions {
     }
 
     /// Whether imported enum aliases retain their canonical enum definition identity.
+    #[must_use]
     pub const fn enum_alias_identity(&self) -> bool {
         self.enum_alias_identity
     }
@@ -150,6 +159,7 @@ impl GenerationOptions {
     }
 
     /// Whether nested Python classes use the companion Rust namespace.
+    #[must_use]
     pub const fn nested_classes(&self) -> bool {
         self.nested_classes
     }

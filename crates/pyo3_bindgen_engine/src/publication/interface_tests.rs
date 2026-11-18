@@ -54,11 +54,10 @@ fn artifact_lock_directory_is_private_at_creation() {
         unsafe { libc::umask(0) };
         let parent = test_directory();
         let directory = parent.join("locks");
-        let creation = create_artifact_lock_directory(&directory);
-        if creation.is_err() {
+        if let Err(error) = create_artifact_lock_directory(&directory) {
             fs::remove_dir_all(&parent).unwrap();
+            panic!("creating the artifact lock directory failed: {error:?}");
         }
-        creation.unwrap();
         let mode = fs::metadata(&directory).map(|metadata| metadata.permissions().mode() & 0o777);
         fs::remove_dir_all(&parent).unwrap();
         let mode = mode.unwrap();
@@ -121,10 +120,8 @@ fn artifact_lock_directory_is_private_at_creation() {
 fn artifact_lock_directory_uses_private_per_user_root() {
     use std::os::unix::fs::PermissionsExt;
 
-    let uid = unsafe {
-        // SAFETY: `geteuid` has no preconditions.
-        libc::geteuid()
-    };
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
     let locks = |root: &Path| root.join("pyo3-bindgen").join("artifact-locks");
     let directory = test_directory();
     let runtime = directory.join("runtime");

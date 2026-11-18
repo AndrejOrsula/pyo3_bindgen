@@ -334,7 +334,7 @@ impl PyEnum {
     /// this constructor then emits the documented plain-mirror lowering.
     pub(crate) fn from_ir(cfg: &Config, ir: &EnumIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
-        let kind = ir.kind.into();
+        let kind: PyEnumKind = ir.kind.into();
 
         let items = ir
             .variants

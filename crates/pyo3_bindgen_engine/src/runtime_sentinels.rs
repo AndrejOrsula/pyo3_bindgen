@@ -169,7 +169,11 @@ impl StdlibInitGuard {
 impl Drop for StdlibInitGuard {
     fn drop(&mut self) {
         STDLIB_INIT_DEPTH.with(|depth| {
-            debug_assert_eq!(depth.get(), 1);
+            debug_assert_eq!(
+                depth.get(),
+                1,
+                "stdlib sentinel init depth must be 1 on guard drop"
+            );
             depth.set(0);
         });
     }
@@ -198,7 +202,11 @@ impl RestoreDepthGuard {
 impl Drop for RestoreDepthGuard {
     fn drop(&mut self) {
         RESTORE_DEPTH.with(|depth| {
-            debug_assert!(depth.get() > 0);
+            debug_assert!(
+                depth.get() > 0,
+                "restore depth must be positive on guard drop, got {}",
+                depth.get()
+            );
             depth.set(depth.get() - 1);
         });
         if self.outermost {
@@ -1312,8 +1320,25 @@ mod tests {
     use pyo3::exceptions::PyValueError;
     #[cfg(not(any(PyPy, GraalPy)))]
     use pyo3::types::PyList;
-    use std::panic::AssertUnwindSafe;
-    use std::{panic, slice, thread};
+    use std::sync::mpsc;
+    use std::{slice, thread};
+
+    /// Runs an observation closure on drop (for example while unwinding through `with_restored`).
+    struct UnwindObserver<F: FnOnce()>(Option<F>);
+
+    impl<F: FnOnce()> Drop for UnwindObserver<F> {
+        fn drop(&mut self) {
+            if let Some(observe) = self.0.take() {
+                observe();
+            }
+        }
+    }
+
+    #[cfg(not(any(PyPy, GraalPy)))]
+    struct UnraisableObservation {
+        event_count: usize,
+        detail: Option<(bool, String, String)>,
+    }
 
     #[cfg(not(any(PyPy, GraalPy)))]
     fn unstable_finalizer_globals<'py>(
@@ -1684,38 +1709,57 @@ class ResultBomb:
     #[test]
     fn restoration_is_unwind_safe() {
         Python::initialize();
-        Python::attach(|py| {
-            io_utils::with_suppressed_python_output(py, false, false, || {
-                prime(py)?;
-                let inspect = py.import(pyo3::intern!(py, "inspect"))?;
-                let _restore = TestAttributeRestore::new(py, &inspect, "signature")?;
-                let added_name = "__pyo3_bindgen_added_during_unwind";
-                let _added_restore = TestAttributeRestore::new(py, &inspect, added_name)?;
-                if inspect.hasattr(added_name)? {
-                    inspect.delattr(added_name)?;
-                }
-                let poison = py.eval(pyo3::ffi::c_str!("lambda value: value"), None, None)?;
-                inspect.setattr(pyo3::intern!(py, "signature"), &poison)?;
+        let (tx, rx) = mpsc::channel();
+        let unwind = thread::spawn(move || {
+            Python::attach(|py| {
+                io_utils::with_suppressed_python_output(py, false, false, || {
+                    prime(py)?;
+                    let inspect = py.import(pyo3::intern!(py, "inspect"))?;
+                    let _restore = TestAttributeRestore::new(py, &inspect, "signature")?;
+                    let added_name = "__pyo3_bindgen_added_during_unwind";
+                    let _added_restore = TestAttributeRestore::new(py, &inspect, added_name)?;
+                    if inspect.hasattr(added_name)? {
+                        inspect.delattr(added_name)?;
+                    }
+                    let poison = py.eval(pyo3::ffi::c_str!("lambda value: value"), None, None)?;
+                    inspect.setattr(pyo3::intern!(py, "signature"), &poison)?;
 
-                let unwind = panic::catch_unwind(AssertUnwindSafe(|| {
-                    let _: PyResult<()> = with_restored(py, || -> PyResult<()> {
+                    let _observer = UnwindObserver(Some(|| {
+                        let observed = (|| -> PyResult<(bool, bool)> {
+                            Ok((
+                                inspect.getattr(pyo3::intern!(py, "signature"))?.is(&poison),
+                                inspect.getattr(added_name)?.is(&poison),
+                            ))
+                        })();
+                        let _ = tx.send(observed);
+                    }));
+                    Ok(with_restored(py, || -> PyResult<()> {
                         inspect.setattr(added_name, &poison)?;
                         panic!("intentional restoration regression panic")
-                    });
-                }));
-                assert!(unwind.is_err(), "the regression operation must panic");
-                assert!(
-                    inspect.getattr(pyo3::intern!(py, "signature"))?.is(&poison),
-                    "panic cleanup did not restore the target-visible inspect.signature",
-                );
-                assert!(
-                    inspect.getattr(added_name)?.is(&poison),
-                    "panic cleanup lost an attribute added by the operation",
-                );
-                Ok(())
-            })
-            .expect("restoration is unwind safe: Python test body must succeed");
-        });
+                    })?)
+                })
+                .expect("restoration is unwind safe: Python test body must succeed");
+            });
+        })
+        .join();
+        let payload = unwind.expect_err("the regression operation must panic");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"intentional restoration regression panic"),
+            "the injected panic, not a setup failure, must unwind the operation",
+        );
+        let (signature_restored, added_preserved) = rx
+            .recv()
+            .expect("observer must record post-unwind state")
+            .expect("restoration is unwind safe: Python observation must succeed");
+        assert!(
+            signature_restored,
+            "panic cleanup did not restore the target-visible inspect.signature",
+        );
+        assert!(
+            added_preserved,
+            "panic cleanup lost an attribute added by the operation",
+        );
     }
 
     #[test]
@@ -2083,34 +2127,62 @@ builtins.__dict__[0] = None
     #[test]
     fn panic_cleanup_reports_non_stabilization_as_unraisable() {
         Python::initialize();
-        Python::attach(|py| {
-            io_utils::with_suppressed_python_output(py, false, false, || {
-                prime(py)?;
-                let inspect = py.import(pyo3::intern!(py, "inspect"))?;
-                let builtins = py.import(pyo3::intern!(py, "builtins"))?;
-                let sys = py.import(pyo3::intern!(py, "sys"))?;
-                let _inspect_restore = TestAttributeRestore::new(py, &inspect, "signature")?;
-                let _builtins_restore = TestAttributeRestore::new(py, &builtins, "property")?;
-                let _hook_restore = TestAttributeRestore::new(py, &sys, "unraisablehook")?;
+        let (tx, rx) = mpsc::channel();
+        let unwind = thread::spawn(move || {
+            Python::attach(|py| {
+                io_utils::with_suppressed_python_output(py, false, false, || {
+                    prime(py)?;
+                    let inspect = py.import(pyo3::intern!(py, "inspect"))?;
+                    let builtins = py.import(pyo3::intern!(py, "builtins"))?;
+                    let sys = py.import(pyo3::intern!(py, "sys"))?;
+                    let _inspect_restore = TestAttributeRestore::new(py, &inspect, "signature")?;
+                    let _builtins_restore = TestAttributeRestore::new(py, &builtins, "property")?;
+                    let _hook_restore = TestAttributeRestore::new(py, &sys, "unraisablehook")?;
 
-                let original_property = builtins.getattr("property")?;
-                let poison = py.eval(pyo3::ffi::c_str!("lambda value: value"), None, None)?;
-                let marker = py.eval(pyo3::ffi::c_str!("object()"), None, None)?;
-                inspect.setattr("signature", &poison)?;
-                let globals = unstable_finalizer_globals(py, &inspect, &builtins, &marker)?;
+                    let original_property = builtins.getattr("property")?;
+                    let poison = py.eval(pyo3::ffi::c_str!("lambda value: value"), None, None)?;
+                    let marker = py.eval(pyo3::ffi::c_str!("object()"), None, None)?;
+                    inspect.setattr("signature", &poison)?;
+                    let globals = unstable_finalizer_globals(py, &inspect, &builtins, &marker)?;
 
-                let events = PyList::empty(py);
-                let hook_globals = PyDict::new(py);
-                hook_globals.set_item("events", &events)?;
-                let hook = py.eval(
-                    pyo3::ffi::c_str!("lambda args: events.append(args.exc_value)"),
-                    Some(&hook_globals),
-                    None,
-                )?;
-                sys.setattr("unraisablehook", hook)?;
+                    let events = PyList::empty(py);
+                    let hook_globals = PyDict::new(py);
+                    hook_globals.set_item("events", &events)?;
+                    let hook = py.eval(
+                        pyo3::ffi::c_str!("lambda args: events.append(args.exc_value)"),
+                        Some(&hook_globals),
+                        None,
+                    )?;
+                    sys.setattr("unraisablehook", hook)?;
 
-                let unwind = panic::catch_unwind(AssertUnwindSafe(|| {
-                    let _: PyResult<()> = with_restored(py, || -> PyResult<()> {
+                    let _observer = UnwindObserver(Some(|| {
+                        let observed = (|| -> PyResult<UnraisableObservation> {
+                            disarm_finalizer_chain(
+                                &globals,
+                                &inspect,
+                                &builtins,
+                                &original_property,
+                                &poison,
+                            )?;
+                            let event_count = events.len();
+                            let detail = if event_count > 0 {
+                                let cleanup_error = events.get_item(0)?;
+                                Some((
+                                    cleanup_error.is_instance_of::<PyRuntimeError>(),
+                                    cleanup_error.str()?.to_string_lossy().into_owned(),
+                                    format!("{cleanup_error:?}"),
+                                ))
+                            } else {
+                                None
+                            };
+                            Ok(UnraisableObservation {
+                                event_count,
+                                detail,
+                            })
+                        })();
+                        let _ = tx.send(observed);
+                    }));
+                    Ok(with_restored(py, || -> PyResult<()> {
                         py.run(
                             pyo3::ffi::c_str!(
                                 "builtins.property = Bomb(); builtins.__dict__[0] = None"
@@ -2119,32 +2191,35 @@ builtins.__dict__[0] = None
                             None,
                         )?;
                         panic!("intentional unstable-cleanup panic")
-                    });
-                }));
-                disarm_finalizer_chain(&globals, &inspect, &builtins, &original_property, &poison)?;
-
-                assert!(unwind.is_err(), "the regression operation must panic");
-                assert_eq!(
-                    events.len(),
-                    1,
-                    "panic cleanup must report exactly one unraisable error",
-                );
-                let cleanup_error = events.get_item(0)?;
-                assert!(
-                    cleanup_error.is_instance_of::<PyRuntimeError>(),
-                    "unexpected unraisable cleanup error: {cleanup_error:?}",
-                );
-                assert!(
-                    cleanup_error
-                        .str()?
-                        .to_string_lossy()
-                        .contains("did not stabilize"),
-                    "unexpected unraisable cleanup error: {cleanup_error:?}",
-                );
-                Ok(())
-            })
-            .expect("panic cleanup reports non stabilization as unraisable: Python test body must succeed");
-        });
+                    })?)
+                })
+                .expect("panic cleanup reports non stabilization as unraisable: Python test body must succeed");
+            });
+        })
+        .join();
+        let payload = unwind.expect_err("the regression operation must panic");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"intentional unstable-cleanup panic"),
+            "the injected panic, not a setup failure, must unwind the operation",
+        );
+        let observation = rx
+            .recv()
+            .expect("observer must record post-unwind state")
+            .expect("panic cleanup reports non stabilization as unraisable: Python observation must succeed");
+        assert_eq!(
+            observation.event_count, 1,
+            "panic cleanup must report exactly one unraisable error",
+        );
+        let (is_runtime_error, message, debug_repr) = observation.detail.expect("event_count == 1");
+        assert!(
+            is_runtime_error,
+            "unexpected unraisable cleanup error: {debug_repr}",
+        );
+        assert!(
+            message.contains("did not stabilize"),
+            "unexpected unraisable cleanup error: {debug_repr}",
+        );
     }
 
     #[test]

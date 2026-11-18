@@ -405,7 +405,8 @@ pub(crate) fn emit_candidate(
         debug_assert!(
             previous
                 .keys()
-                .all(|path| source.selection.retained.contains_key(path))
+                .all(|path| source.selection.retained.contains_key(path)),
+            "selection dependency extension must retain all previously retained paths"
         );
         meter
             .charge(source.selection.retained.len())

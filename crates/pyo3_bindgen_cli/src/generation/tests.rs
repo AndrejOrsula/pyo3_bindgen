@@ -727,8 +727,9 @@ fn replace_existing_test_file(staged: &Path, destination: &Path) {
     };
     let staged = wide_path(staged);
     let destination = wide_path(destination);
-    // SAFETY: both paths are NUL-terminated and live for the duration of the call.
     assert_ne!(
+        // SAFETY: both paths are NUL-terminated UTF-16 buffers that live for the call; the
+        // null arguments are the optional backup-file, exclude and reserved parameters.
         unsafe {
             ReplaceFileW(
                 destination.as_ptr(),

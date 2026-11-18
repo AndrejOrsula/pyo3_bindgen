@@ -159,7 +159,7 @@ impl DirectMemberParseContext<'_, '_> {
         // Make sure the origin attribute is allowed (each segment of the path)
         let is_origin_attr_allowed = (0..origin.len()).all(|i| {
             let attr_name = &origin[i];
-            let attr_module = origin[..i].into();
+            let attr_module: Path = origin[..i].into();
             cfg.is_attr_allowed(attr_name, &attr_module)
         });
         if !is_origin_attr_allowed {

@@ -513,7 +513,9 @@ impl Module {
                             let wrapper = segments.last().expect("non-empty nested path");
                             debug_assert_eq!(
                                 class_rust_ident(class).as_ref().map(ToString::to_string),
-                                Some(wrapper.clone())
+                                Some(wrapper.clone()),
+                                "nested class wrapper segment must match the class Rust identifier for {}",
+                                class.name.to_py()
                             );
                         }
                     } else {

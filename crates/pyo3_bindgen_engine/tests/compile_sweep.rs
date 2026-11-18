@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use std::{env, fs, panic};
+use std::{env, fs, thread};
 
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
@@ -323,9 +323,11 @@ fn bounded_consumer_timeout_override_accepts_only_whole_seconds_in_range() {
         "86401",
         "18446744073709551616",
     ] {
-        let payload = match panic::catch_unwind(|| {
+        let payload = match thread::spawn(move || {
             bounded_consumer::cargo_command_timeout_from(Some(OsStr::new(value)))
-        }) {
+        })
+        .join()
+        {
             Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
             Err(payload) => payload,
         };

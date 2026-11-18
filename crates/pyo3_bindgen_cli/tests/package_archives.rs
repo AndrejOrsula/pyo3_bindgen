@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, fmt, io, panic, process, thread};
+use std::{env, fmt, io, process, thread};
 
 const PACKAGES: &[&str] = &[
     "pyo3_bindgen",
@@ -172,9 +172,11 @@ fn nested_cargo_timeout_override_accepts_only_whole_seconds_in_range() {
         "86401",
         "18446744073709551616",
     ] {
-        let payload = match panic::catch_unwind(|| {
+        let payload = match thread::spawn(move || {
             nested_cargo_timeout_from(Some(OsStr::new(value)), CARGO_TIMEOUT)
-        }) {
+        })
+        .join()
+        {
             Ok(timeout) => panic!("{value:?} must be rejected, got {timeout:?}"),
             Err(payload) => payload,
         };

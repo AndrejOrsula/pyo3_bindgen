@@ -36,7 +36,7 @@ pub(crate) struct Ident {
 
 impl Ident {
     pub(crate) fn from_rs(value: &str) -> Self {
-        debug_assert_ne!((value).len(), 0);
+        debug_assert_ne!((value).len(), 0, "Rust identifier must be non-empty");
         Self {
             rs: value.to_owned(),
             py_override: None,
@@ -44,7 +44,7 @@ impl Ident {
     }
 
     pub(crate) fn from_py(value: &str) -> Self {
-        debug_assert_ne!((value).len(), 0);
+        debug_assert_ne!((value).len(), 0, "Python identifier must be non-empty");
         let rs = Self::py_to_rs(value);
         let py_override = (Self::rs_as_py(&rs) != value).then(|| value.to_owned());
         Self { rs, py_override }
@@ -64,8 +64,16 @@ impl Ident {
     /// Construct an identifier whose Rust-side spelling (`as_rs()`) and Python-side spelling
     /// (`as_py()`) are independent strings, unlike the ordinary `r#`-prefix divergence.
     pub(crate) fn with_rs_override(py_name: &str, rs_name: &str) -> Self {
-        debug_assert_ne!((py_name).len(), 0);
-        debug_assert_ne!((rs_name).len(), 0);
+        debug_assert_ne!(
+            (py_name).len(),
+            0,
+            "Python identifier with a Rust override must be non-empty"
+        );
+        debug_assert_ne!(
+            (rs_name).len(),
+            0,
+            "Rust override identifier must be non-empty"
+        );
         Self {
             rs: rs_name.to_owned(),
             py_override: Some(py_name.to_owned()),

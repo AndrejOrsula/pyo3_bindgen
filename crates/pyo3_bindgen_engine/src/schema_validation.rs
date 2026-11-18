@@ -13,7 +13,6 @@ use crate::{
     syntax,
 };
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::{iter, mem};
 
 struct ValidationMeter<'a> {
@@ -398,9 +397,8 @@ pub(crate) fn validate_capture_edges(module: &ModuleIr) -> Result<()> {
 ///
 /// Validation is centralized here so every IR entry point observes the same
 /// invariants before `Path::from_py` can normalize malformed input.
-type RetainedC3Linearizations = Arc<BTreeMap<String, Vec<String>>>;
+type RetainedC3Linearizations = BTreeMap<String, Vec<String>>;
 
-#[derive(Clone)]
 pub(crate) struct ValidatedSchema<'a> {
     schema: &'a SchemaIr,
     nested_owners: NestedOwners,
@@ -1614,9 +1612,7 @@ fn validate_external_callable_annotations(
 }
 
 fn is_standard_callable_path(path: &str, local_annotation_types: &IrAnnotationTypes) -> bool {
-    let path = local_annotation_types
-        .get(path)
-        .map_or(path, String::as_str);
+    let path = local_annotation_types.get(path).unwrap_or(path);
     matches!(
         path,
         "Callable"
@@ -1923,7 +1919,7 @@ fn validate_inheritance(
         ResourcePhase::Validation,
         model_nodes as u128,
     )?;
-    Ok(retain_linearizations.then(|| Arc::new(linearizations)))
+    Ok(retain_linearizations.then_some(linearizations))
 }
 
 fn validate_owner(kind: &str, path: &str, owner_kind: &str, expected_owner: &str) -> Result<()> {

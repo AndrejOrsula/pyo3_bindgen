@@ -358,11 +358,11 @@ impl Function {
                 let mut observations = Vec::new();
                 // Extract the parameters of the function
                 let mut parameters = Vec::new();
-                for param in function_signature
+                let signature_parameters = function_signature
                     .getattr(pyo3::intern!(py, "parameters"))?
                     .call_method0(pyo3::intern!(py, "values"))?
-                    .try_iter()?
-                {
+                    .try_iter()?;
+                for param in signature_parameters {
                     let param = param?;
 
                     // The parameter name is taken verbatim, with no normalization and no
@@ -865,7 +865,12 @@ impl Function {
         return_annotation: AnnotationObservation,
         origins: Vec<Option<usize>>,
     ) {
-        debug_assert_eq!(origins.len(), self.parameters.len());
+        debug_assert_eq!(
+            origins.len(),
+            self.parameters.len(),
+            "parameter origin count must match parsed parameters for {}",
+            self.name.to_py()
+        );
         let path = self.name.to_py();
         facts.insert(
             CallableKey {

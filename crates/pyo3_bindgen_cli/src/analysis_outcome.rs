@@ -28,6 +28,7 @@ pub enum CliOperationCode {
 
 impl CliOperationCode {
     /// Stable machine-readable category name for this failure.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Publication(code) => code.as_str(),
@@ -40,6 +41,7 @@ impl CliOperationCode {
     }
 
     /// Compatibility category; richer identity remains available through this type.
+    #[must_use]
     pub const fn legacy_code(self) -> OperationCode {
         match self {
             Self::Publication(code) => code.legacy_code(),
@@ -230,7 +232,11 @@ impl CliOutcome {
             .failure
             .as_mut()
             .expect("facade retained the caller's failure");
-        debug_assert_eq!(failure.primary.legacy(), primary.legacy());
+        debug_assert_eq!(
+            failure.primary.legacy(),
+            primary.legacy(),
+            "replacement failure must preserve the facade legacy failure"
+        );
         failure.primary = primary;
         self
     }

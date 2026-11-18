@@ -134,11 +134,11 @@ impl Drop for TempPackage {
                     .call_method1("remove", (self.root.to_string_lossy().into_owned(),))?;
                 let modules = sys.getattr("modules")?;
                 let prefix = format!("{}.", self.name);
-                for key in modules
+                let module_keys = modules
                     .call_method0("copy")?
                     .call_method0("keys")?
-                    .try_iter()?
-                {
+                    .try_iter()?;
+                for key in module_keys {
                     let key = key?;
                     if let Ok(name) = key.extract::<String>() {
                         if name == self.name || name.starts_with(&prefix) {

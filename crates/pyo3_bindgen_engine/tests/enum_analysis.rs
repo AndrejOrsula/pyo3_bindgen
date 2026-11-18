@@ -236,3 +236,41 @@ fn selected_enum_analysis_records_final_mappings_and_imported_inherited_aliases(
             })
     }));
 }
+
+#[test]
+fn live_flag_outside_u64_records_its_class_fallback() {
+    const WIDE: &str = "import enum as _enum
+
+class Wide(_enum.IntFlag):
+    LOW = 1
+    HIGH = 1 << 70
+
+def roundtrip(value: Wide) -> Wide:
+    return value
+";
+    let output = Codegen::new(config())
+        .with_generation_options(options())
+        .with_selection(SelectionOptions::new(["enum_analysis_wide.roundtrip"]))
+        .unwrap()
+        .module_from_str(WIDE, "enum_analysis_wide")
+        .unwrap()
+        .generate_artifact_with_selection_output(
+            SelectionOutputOptions::default().with_analysis(AnalysisOutputOptions::default()),
+        )
+        .unwrap();
+
+    let analysis = output.analysis().expect("selection analysis is retained");
+    let wide = analysis
+        .enum_mappings()
+        .expect("enum-value family has declaration decisions")
+        .iter()
+        .find(|mapping| mapping.symbol() == "enum_analysis_wide.Wide")
+        .expect("a flag that falls back to a class still has a mapping row");
+    assert_eq!(wide.family(), AnalyzedEnumFamily::FlagBits, "{wide:?}");
+    assert_eq!(wide.outcome(), AnalyzedEnumOutcome::Fallback, "{wide:?}");
+    assert_eq!(
+        wide.reason(),
+        AnalyzedEnumReason::UnsupportedValue,
+        "{wide:?}"
+    );
+}

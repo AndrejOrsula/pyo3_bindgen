@@ -19,16 +19,19 @@ impl AnalyzedArtifact {
     }
 
     /// The ordinary artifact, report and generation work counters.
+    #[must_use]
     pub const fn generated(&self) -> &crate::GeneratedArtifact {
         &self.generated
     }
 
     /// Explanations derived once from the selected candidate.
+    #[must_use]
     pub const fn analysis(&self) -> &GenerationAnalysis {
         &self.analysis
     }
 
     /// Take ownership of both results without regenerating or reformatting Rust.
+    #[must_use]
     pub fn into_parts(self) -> (crate::GeneratedArtifact, GenerationAnalysis) {
         (self.generated, self.analysis)
     }
@@ -49,34 +52,42 @@ pub struct GenerationAnalysis {
 
 impl GenerationAnalysis {
     /// The same correlation ID as the ordinary report and generation traces.
+    #[must_use]
     pub fn operation_id(&self) -> &str {
         &self.operation_id
     }
     /// `single`, `flat` or `deduplicated`, as selected by existing emission.
+    #[must_use]
     pub const fn selected_model(&self) -> &'static str {
         self.selected_model
     }
     /// Enabled compilation flags relevant to acquisition and generated mappings.
+    #[must_use]
     pub fn effective_features(&self) -> &[&'static str] {
         &self.effective_features
     }
     /// Positions in source-symbol, member-kind and position-kind order.
+    #[must_use]
     pub fn positions(&self) -> &[TypePosition] {
         &self.positions
     }
     /// Finite explicit emitted import/prelude edges; module aliases are not expanded.
+    #[must_use]
     pub fn exports(&self) -> &[Export] {
         &self.exports
     }
     /// Correlated overload declarations when the overload family was enabled.
+    #[must_use]
     pub fn overloads(&self) -> Option<&[AnalyzedOverloadGroup]> {
         self.overloads.as_deref()
     }
     /// Flag/open enum mappings retained by the enabled enum-value families.
+    #[must_use]
     pub fn enum_mappings(&self) -> Option<&[AnalyzedEnumMapping]> {
         self.enum_mappings.as_deref()
     }
     /// Derived graph nodes checked independently against `GenerationBudget::max_model_nodes`.
+    #[must_use]
     pub const fn model_nodes(&self) -> usize {
         self.model_nodes
     }
@@ -131,18 +142,22 @@ pub struct PositionIdentity {
 
 impl PositionIdentity {
     /// Observed declaring source member, shared by aliases and inherited locations.
+    #[must_use]
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
     /// Source member category.
+    #[must_use]
     pub const fn symbol_kind(&self) -> SymbolKind {
         self.symbol_kind
     }
     /// Original source slot or generated structural result.
+    #[must_use]
     pub const fn kind(&self) -> &PositionKind {
         &self.kind
     }
     /// One-based source overload ordinal; absent for ordinary callable positions.
+    #[must_use]
     pub const fn signature_ordinal(&self) -> Option<usize> {
         self.signature_ordinal
     }
@@ -158,14 +173,17 @@ pub struct AnalyzedOverloadGroup {
 
 impl AnalyzedOverloadGroup {
     /// Canonical Python callable identity.
+    #[must_use]
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
     /// Source callable category.
+    #[must_use]
     pub const fn symbol_kind(&self) -> SymbolKind {
         self.symbol_kind
     }
     /// Retained signatures in source order.
+    #[must_use]
     pub fn signatures(&self) -> &[AnalyzedOverloadSignature] {
         &self.signatures
     }
@@ -182,18 +200,22 @@ pub struct AnalyzedOverloadSignature {
 
 impl AnalyzedOverloadSignature {
     /// One-based source signature ordinal.
+    #[must_use]
     pub const fn ordinal(&self) -> usize {
         self.ordinal
     }
     /// Ordered source parameter declarations.
+    #[must_use]
     pub fn parameters(&self) -> &[AnalyzedOverloadParameter] {
         &self.parameters
     }
     /// Declared return spelling; absent annotations remain `None`.
+    #[must_use]
     pub fn return_annotation(&self) -> Option<&str> {
         self.return_annotation.as_deref()
     }
     /// Distinct final Rust declaration locations.
+    #[must_use]
     pub fn rust_locations(&self) -> &[AnalyzedOverloadLocation] {
         &self.rust_locations
     }
@@ -210,18 +232,22 @@ pub struct AnalyzedOverloadParameter {
 
 impl AnalyzedOverloadParameter {
     /// Source parameter name, before Rust identifier allocation.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
     /// Source parameter category, such as `positional_only` or `var_keyword`.
+    #[must_use]
     pub const fn kind(&self) -> &'static str {
         self.kind
     }
     /// Captured source annotation spelling; absent when no spelling was retained.
+    #[must_use]
     pub fn annotation(&self) -> Option<&str> {
         self.annotation.as_deref()
     }
     /// Whether the source declaration supplied a default value.
+    #[must_use]
     pub const fn has_default(&self) -> bool {
         self.has_default
     }
@@ -329,22 +355,27 @@ pub struct AnalyzedEnumMapping {
 
 impl AnalyzedEnumMapping {
     /// Canonical Python enum definition path.
+    #[must_use]
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
     /// Requested enum value family recorded for this declaration.
+    #[must_use]
     pub const fn family(&self) -> AnalyzedEnumFamily {
         self.family
     }
     /// Whether generation mapped the family, used a fallback, or omitted it.
+    #[must_use]
     pub const fn outcome(&self) -> AnalyzedEnumOutcome {
         self.outcome
     }
     /// Recorded cause of the selected enum mapping outcome.
+    #[must_use]
     pub const fn reason(&self) -> AnalyzedEnumReason {
         self.reason
     }
     /// Final selected Rust wrapper, constants and alias identifiers.
+    #[must_use]
     pub fn rust_locations(&self) -> &[AnalyzedOverloadLocation] {
         &self.rust_locations
     }
@@ -352,18 +383,22 @@ impl AnalyzedEnumMapping {
 
 impl AnalyzedOverloadLocation {
     /// Source lookup path used by the generated binding at this location.
+    #[must_use]
     pub fn bound_symbol(&self) -> &str {
         &self.bound_symbol
     }
     /// Generated Rust module path, relative to the generated root.
+    #[must_use]
     pub fn rust_module(&self) -> &str {
         &self.rust_module
     }
     /// Scope containing the emitted declaration or implementation.
+    #[must_use]
     pub const fn scope(&self) -> &RustScope {
         &self.scope
     }
     /// Final allocated Rust member identifier.
+    #[must_use]
     pub fn member(&self) -> &str {
         &self.member
     }
@@ -378,10 +413,12 @@ pub struct TypePosition {
 
 impl TypePosition {
     /// Canonical source key, independent of generated Rust names.
+    #[must_use]
     pub const fn identity(&self) -> &PositionIdentity {
         &self.identity
     }
     /// Actual contextual mappings; no discarded candidate contributes to this list.
+    #[must_use]
     pub fn mappings(&self) -> &[PositionMapping] {
         &self.mappings
     }
@@ -389,6 +426,7 @@ impl TypePosition {
     ///
     /// Nested reasons and multiple locations still describe one position. This predicate
     /// is descriptive, not a rejection policy or a discovery-completeness judgment.
+    #[must_use]
     pub fn has_fallback(&self) -> bool {
         self.mappings.iter().any(|mapping| {
             mapping.components.iter().any(|component| {
@@ -433,6 +471,7 @@ pub struct PositionMapping {
 
 impl PositionMapping {
     /// Python member path bound in this generated context, before canonical ownership.
+    #[must_use]
     pub fn bound_symbol(&self) -> &str {
         &self.bound_symbol
     }
@@ -440,58 +479,72 @@ impl PositionMapping {
     /// Proven declaring member when owner acquisition or the IR declaration supplies it.
     /// `None` means unavailable; canonical grouping then conservatively retains the
     /// acquired bound source member rather than inferring equivalence.
+    #[must_use]
     pub fn declaring_member(&self) -> Option<&str> {
         self.declaring_member.as_deref()
     }
     /// Actual sanitized Rust module path, relative to the generated root.
+    #[must_use]
     pub fn rust_module(&self) -> &str {
         &self.rust_module
     }
     /// Original Python parameter spelling when this is a callable parameter.
+    #[must_use]
     pub fn python_parameter(&self) -> Option<&str> {
         self.python_parameter.as_deref()
     }
     /// Exact retained owned type tokens (without the `PyResult` shell).
+    #[must_use]
     pub fn owned_type(&self) -> &str {
         &self.owned_type
     }
     /// Exact retained parameter type tokens.
+    #[must_use]
     pub fn parameter_type(&self) -> &str {
         &self.parameter_type
     }
     /// Actual selected type tokens at the locations below.
+    #[must_use]
     pub fn emitted_type(&self) -> &str {
         &self.emitted_type
     }
     /// Direction actually emitted at this position.
+    #[must_use]
     pub const fn direction(&self) -> Direction {
         self.direction
     }
     /// Direct input status, retained even when a property uses another observation.
+    #[must_use]
     pub const fn annotation(&self) -> &AnnotationInfo {
         &self.annotation
     }
     /// Observation used by acquisition to select the lowered type.
+    #[must_use]
     pub const fn effective_annotation(&self) -> &AnnotationInfo {
         &self.effective_annotation
     }
     /// Source member of that effective observation, when known.
+    #[must_use]
     pub fn annotation_source(&self) -> Option<&str> {
         self.annotation_source.as_deref()
     }
     /// How acquisition obtained the effective type.
+    #[must_use]
     pub const fn origin(&self) -> TypeOrigin {
         self.origin
     }
     /// Root and retained nested lowering decisions, in depth-first order.
+    #[must_use]
     pub fn components(&self) -> &[TypeComponent] {
         &self.components
     }
     /// Canonical enum owners reached through actual source lookup aliases.
+    #[must_use]
     pub fn enum_references(&self) -> &[EnumReference] {
         &self.enum_references
     }
     /// Actual emitted declarations, implementations or forwarders.
+    #[must_use]
     pub fn locations(&self) -> &[RustLocation] {
         &self.locations
     }
@@ -507,14 +560,17 @@ pub struct EnumReference {
 
 impl EnumReference {
     /// Component path in the retained lowering tree; empty for a root enum reference.
+    #[must_use]
     pub fn path(&self) -> &[usize] {
         &self.path
     }
     /// Actual source lookup address used by the selected resolver.
+    #[must_use]
     pub fn bound_symbol(&self) -> &str {
         &self.bound_symbol
     }
     /// Canonical enum definition path.
+    #[must_use]
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
@@ -598,6 +654,7 @@ pub enum AnnotationCause {
 
 impl AnnotationCause {
     /// Stable machine-readable name of the observed parser branch.
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::ExplicitAny => "explicit_any",
@@ -623,22 +680,27 @@ pub struct AnnotationInfo {
 
 impl AnnotationInfo {
     /// Distinguishes absent, inferred, declared, unreadable and deliberately skipped data.
+    #[must_use]
     pub const fn status(&self) -> AnnotationStatus {
         self.status
     }
     /// Text already captured by acquisition; runtime objects may have no spelling.
+    #[must_use]
     pub fn spelling(&self) -> Option<&str> {
         self.spelling.as_deref()
     }
     /// Existing parse outcome, only for a declared input.
+    #[must_use]
     pub const fn outcome(&self) -> Option<AnnotationOutcome> {
         self.outcome
     }
     /// Reason for deliberately omitted metadata inspection.
+    #[must_use]
     pub const fn uninspected_reason(&self) -> Option<UninspectedReason> {
         self.uninspected_reason
     }
     /// Sorted bounded parser flags for this entire annotation.
+    #[must_use]
     pub fn causes(&self) -> &[AnnotationCause] {
         &self.causes
     }
@@ -700,14 +762,17 @@ pub struct RustLocation {
 
 impl RustLocation {
     /// Declaration/implementation scope, retaining actual forwarder delegates.
+    #[must_use]
     pub const fn scope(&self) -> &RustScope {
         &self.scope
     }
     /// Final allocated function or alias identifier, including raw-identifier escaping.
+    #[must_use]
     pub fn member(&self) -> &str {
         &self.member
     }
     /// Final parameter identifier; absent for results and aliases.
+    #[must_use]
     pub fn parameter(&self) -> Option<&str> {
         self.parameter.as_deref()
     }
@@ -723,19 +788,23 @@ pub struct TypeComponent {
 
 impl TypeComponent {
     /// Zero-based child indices; empty for the root. Erased children have no components.
+    #[must_use]
     pub fn path(&self) -> &[usize] {
         &self.path
     }
     /// Reasons when the entire position uses its owned mapping.
+    #[must_use]
     pub fn owned_reasons(&self) -> &[Reason] {
         &self.owned_reasons
     }
     /// Reasons when the entire position uses its parameter mapping.
     /// Nested container elements use their owned mapping in either direction.
+    #[must_use]
     pub fn parameter_reasons(&self) -> &[Reason] {
         &self.parameter_reasons
     }
     /// Reasons for a selected direction.
+    #[must_use]
     pub fn reasons(&self, direction: Direction) -> &[Reason] {
         match direction {
             Direction::Owned => &self.owned_reasons,
@@ -816,6 +885,7 @@ pub enum Reason {
 
 impl Reason {
     /// Stable machine-readable code; Debug spelling and prose are not machine interfaces.
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::Mapped => "mapped",
@@ -854,6 +924,7 @@ impl Reason {
     }
 
     /// Whether this code describes erased, widened or unavailable type information.
+    #[must_use]
     pub const fn is_fallback(self) -> bool {
         !matches!(
             self,
@@ -882,14 +953,17 @@ pub struct Export {
 
 impl Export {
     /// Actual Rust item/module being exported.
+    #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
     }
     /// Final allocated Rust alias path.
+    #[must_use]
     pub fn target(&self) -> &str {
         &self.target
     }
     /// Whether this edge comes from import or prelude emission.
+    #[must_use]
     pub const fn kind(&self) -> ExportKind {
         self.kind
     }

@@ -616,7 +616,12 @@ fn run_inner(
         );
     }
 
-    debug_assert_eq!(failed, !operation_failures.is_empty());
+    debug_assert_eq!(
+        failed,
+        !operation_failures.is_empty(),
+        "failure flag must match recorded operation failures (count={})",
+        operation_failures.len()
+    );
     let report_failure = if operation_failures.is_empty() {
         publication.publish_report(&report)
     } else {

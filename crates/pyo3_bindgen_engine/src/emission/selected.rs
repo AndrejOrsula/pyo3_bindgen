@@ -183,7 +183,8 @@ impl SelectedEmission {
             if let Some(emitted) = emitted {
                 debug_assert_eq!(
                     emitted.definition.as_deref(),
-                    Some(spec.definition.as_ref())
+                    Some(spec.definition.as_ref()),
+                    "emitted type definition must match known type definition"
                 );
                 known.is_enum = emitted.is_enum;
                 known.via_export.clone_from(&emitted.via_export);

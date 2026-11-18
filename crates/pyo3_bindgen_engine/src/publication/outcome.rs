@@ -31,6 +31,7 @@ pub enum OperationCode {
 
 impl OperationCode {
     #[doc(hidden)]
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidArguments => "invalid_arguments",
@@ -86,6 +87,7 @@ pub struct RunFailure {
 
 impl RunFailure {
     #[doc(hidden)]
+    #[must_use]
     pub fn new(primary: OperationFailure) -> Self {
         Self {
             primary,
@@ -101,6 +103,7 @@ impl RunFailure {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn message(&self) -> String {
         let mut message = self.primary.message.clone();
         for related in &self.related {
@@ -173,6 +176,7 @@ pub enum DeliveryState {
 
 impl DeliveryState {
     #[doc(hidden)]
+    #[must_use]
     pub fn pending(kind: DeliveryKind, path: Option<PathBuf>) -> Self {
         Self::NotPublished { kind, path }
     }
@@ -204,6 +208,7 @@ pub struct RunState {
 
 impl RunState {
     #[doc(hidden)]
+    #[must_use]
     pub fn new(output: DeliveryState, report: DeliveryState) -> Self {
         Self {
             output,
@@ -220,6 +225,7 @@ impl RunState {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn operation_id(&self) -> &str {
         &self.operation_id
     }
@@ -263,6 +269,7 @@ impl RunOutcome {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn state(&self) -> &RunState {
         match self {
             Self::Success { state }
@@ -272,11 +279,13 @@ impl RunOutcome {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn operation_id(&self) -> &str {
         self.state().operation_id()
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn failure(&self) -> Option<&RunFailure> {
         match self {
             Self::Success { .. } => None,

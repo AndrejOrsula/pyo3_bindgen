@@ -183,9 +183,9 @@ fn windows_target_has_no_links(file: &File) -> io::Result<bool> {
     };
 
     let mut information = FILE_STANDARD_INFO::default();
+    // SAFETY: the borrowed handle remains live and the aligned output buffer has
+    // exactly the size required by FileStandardInfo. Check success before reading it.
     if unsafe {
-        // SAFETY: the borrowed handle remains live and the aligned output buffer has
-        // exactly the size required by FileStandardInfo. Check success before reading it.
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             FileStandardInfo,
@@ -215,9 +215,9 @@ pub(super) fn retire_windows_artifact_lock(file: &File) -> io::Result<()> {
     let information = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
+    // SAFETY: this live lock handle has DELETE access. The initialized buffer
+    // matches FileDispositionInfoEx and remains valid for the synchronous call.
     if unsafe {
-        // SAFETY: this live lock handle has DELETE access. The initialized buffer
-        // matches FileDispositionInfoEx and remains valid for the synchronous call.
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfoEx,
@@ -253,9 +253,9 @@ pub(super) fn windows_delete_lock_on_close(file: &File) -> io::Result<()> {
     };
 
     let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the live borrowed lock handle has DELETE access and the buffer and
+    // size match FileDispositionInfo. No ownership transfers; check the BOOL result.
     if unsafe {
-        // SAFETY: the live borrowed lock handle has DELETE access and the buffer and
-        // size match FileDispositionInfo. No ownership transfers; check the BOOL result.
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileDispositionInfo,

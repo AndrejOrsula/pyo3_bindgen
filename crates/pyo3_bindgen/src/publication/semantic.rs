@@ -247,10 +247,12 @@ impl SemanticSession {
     }
 
     /// Copy captured input diagnostics without exposing its filesystem identity.
+    #[must_use]
     pub fn ir_target(&self) -> Option<IrTarget> {
         self.base.ir_target()
     }
     /// Copy the frozen Rust output path, or return `None` for standard output.
+    #[must_use]
     pub fn output_path(&self) -> Option<PathBuf> {
         self.base.output_path()
     }
@@ -279,6 +281,7 @@ impl SemanticSession {
         self.base.observe_report(report);
     }
     /// Whether Rust output bytes were positively delivered, even if not durable.
+    #[must_use]
     pub fn output_published(&self) -> bool {
         self.base.output_published()
     }
@@ -538,14 +541,17 @@ pub struct SemanticRunFailure {
 
 impl SemanticRunFailure {
     /// Return the primary failure.
+    #[must_use]
     pub const fn primary(&self) -> &SemanticOperationFailure {
         &self.primary
     }
     /// Return the additional failures in their recorded order.
+    #[must_use]
     pub fn related(&self) -> &[SemanticOperationFailure] {
         &self.related
     }
     /// Format the primary message followed by each related failure message.
+    #[must_use]
     pub fn message(&self) -> String {
         let mut message = self.primary.message().to_owned();
         for related in &self.related {

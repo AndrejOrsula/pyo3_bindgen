@@ -521,6 +521,7 @@ impl CaptureOutput {
         &self.raw_sha256
     }
     /// Take the checked data without repeating acquisition or serialization.
+    #[must_use]
     pub fn into_parts(self) -> (SchemaIr, CaptureManifest, TextArtifact) {
         (self.schema, self.manifest, self.artifact)
     }

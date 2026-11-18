@@ -198,14 +198,28 @@ fn main() -> Result<(), Box<dyn Error>> {
             source,
         })?;
         let wallet = Wallet::new(py, "  Ada  ").expect("valid owner");
-        assert_eq!(wallet.owner(py).expect("owner lookup"), "Ada");
-        assert_eq!(wallet.balance(py).expect("initial balance"), 0);
+        assert_eq!(
+            wallet.owner(py).expect("owner lookup"),
+            "Ada",
+            "wallet owner should be trimmed on construction"
+        );
+        assert_eq!(
+            wallet.balance(py).expect("initial balance"),
+            0,
+            "new wallet balance should start at zero"
+        );
 
         let existing = wallet.inner.as_any(py).clone();
         let wrapped = Wallet::from_py_any(py, existing.clone()).expect("wrap existing wallet");
         let wrapped_again = Wallet::from_py_any(py, existing).expect("reuse existing wallet");
-        assert!(wrapped.inner.as_any(py).is(wallet.inner.as_any(py)));
-        assert!(wrapped_again.inner.as_any(py).is(wrapped.inner.as_any(py)));
+        assert!(
+            wrapped.inner.as_any(py).is(wallet.inner.as_any(py)),
+            "wrapped wallet must alias the underlying Python object"
+        );
+        assert!(
+            wrapped_again.inner.as_any(py).is(wrapped.inner.as_any(py)),
+            "re-wrapped wallet must alias the same underlying Python object"
+        );
 
         let wrong_type = 42_i64
             .into_pyobject(py)
@@ -216,65 +230,117 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         match &error {
             WalletError::Python { operation, source } => {
-                assert_eq!(*operation, "wrapping");
-                assert!(source.is_instance_of::<PyTypeError>(py));
+                assert_eq!(
+                    *operation, "wrapping",
+                    "wrong-type wrapping error should record the wrapping operation"
+                );
+                assert!(
+                    source.is_instance_of::<PyTypeError>(py),
+                    "wrong-type wrapping error must wrap a Python TypeError, got {source}"
+                );
                 assert_eq!(
                     source.to_string(),
-                    "TypeError: expected Python instance of 'typed_wrapper.Wallet'"
+                    "TypeError: expected Python instance of 'typed_wrapper.Wallet'",
+                    "wrong-type wrapping error should report the expected Python type"
                 );
             }
             other => panic!("expected contextual Python type error, got {other}"),
         }
-        assert!(Error::source(&error).is_some());
+        assert!(
+            Error::source(&error).is_some(),
+            "Python wrapping error must expose an underlying Error::source, got {error}"
+        );
 
         let empty_owner = typed_wrapper::Wallet::new(py, "")
             .expect("fixture permits an empty owner")
             .into_py_any()
             .into_bound(py);
-        assert!(matches!(
-            Wallet::from_py_any(py, empty_owner),
-            Err(WalletError::EmptyOwner)
-        ));
+        assert!(
+            matches!(
+                Wallet::from_py_any(py, empty_owner),
+                Err(WalletError::EmptyOwner)
+            ),
+            "wrapping a Python wallet with an empty owner must fail with EmptyOwner"
+        );
 
         let invalid_return =
             typed_wrapper::empty_owner_wallet(py).expect("fixture returns an empty-owner wallet");
-        assert!(matches!(
-            Wallet::from_inner(py, invalid_return, "returned wallet validation"),
-            Err(WalletError::EmptyOwner)
-        ));
+        assert!(
+            matches!(
+                Wallet::from_inner(py, invalid_return, "returned wallet validation"),
+                Err(WalletError::EmptyOwner)
+            ),
+            "validating a returned Python wallet with an empty owner must fail with EmptyOwner"
+        );
         Ok(wallet)
     })?;
 
     Python::attach(|py| -> Result<(), WalletError> {
         let account: &dyn WalletAccount = &wallet;
-        assert_eq!(balance_after_deposit(account, py, 25)?, 25);
+        assert_eq!(
+            balance_after_deposit(account, py, 25)?,
+            25,
+            "deposit through trait object should return updated balance"
+        );
         let returned = Wallet::deposit_and_return(&wallet, py, 5)?;
-        assert!(returned.inner.as_any(py).is(wallet.inner.as_any(py)));
-        assert_eq!(returned.balance(py)?, 30);
-        assert_eq!(wallet.withdraw(py, 10)?, 20);
-        assert!(matches!(
-            Wallet::new(py, "  "),
-            Err(WalletError::EmptyOwner)
-        ));
-        assert!(matches!(
-            wallet.deposit(py, 0),
-            Err(WalletError::InvalidAmount)
-        ));
-        assert_eq!(wallet.balance(py)?, 20);
+        assert!(
+            returned.inner.as_any(py).is(wallet.inner.as_any(py)),
+            "deposit_and_return must return the same underlying Python wallet object"
+        );
+        assert_eq!(
+            returned.balance(py)?,
+            30,
+            "returned wallet should reflect the deposited balance"
+        );
+        assert_eq!(
+            wallet.withdraw(py, 10)?,
+            20,
+            "withdrawal should return the remaining balance"
+        );
+        assert!(
+            matches!(Wallet::new(py, "  "), Err(WalletError::EmptyOwner)),
+            "constructing a wallet with a blank owner must fail with EmptyOwner"
+        );
+        assert!(
+            matches!(wallet.deposit(py, 0), Err(WalletError::InvalidAmount)),
+            "depositing a non-positive amount must fail with InvalidAmount"
+        );
+        assert_eq!(
+            wallet.balance(py)?,
+            20,
+            "rejected zero deposit should leave balance unchanged"
+        );
 
         let error = wallet
             .withdraw(py, 100)
             .expect_err("Python rejects overdraft");
         match &error {
             WalletError::Python { operation, source } => {
-                assert_eq!(*operation, "withdrawal");
-                assert!(source.is_instance_of::<PyValueError>(py));
-                assert_eq!(source.to_string(), "ValueError: insufficient funds");
+                assert_eq!(
+                    *operation, "withdrawal",
+                    "overdraft error should record the withdrawal operation"
+                );
+                assert!(
+                    source.is_instance_of::<PyValueError>(py),
+                    "overdraft error must wrap a Python ValueError, got {source}"
+                );
+                assert_eq!(
+                    source.to_string(),
+                    "ValueError: insufficient funds",
+                    "overdraft error should report Python insufficient funds message"
+                );
             }
             other => panic!("expected contextual Python error, got {other}"),
         }
-        assert!(Error::source(&error).is_some());
-        assert_eq!(wallet.balance(py)?, 20);
+        assert!(
+            Error::source(&error).is_some(),
+            "Python withdrawal error must expose an underlying Error::source, got {error}"
+        );
+        assert_eq!(
+            wallet.balance(py)?,
+            20,
+            "rejected overdraft withdrawal should leave balance unchanged"
+        );
         Ok(())
     })?;
 

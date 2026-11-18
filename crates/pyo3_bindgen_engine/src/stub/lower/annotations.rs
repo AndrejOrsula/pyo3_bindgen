@@ -159,7 +159,11 @@ fn replace_annotation_tokens(
         Some(())
     })?;
     result.push_str(&source[cursor..]);
-    debug_assert_eq!(result.len(), output_len);
+    debug_assert_eq!(
+        result.len(),
+        output_len,
+        "replaced annotation byte length must match precomputed length"
+    );
     Some(result)
 }
 

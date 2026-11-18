@@ -588,7 +588,11 @@ fn is_genuine_typing_runtime(value: &Bound<'_, PyAny>) -> bool {
 impl Type {
     fn from_typing(value: Bound<'_, PyAny>, facts: &mut ParseFacts) -> Result<Self> {
         let py = value.py();
-        debug_assert!(is_genuine_typing_runtime(&value));
+        debug_assert!(
+            is_genuine_typing_runtime(&value),
+            "from_typing requires a genuine typing runtime object, got {:?}",
+            value.get_type()
+        );
 
         if has_runtime_type(&value, "typing", "_AnnotatedAlias") {
             // `Annotated[T, ...]` stores its wrapped annotation in `__origin__`,

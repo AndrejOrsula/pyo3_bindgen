@@ -193,23 +193,19 @@ impl Type {
         let output = self.into_rs_with_explicit_none(local_types, declared, true);
         let decision = TypeDecision {
             input,
-            owned: (*output.owned).clone(),
-            borrowed: (*output.borrowed).clone(),
+            owned: output.owned.clone(),
+            borrowed: output.borrowed.clone(),
             contains_py_any: output.contains_py_any,
             original_resolution,
             resolution: output.resolution,
         };
-        // The observation clones tokens, not their Rc owner. Drop the other direction
-        // before extracting so identical owned/borrowed mappings retain the invariant.
-        let selected = if borrowed {
-            drop(output.owned);
+        let tokens = if borrowed {
             output.borrowed
         } else {
-            drop(output.borrowed);
             output.owned
         };
         LoweredType {
-            tokens: Rc::into_inner(selected).expect("the other token owner was dropped above"),
+            tokens,
             argument_impl_trait: borrowed && output.argument_impl_trait,
             decision,
         }
@@ -907,8 +903,8 @@ impl TypeDecision {
 
 #[derive(Debug, Clone)]
 struct OutputType {
-    owned: Rc<TokenStream>,
-    borrowed: Rc<TokenStream>,
+    owned: TokenStream,
+    borrowed: TokenStream,
     contains_py_any: bool,
     argument_impl_trait: bool,
     resolution: Resolution,
@@ -937,8 +933,8 @@ impl OutputType {
 
     fn new(owned: TokenStream, borrowed: TokenStream) -> Self {
         Self {
-            owned: Rc::new(owned),
-            borrowed: Rc::new(borrowed),
+            owned,
+            borrowed,
             contains_py_any: false,
             argument_impl_trait: false,
             resolution: Resolution::default(),
@@ -947,8 +943,8 @@ impl OutputType {
 
     fn new_dynamic(owned: TokenStream, borrowed: TokenStream) -> Self {
         Self {
-            owned: Rc::new(owned),
-            borrowed: Rc::new(borrowed),
+            owned,
+            borrowed,
             contains_py_any: true,
             argument_impl_trait: true,
             resolution: Resolution {
@@ -961,8 +957,8 @@ impl OutputType {
 
     fn new_with_dynamic(owned: TokenStream, borrowed: TokenStream, contains_py_any: bool) -> Self {
         Self {
-            owned: Rc::new(owned),
-            borrowed: Rc::new(borrowed),
+            owned,
+            borrowed,
             contains_py_any,
             argument_impl_trait: false,
             resolution: Resolution::default(),
@@ -970,7 +966,6 @@ impl OutputType {
     }
 
     fn new_identical(output_type: TokenStream) -> Self {
-        let output_type = Rc::new(output_type);
         Self {
             owned: output_type.clone(),
             borrowed: output_type,
@@ -981,7 +976,6 @@ impl OutputType {
     }
 
     fn new_identical_with_dynamic(output_type: TokenStream, contains_py_any: bool) -> Self {
-        let output_type = Rc::new(output_type);
         Self {
             owned: output_type.clone(),
             borrowed: output_type,

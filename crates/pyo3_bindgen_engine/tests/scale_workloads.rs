@@ -587,10 +587,10 @@ fn peak_rss_bytes() -> u64 {
             .expect("Win32 structure sizes fit in u32"),
         ..PROCESS_MEMORY_COUNTERS::default()
     };
-    // SAFETY: `counters` is writable storage for the declared structure, its
-    // `cb` field contains that structure's size, and the pointer remains valid
-    // for the call. `GetCurrentProcess` returns this process's pseudo-handle.
     assert_ne!(
+        // SAFETY: `counters` is writable storage for the declared structure, its
+        // `cb` field contains that structure's size, and the pointer remains valid
+        // for the call. `GetCurrentProcess` returns this process's pseudo-handle.
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) },
         0,
         "K32GetProcessMemoryInfo must succeed while sampling peak RSS"

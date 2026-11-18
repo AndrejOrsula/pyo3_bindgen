@@ -576,10 +576,10 @@ fn every_tracked_pyo3_version_matches_the_workspace_pin() {
     ];
     let mut checked = 0_usize;
     let mut stale = Vec::new();
-    for path in listing
+    let tracked_paths = listing
         .split('\0')
-        .filter(|path| !path.is_empty() && !exempt.contains(path))
-    {
+        .filter(|path| !path.is_empty() && !exempt.contains(path));
+    for path in tracked_paths {
         let Ok(source) = fs::read_to_string(root.join(path)) else {
             continue;
         };
@@ -2094,7 +2094,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "PyPy external-IR run must assert nonempty output with fixture module and item names"
     );
 
-    for name in ["MSRV | cargo clippy", "MSRV | cargo doc"] {
+    let msrv_steps = ["MSRV | cargo clippy", "MSRV | cargo doc"];
+    for name in msrv_steps {
         let step = workflow_step(&rust_yaml, "cargo", name);
         assert_eq!(
             step["if"].as_str(),
@@ -2587,10 +2588,10 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "Rust {job_name} runtime tests must enumerate non-benchmark targets explicitly"
         );
     }
-    for (job_name, job) in rust_yaml["jobs"]
+    let jobs = rust_yaml["jobs"]
         .as_hash()
-        .expect("jobs should be a mapping")
-    {
+        .expect("jobs should be a mapping");
+    for (job_name, job) in jobs {
         for run in workflow_job_runs(job) {
             for command in run.lines().map(str::trim) {
                 if command.starts_with("cargo test ") {
@@ -3168,10 +3169,10 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && !publish_workflow.contains("CARGO_REGISTRY_TOKEN: ${{ secrets."),
         "publishing should verify packages and use short-lived trusted credentials"
     );
-    for line in publish_workflow
+    let workflow_input_lines = publish_workflow
         .lines()
-        .filter(|line| line.contains("${{ inputs."))
-    {
+        .filter(|line| line.contains("${{ inputs."));
+    for line in workflow_input_lines {
         assert!(
             matches!(
                 line.trim(),

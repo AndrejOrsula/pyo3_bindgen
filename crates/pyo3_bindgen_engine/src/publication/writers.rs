@@ -33,10 +33,8 @@ pub(super) fn locked_staging_namespace() -> Option<Vec<u8>> {
 #[cfg(unix)]
 fn host_name() -> Option<Vec<u8>> {
     let mut buffer = [0_u8; 256];
-    let status = unsafe {
-        // SAFETY: `buffer` is writable for its full length, which is passed as the bound.
-        libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len())
-    };
+    // SAFETY: `buffer` is writable for its full length, which is passed as the bound.
+    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
     if status != 0 {
         return None;
     }

@@ -52,10 +52,12 @@ impl ComparisonOptions {
         self
     }
     /// Returns the inclusive input-byte limit applied to each manifest.
+    #[must_use]
     pub const fn max_input_bytes(&self) -> usize {
         self.max_input_bytes
     }
     /// Returns the inclusive encoded-output byte limit, including the final newline.
+    #[must_use]
     pub const fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
     }
@@ -76,10 +78,12 @@ impl ComparisonError {
         }
     }
     /// Returns the stable machine-readable failure code.
+    #[must_use]
     pub const fn code(&self) -> &'static str {
         self.code
     }
     /// Returns the human-readable failure explanation.
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -108,6 +112,7 @@ impl Manifest {
         super::reader::read(bytes, options).map(|value| Self { value })
     }
     /// Returns the digest of the Rust artifact declared by the manifest.
+    #[must_use]
     pub fn rust_sha256(&self) -> &str {
         self.value["rust"]["sha256"].as_str().unwrap_or("")
     }
@@ -126,6 +131,7 @@ pub enum Impact {
 
 impl Impact {
     /// Returns the stable serialized spelling of this impact.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -150,30 +156,37 @@ pub struct Change {
 
 impl Change {
     /// Returns the stable path identifying this observation.
+    #[must_use]
     pub fn path(&self) -> &str {
         &self.path
     }
     /// Returns the category for this observation.
+    #[must_use]
     pub const fn category(&self) -> &'static str {
         self.category
     }
     /// Returns the concise explanation of the observed difference.
+    #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
     }
     /// Returns the impact on the declared Rust caller surface.
+    #[must_use]
     pub const fn rust_impact(&self) -> Impact {
         self.rust
     }
     /// Returns the impact on Python calling requirements.
+    #[must_use]
     pub const fn python_impact(&self) -> Impact {
         self.python
     }
     /// Returns the old JSON value recorded for this observation.
+    #[must_use]
     pub const fn before(&self) -> &Value {
         &self.before
     }
     /// Returns the new JSON value recorded for this observation.
+    #[must_use]
     pub const fn after(&self) -> &Value {
         &self.after
     }
@@ -193,6 +206,7 @@ pub enum FailurePolicy {
 
 impl FailurePolicy {
     /// Returns the stable serialized spelling of this policy.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Breaking => "breaking",
@@ -206,6 +220,7 @@ impl FailurePolicy {
     /// `Breaking` rejects when either surface has a breaking impact. `Review` rejects
     /// when either surface has a breaking or review impact. `Any` rejects every
     /// comparison containing at least one change, and `None` never rejects.
+    #[must_use]
     pub fn rejects(self, result: &Comparison) -> bool {
         result.changes.iter().any(|change| match self {
             Self::Breaking => [change.rust, change.python].contains(&Impact::Breaking),
@@ -253,6 +268,7 @@ pub struct Comparison {
 
 impl Comparison {
     /// Returns observations in deterministic comparison order.
+    #[must_use]
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }

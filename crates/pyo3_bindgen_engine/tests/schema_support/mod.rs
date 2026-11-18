@@ -3,7 +3,7 @@
 use jsonschema::draft202012;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic;
+use std::thread;
 
 struct Coverage {
     nodes: BTreeSet<String>,
@@ -122,11 +122,11 @@ fn object(value: &Value, schema: &Value, path: &str, coverage: &mut Coverage) {
             "{path}: required {key} must be enforced"
         );
     }
-    for key in properties
+    let property_keys = properties
         .as_object()
         .expect("checked schema and complete fixture")
-        .keys()
-    {
+        .keys();
+    for key in property_keys {
         let child_path = format!("{path}/properties/{}", token(key));
         if let Some(child) = value.get(key) {
             walk(child, schema, &child_path, coverage);
@@ -163,11 +163,11 @@ fn map_values(value: &Value, schema: &Value, path: &str, coverage: &mut Coverage
         .expect("checked schema and complete fixture")["additionalProperties"]
         .is_object()
     {
-        for child in value
+        let child_values = value
             .as_object()
             .expect("checked schema and complete fixture")
-            .values()
-        {
+            .values();
+        for child in child_values {
             walk(
                 child,
                 schema,
@@ -314,7 +314,11 @@ pub fn assert_property_drift(
     let mut changed = schema.clone();
     changed.pointer_mut(object_path).expect("schema object")["properties"]["parity_probe"] =
         json!({"type": "boolean"});
-    let result = panic::catch_unwind(|| assert_parity(&changed, documents, optional));
+    let result = thread::scope(|scope| {
+        scope
+            .spawn(|| assert_parity(&changed, documents, optional))
+            .join()
+    });
     assert!(result.is_err(), "added schema property must fail parity");
 }
 

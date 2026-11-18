@@ -116,10 +116,10 @@ fn dedent(lines: &[&str]) -> String {
     let indentation = |line: &str| {
         let mut columns = 0;
         let mut bytes = 0;
-        for character in line
+        let leading_whitespace = line
             .chars()
-            .take_while(|character| character.is_whitespace())
-        {
+            .take_while(|character| character.is_whitespace());
+        for character in leading_whitespace {
             columns = if character == '\t' {
                 (columns / 8 + 1) * 8
             } else {

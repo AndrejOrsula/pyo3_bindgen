@@ -219,12 +219,12 @@ fn every_declared_feature_runtime_and_loss_reason_remains_readable() {
             false,
         ),
     ] {
-        for item in schema
+        let enum_items = schema
             .pointer(enumeration)
             .expect("capture schema fixture contains the enum path")
             .as_array()
-            .expect("capture schema enum is an array")
-        {
+            .expect("capture schema enum is an array");
+        for item in enum_items {
             let mut value = document();
             *value
                 .pointer_mut(&format!("{PREFIX}{target}"))

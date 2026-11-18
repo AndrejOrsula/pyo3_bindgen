@@ -140,7 +140,7 @@ fn diamond() -> Vec<Node> {
 
 #[test]
 fn empty_roots_do_not_silently_select_everything() {
-    let graph = Graph::new(Vec::new()).unwrap();
+    let graph = Graph::try_new(Vec::new()).unwrap();
     assert_eq!(
         graph.select(Vec::new(), ReferencedTypes::Include),
         Err(SelectionError::NoRoots)
@@ -149,7 +149,7 @@ fn empty_roots_do_not_silently_select_everything() {
 
 #[test]
 fn one_member_retains_owners_diamond_ancestors_and_the_inherited_winner_only() {
-    let graph = Graph::new(diamond()).unwrap();
+    let graph = Graph::try_new(diamond()).unwrap();
     let selection = choose(&graph, &["pkg.D.call"], ReferencedTypes::Include);
     assert_eq!(
         retained(&selection),
@@ -190,7 +190,7 @@ fn class_and_module_roots_expand_their_available_surfaces() {
         kind: ScopeMember,
         target: "pkg.disabled".to_owned(),
     });
-    let graph = Graph::new(nodes).unwrap();
+    let graph = Graph::try_new(nodes).unwrap();
     let class = choose(&graph, &["pkg.D"], ReferencedTypes::Include);
     assert_eq!(
         retained(&class),
@@ -232,7 +232,7 @@ fn class_and_module_roots_expand_their_available_surfaces() {
 
 #[test]
 fn aliases_propagate_extent_across_modules_without_expanding_structural_owners() {
-    let graph = Graph::new(vec![
+    let graph = Graph::try_new(vec![
         node(
             "api",
             &[(ScopeMember, "api.public"), (ScopeMember, "api.unrelated")],
@@ -285,7 +285,7 @@ fn aliases_propagate_extent_across_modules_without_expanding_structural_owners()
 
 #[test]
 fn referenced_alias_keeps_the_target_structural_without_expanding_its_methods() {
-    let graph = Graph::new(vec![
+    let graph = Graph::try_new(vec![
         node("api", &[]),
         node("api.run", &[(Owner, "api"), (TypeReference, "api.Widget")]),
         node("api.Widget", &[(Owner, "api"), (Alias, "backend.Widget")]),
@@ -323,7 +323,7 @@ fn referenced_alias_keeps_the_target_structural_without_expanding_its_methods() 
 
 #[test]
 fn a_later_surface_request_upgrades_structure_and_has_its_own_finite_witness() {
-    let graph = Graph::new(vec![
+    let graph = Graph::try_new(vec![
         node("pkg", &[]),
         node(
             "pkg.C",
@@ -399,7 +399,7 @@ fn references() -> Vec<Node> {
 
 #[test]
 fn type_inclusion_retains_structure_and_never_overrides_disabled_configuration() {
-    let graph = Graph::new(references()).unwrap();
+    let graph = Graph::try_new(references()).unwrap();
     assert_eq!(
         graph.select(vec!["pkg.run".to_owned()], ReferencedTypes::Include),
         Err(SelectionError::DisabledDependency {
@@ -410,7 +410,7 @@ fn type_inclusion_retains_structure_and_never_overrides_disabled_configuration()
     );
     let mut nodes = references();
     nodes.last_mut().unwrap().enabled = true;
-    let graph = Graph::new(nodes).unwrap();
+    let graph = Graph::try_new(nodes).unwrap();
     let selection = choose(&graph, &["pkg.run"], ReferencedTypes::Include);
     assert_eq!(
         retained(&selection),
@@ -433,7 +433,7 @@ fn type_inclusion_retains_structure_and_never_overrides_disabled_configuration()
 
 #[test]
 fn dynamic_fallbacks_are_reconciled_after_other_roots_and_mandatory_edges() {
-    let graph = Graph::new(references()).unwrap();
+    let graph = Graph::try_new(references()).unwrap();
     let alone = choose(&graph, &["pkg.run"], ReferencedTypes::Dynamic);
     assert_eq!(
         retained(&alone),
@@ -478,7 +478,7 @@ fn dynamic_fallbacks_are_reconciled_after_other_roots_and_mandatory_edges() {
 #[test]
 fn cycles_terminate_without_cyclic_reason_chains_or_alias_resolvability_claims() {
     // This is an abstract dependency graph. Actual alias resolvability remains the adapter's job.
-    let graph = Graph::new(vec![
+    let graph = Graph::try_new(vec![
         node("cycle.A", &[(Alias, "cycle.B")]),
         node("cycle.B", &[(Alias, "cycle.C")]),
         node("cycle.C", &[(Alias, "cycle.A"), (TypeReference, "cycle.T")]),
@@ -514,7 +514,7 @@ fn cycles_terminate_without_cyclic_reason_chains_or_alias_resolvability_claims()
 
 #[test]
 fn root_errors_and_disabled_mandatory_edges_have_deterministic_precedence() {
-    let graph = Graph::new(vec![node("enabled", &[]), disabled("disabled")]).unwrap();
+    let graph = Graph::try_new(vec![node("enabled", &[]), disabled("disabled")]).unwrap();
     for roots in [vec!["enabled", "missing"], vec!["missing", "enabled"]] {
         assert_eq!(
             graph.select(
@@ -534,7 +534,7 @@ fn root_errors_and_disabled_mandatory_edges_have_deterministic_precedence() {
         );
     }
     for kind in [Alias, Ancestor, InheritedMember, Owner] {
-        let graph = Graph::new(vec![
+        let graph = Graph::try_new(vec![
             node("source", &[(kind, "disabled")]),
             disabled("disabled"),
         ])
@@ -563,7 +563,7 @@ fn malformed_duplicate_and_dangling_inventories_are_rejected_before_traversal() 
         "nul\0byte",
     ] {
         assert_eq!(
-            Graph::new(vec![node(symbol, &[])]).unwrap_err(),
+            Graph::try_new(vec![node(symbol, &[])]).unwrap_err(),
             SelectionError::InvalidSymbol(symbol.to_owned())
         );
     }
@@ -575,7 +575,7 @@ fn malformed_duplicate_and_dangling_inventories_are_rejected_before_traversal() 
     ];
     for nodes in [duplicate.clone(), duplicate.into_iter().rev().collect()] {
         assert_eq!(
-            Graph::new(nodes).unwrap_err(),
+            Graph::try_new(nodes).unwrap_err(),
             SelectionError::DuplicateSymbol("a".to_owned())
         );
     }
@@ -585,7 +585,7 @@ fn malformed_duplicate_and_dangling_inventories_are_rejected_before_traversal() 
     ];
     for nodes in [dangling.clone(), dangling.into_iter().rev().collect()] {
         assert_eq!(
-            Graph::new(nodes).unwrap_err(),
+            Graph::try_new(nodes).unwrap_err(),
             SelectionError::DanglingEdge {
                 source: "a".to_owned(),
                 target: "absent_a".to_owned(),
@@ -597,7 +597,7 @@ fn malformed_duplicate_and_dangling_inventories_are_rejected_before_traversal() 
 
 #[test]
 fn exact_python_spellings_do_not_collapse_through_rust_identifier_sanitization() {
-    let graph = Graph::new(vec![
+    let graph = Graph::try_new(vec![
         node("pkg.type", &[]),
         node("pkg.r#type", &[]),
         node("pkg.λ", &[]),
@@ -614,7 +614,7 @@ fn exact_python_spellings_do_not_collapse_through_rust_identifier_sanitization()
 #[test]
 fn input_root_edge_and_duplicate_edge_orders_preserve_complete_results() {
     let base = diamond();
-    let graph = Graph::new(base.clone()).unwrap();
+    let graph = Graph::try_new(base.clone()).unwrap();
     for policy in [ReferencedTypes::Include, ReferencedTypes::Dynamic] {
         let expected = choose(&graph, &["pkg.D.call", "pkg.A.other"], policy);
         for offset in 0..base.len() {
@@ -627,7 +627,7 @@ fn input_root_edge_and_duplicate_edge_orders_preserve_complete_results() {
                 node.edges.reverse();
                 node.edges.extend(node.edges.clone());
             }
-            let graph = Graph::new(nodes).unwrap();
+            let graph = Graph::try_new(nodes).unwrap();
             let roots = if offset % 2 == 0 {
                 vec!["pkg.A.other", "pkg.D.call", "pkg.D.call"]
             } else {
@@ -651,7 +651,7 @@ fn deep_cycle_uses_iterative_traversal_and_on_demand_explanations() {
             ],
         ));
     }
-    let graph = Graph::new(nodes).unwrap();
+    let graph = Graph::try_new(nodes).unwrap();
     let selection = choose(&graph, &["chain.n0000"], ReferencedTypes::Include);
     assert_eq!(selection.retained.len(), COUNT + 1);
     assert!(selection.causes.len() <= 2 * graph.nodes.len());

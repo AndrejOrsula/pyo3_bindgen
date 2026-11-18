@@ -143,7 +143,11 @@ impl PythonOutputLock {
             self.available.notify_all();
             return;
         };
-        debug_assert_eq!(state.owner, Some(owner));
+        debug_assert_eq!(
+            state.owner,
+            Some(owner),
+            "the Python output lock must be released by its owning thread"
+        );
         state.depth -= 1;
         if state.depth == 0 {
             state.owner = None;
@@ -371,11 +375,10 @@ impl Drop for StreamRestoreGuard<'_> {
 mod tests {
     use super::*;
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyModule};
-    use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::time::{Duration, Instant};
-    use std::{env, io, panic, process, thread};
+    use std::{env, io, process, thread};
     use tracing::subscriber;
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::Context;
@@ -1092,9 +1095,10 @@ class OneShotHostileSys(type(sys)):
         let subscriber =
             tracing_subscriber::registry().with(PanicOnAcquiredEvent(Arc::clone(&events)));
         let acquiring_lock = Arc::clone(&lock);
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let outcome = thread::spawn(move || {
             subscriber::with_default(subscriber, || acquiring_lock.acquire())
-        }));
+        })
+        .join();
         release_tx.send(()).unwrap();
         owner_thread.join().unwrap();
         release_lock.join().unwrap();

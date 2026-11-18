@@ -20,7 +20,7 @@ pub struct ChildCleanup {
 
 /// Records a child-cleanup error, joining repeats with `; `.
 pub fn record_child_error(slot: &mut Option<String>, error: impl Into<String>) {
-    let error = error.into();
+    let error: String = error.into();
     if let Some(existing) = slot {
         existing.push_str("; ");
         existing.push_str(&error);

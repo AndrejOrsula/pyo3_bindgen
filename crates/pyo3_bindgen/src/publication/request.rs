@@ -29,6 +29,7 @@ pub struct Request {
 impl Request {
     /// Construct a request without filesystem effects. A missing output means standard output
     /// unless `check` is selected; check mode requires an output file.
+    #[must_use]
     pub fn new(
         ir: Option<PathBuf>,
         output: Option<PathBuf>,
@@ -203,10 +204,12 @@ pub struct IrTarget {
 
 impl IrTarget {
     /// The absolute input spelling captured at snapshot time.
+    #[must_use]
     pub fn requested_path(&self) -> &Path {
         &self.requested
     }
     /// Whether the input existed when its identity was captured.
+    #[must_use]
     pub fn was_present_at_snapshot(&self) -> bool {
         self.was_present
     }
@@ -246,6 +249,7 @@ impl Session {
     }
 
     /// Copy input information for diagnostics without lending the publication identity.
+    #[must_use]
     pub fn ir_target(&self) -> Option<IrTarget> {
         self.inner.targets().ir().map(|target| IrTarget {
             requested: target.requested_path().to_owned(),
@@ -254,6 +258,7 @@ impl Session {
     }
 
     /// Copy the frozen output path, or return `None` for standard output.
+    #[must_use]
     pub fn output_path(&self) -> Option<PathBuf> {
         self.inner
             .targets()
@@ -399,6 +404,7 @@ impl Session {
 
     /// Whether file or standard-output bytes were positively delivered, even if not durable.
     /// Conditional delivery includes accepted existing bytes without replacement.
+    #[must_use]
     pub fn output_published(&self) -> bool {
         matches!(self.state.output, engine::DeliveryState::Published(_))
     }
@@ -600,18 +606,22 @@ impl Outcome {
     }
     /// Whether the file-delivery attempt replaced or retained current bytes, when known.
     /// Consult the failure/exit class separately: synchronization may still have failed.
+    #[must_use]
     pub const fn output_update(&self) -> Option<ArtifactUpdate> {
         self.output_update
     }
     /// Stable command exit classification.
+    #[must_use]
     pub fn exit_class(&self) -> ExitClass {
         ExitClass::from(&*self.inner)
     }
     /// Ordered primary and related failures, if any.
+    #[must_use]
     pub fn failure(&self) -> Option<&RunFailure> {
         self.inner.failure()
     }
     /// Generation correlation, or `unavailable` before generation establishes it.
+    #[must_use]
     pub fn operation_id(&self) -> &str {
         self.inner.operation_id()
     }

@@ -251,7 +251,7 @@ impl SymbolTable {
     }
 
     pub(crate) fn register(&mut self, rust_name: &str, origin: impl Into<String>) -> Result<()> {
-        let origin = origin.into();
+        let origin: String = origin.into();
         let canonical_name = canonical_rust_name(rust_name);
         if let Some(previous) = self.symbols.insert(canonical_name.clone(), origin.clone()) {
             return Err(PyBindgenError::CodegenError(format!(

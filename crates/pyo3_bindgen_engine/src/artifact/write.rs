@@ -794,13 +794,13 @@ fn create_staging_file(path: &Path, destination: Option<&Path>) -> io::Result<Fi
         .as_mut()
         .map_or(ptr::null(), |attributes| ptr::from_ref(attributes));
     let path = windows_path(path)?;
+    // SAFETY: `windows_path` rejects interior NULs and appends the required
+    // terminator; the path and optional security descriptor stay alive for
+    // this synchronous call. `security_attributes` is either null or points
+    // to an initialized structure whose descriptor buffer remains owned by
+    // `security_descriptor`. The returned value is checked against
+    // `INVALID_HANDLE_VALUE` below.
     let handle = unsafe {
-        // SAFETY: `windows_path` rejects interior NULs and appends the required
-        // terminator; the path and optional security descriptor stay alive for
-        // this synchronous call. `security_attributes` is either null or points
-        // to an initialized structure whose descriptor buffer remains owned by
-        // `security_descriptor`. The returned value is checked against
-        // `INVALID_HANDLE_VALUE` below.
         CreateFileW(
             path.as_ptr(),
             GENERIC_WRITE,
@@ -814,13 +814,13 @@ fn create_staging_file(path: &Path, destination: Option<&Path>) -> io::Result<Fi
     if handle == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())
     } else {
-        Ok(unsafe {
+        Ok(
             // SAFETY: `handle` came from the successful `CreateFileW` call
             // above, so it is an owned file handle and not
             // `INVALID_HANDLE_VALUE`. `File` takes the sole responsibility for
             // closing it when dropped; no other owner retains this handle.
-            File::from_raw_handle(handle.cast())
-        })
+            unsafe { File::from_raw_handle(handle.cast()) },
+        )
     }
 }
 
@@ -833,12 +833,12 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
 
     let path = windows_path(path)?;
     let mut bytes_needed = 0;
+    // SAFETY: `path` is a live, NUL-terminated UTF-16 buffer. Passing a
+    // null descriptor pointer with length zero is the documented size
+    // probe, and `bytes_needed` is a valid writable DWORD for its output.
+    // The probe's result is handled through `bytes_needed` and
+    // `GetLastError` below.
     unsafe {
-        // SAFETY: `path` is a live, NUL-terminated UTF-16 buffer. Passing a
-        // null descriptor pointer with length zero is the documented size
-        // probe, and `bytes_needed` is a valid writable DWORD for its output.
-        // The probe's result is handled through `bytes_needed` and
-        // `GetLastError` below.
         GetFileSecurityW(
             path.as_ptr(),
             DACL_SECURITY_INFORMATION,
@@ -861,12 +861,12 @@ fn windows_dacl(path: &Path) -> io::Result<Option<Vec<usize>>> {
     }
 
     let mut descriptor = vec![0usize; (bytes_needed as usize).div_ceil(size)];
+    // SAFETY: `descriptor` has an allocation of at least `bytes_needed`
+    // bytes and is properly aligned for the API's byte buffer; its pointer,
+    // `path`, and the writable `bytes_needed` output remain valid for this
+    // synchronous call. The BOOL result is checked before the descriptor
+    // is returned, and `Vec` owns cleanup of the buffer.
     let loaded = unsafe {
-        // SAFETY: `descriptor` has an allocation of at least `bytes_needed`
-        // bytes and is properly aligned for the API's byte buffer; its pointer,
-        // `path`, and the writable `bytes_needed` output remain valid for this
-        // synchronous call. The BOOL result is checked before the descriptor
-        // is returned, and `Vec` owns cleanup of the buffer.
         GetFileSecurityW(
             path.as_ptr(),
             DACL_SECURITY_INFORMATION,
@@ -905,12 +905,12 @@ fn replace_file(
     let staged = windows_path(staged).map_err(ReplaceFailure::unchanged)?;
     let destination = windows_path(destination).map_err(ReplaceFailure::unchanged)?;
     // `std::fs::rename` does not provide `ReplaceFileW`'s destination-ACL preservation.
+    // SAFETY: both path vectors are live, NUL-terminated UTF-16 buffers for
+    // the duration of the synchronous call. The null arguments to
+    // `ReplaceFileW` are its documented optional/reserved parameters; the
+    // `MoveFileExW` destination is non-null. Both BOOL results are handled
+    // below before interpreting `GetLastError`.
     let replaced = unsafe {
-        // SAFETY: both path vectors are live, NUL-terminated UTF-16 buffers for
-        // the duration of the synchronous call. The null arguments to
-        // `ReplaceFileW` are its documented optional/reserved parameters; the
-        // `MoveFileExW` destination is non-null. Both BOOL results are handled
-        // below before interpreting `GetLastError`.
         if destination_exists {
             // ReplaceFileW preserves ACLs and other destination attributes, but
             // its documented WRITE_THROUGH flag is unsupported. The staged file
@@ -1096,11 +1096,9 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
 
-    let changed = unsafe {
-        // SAFETY: `staged` is an open descriptor for the call's duration; uid `-1` leaves the
-        // owner unchanged.
-        libc::fchown(staged.as_raw_fd(), libc::uid_t::MAX, gid)
-    };
+    // SAFETY: `staged` is an open descriptor for the call's duration; uid `-1` leaves the
+    // owner unchanged.
+    let changed = unsafe { libc::fchown(staged.as_raw_fd(), libc::uid_t::MAX, gid) };
     if changed != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EPERM) {
@@ -1114,10 +1112,10 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
             "artifact path contains a NUL byte",
         )
     })?;
-    let names = match read_xattr_buffer(|buffer, size| unsafe {
+    let names = match read_xattr_buffer(|buffer, size| {
         // SAFETY: `path` is NUL-terminated; `buffer` is null with size zero or writable for
         // `size` bytes.
-        libc::llistxattr(path.as_ptr(), buffer.cast(), size)
+        unsafe { libc::llistxattr(path.as_ptr(), buffer.cast(), size) }
     }) {
         Ok(names) => names,
         Err(error) if ignored_xattr_error(&error) => return Ok(()),
@@ -1128,10 +1126,10 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
         .filter(|name| !name.is_empty());
     for name in names {
         let name = CString::new(name).map_err(io::Error::other)?;
-        let value = match read_xattr_buffer(|buffer, size| unsafe {
+        let value = match read_xattr_buffer(|buffer, size| {
             // SAFETY: both strings are NUL-terminated; `buffer` is null with size zero or
             // writable for `size` bytes.
-            libc::lgetxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size)
+            unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size) }
         }) {
             Ok(value) => value,
             // The attribute disappeared after listing; there is nothing left to copy.
@@ -1139,9 +1137,9 @@ fn copy_linux_metadata(destination: &Path, gid: u32, staged: &File) -> io::Resul
             Err(error) if ignored_xattr_error(&error) => continue,
             Err(error) => return Err(error),
         };
+        // SAFETY: `staged` is open, `name` is NUL-terminated, and `value` is readable for
+        // its length.
         let copied = unsafe {
-            // SAFETY: `staged` is open, `name` is NUL-terminated, and `value` is readable for
-            // its length.
             libc::fsetxattr(
                 staged.as_raw_fd(),
                 name.as_ptr(),
@@ -1263,9 +1261,9 @@ fn maybe_inject_staging_unwind() {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            // SAFETY: `none` is a valid, initialized `rlimit` that outlives this synchronous
-            // call, and lowering this process's own core limit cannot fail for permissions.
             assert_eq!(
+                // SAFETY: `none` is a valid, initialized `rlimit` that outlives this synchronous
+                // call, and lowering this process's own core limit cannot fail for permissions.
                 unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const none) },
                 0
             );
@@ -1436,10 +1434,9 @@ mod detailed_write_tests {
     use std::ffi::OsStr;
     #[cfg(any(target_os = "linux", unix))]
     use std::os::unix;
-    use std::panic::AssertUnwindSafe;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
-    use std::{env, fs, io, panic, process};
+    use std::{env, fs, io, process, thread};
 
     fn output(name: &str) -> (PathBuf, PathBuf) {
         let directory = env::temp_dir().join(format!(
@@ -1568,13 +1565,21 @@ mod detailed_write_tests {
     #[test]
     fn staging_file_is_removed_during_unwind() {
         let (directory, output) = output("stage_unwind");
-        super::INJECT_STAGING_UNWIND.with(|flag| flag.set(true));
 
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = TextArtifact::new("unwind").write_detailed(&output);
-        }));
+        let result = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    super::INJECT_STAGING_UNWIND.with(|flag| flag.set(true));
+                    let _ = TextArtifact::new("unwind").write_detailed(&output);
+                })
+                .join()
+        });
 
-        assert!(result.is_err());
+        let payload = result.expect_err("the injected staging panic must unwind the write");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"injected staging unwind")
+        );
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         let _ = fs::remove_dir_all(directory);
     }
@@ -1582,8 +1587,8 @@ mod detailed_write_tests {
     #[cfg(target_os = "linux")]
     fn set_test_xattr(path: &CStr, name: &str, value: &[u8]) -> io::Result<()> {
         let name = CString::new(name).unwrap();
+        // SAFETY: both strings are NUL-terminated and `value` is readable for its length.
         let set = unsafe {
-            // SAFETY: both strings are NUL-terminated and `value` is readable for its length.
             libc::setxattr(
                 path.as_ptr(),
                 name.as_ptr(),
@@ -1602,10 +1607,10 @@ mod detailed_write_tests {
     #[cfg(target_os = "linux")]
     fn get_test_xattr(path: &CStr, name: &str) -> Option<Vec<u8>> {
         let name = CString::new(name).unwrap();
-        super::read_xattr_buffer(|buffer, size| unsafe {
+        super::read_xattr_buffer(|buffer, size| {
             // SAFETY: both strings are NUL-terminated and `buffer` is null or writable for
             // `size` bytes.
-            libc::getxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size)
+            unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buffer.cast(), size) }
         })
         .ok()
     }
@@ -1624,8 +1629,8 @@ mod detailed_write_tests {
 
         // Move the destination to a supplementary group, if the user has one.
         let mut groups: Vec<libc::gid_t> = vec![0; 256];
+        // SAFETY: `groups` is writable for the passed number of entries.
         let count = unsafe {
-            // SAFETY: `groups` is writable for the passed number of entries.
             libc::getgroups(
                 libc::c_int::try_from(groups.len()).unwrap(),
                 groups.as_mut_ptr(),

@@ -38,14 +38,17 @@ impl ProducerAssessment {
     }
 
     /// The input contains no capture assessment.
+    #[must_use]
     pub fn absent() -> Self {
         Self::unknown("absent")
     }
     /// A capture assessment failed shape or consistency validation.
+    #[must_use]
     pub fn invalid() -> Self {
         Self::unknown("invalid")
     }
     /// A capture assessment does not match the decoded schema.
+    #[must_use]
     pub fn schema_mismatch() -> Self {
         Self::unknown("schema_mismatch")
     }
@@ -61,7 +64,7 @@ impl ProducerAssessment {
         representation_complete: bool,
         schema_sha256: impl Into<String>,
     ) -> PyBindgenResult<Self> {
-        let schema_sha256 = schema_sha256.into();
+        let schema_sha256: String = schema_sha256.into();
         if schema_sha256.len() != 64
             || !schema_sha256
                 .bytes()
@@ -82,18 +85,22 @@ impl ProducerAssessment {
     /// Stable status: `not_supplied`, `absent`, `unsupported`, `invalid`,
     /// `schema_mismatch` or `recognized`. Unknown producer facts are never represented
     /// as complete.
+    #[must_use]
     pub const fn status(&self) -> &'static str {
         self.status
     }
     /// Source completeness claim, or `None` unless the assessment is recognized.
+    #[must_use]
     pub const fn source_complete(&self) -> Option<bool> {
         self.source_complete
     }
     /// Representation completeness claim, or `None` unless the assessment is recognized.
+    #[must_use]
     pub const fn representation_complete(&self) -> Option<bool> {
         self.representation_complete
     }
     /// Canonical captured-schema digest, or `None` unless the assessment is recognized.
+    #[must_use]
     pub fn schema_sha256(&self) -> Option<&str> {
         self.schema_sha256.as_deref()
     }
@@ -147,22 +154,27 @@ pub struct SelectionOutput {
 
 impl SelectionOutput {
     /// Selected Rust, ordinary generation report and semantic manifest.
+    #[must_use]
     pub const fn selected(&self) -> &SelectedArtifact {
         &self.selected
     }
     /// Analysis of the selected emission, when analysis output was requested.
+    #[must_use]
     pub const fn analysis(&self) -> Option<&GenerationAnalysis> {
         self.analysis.as_ref()
     }
     /// Precision counts when a precision policy was requested and satisfied.
+    #[must_use]
     pub const fn assessment(&self) -> Option<&PrecisionAssessment> {
         self.assessment.as_ref()
     }
     /// Serialized analysis JSON when analysis output was requested.
+    #[must_use]
     pub const fn analysis_artifact(&self) -> Option<&TextArtifact> {
         self.analysis_artifact.as_ref()
     }
     /// Consume the checked bundle without regenerating, rendering or serializing.
+    #[must_use]
     pub fn into_parts(
         self,
     ) -> (

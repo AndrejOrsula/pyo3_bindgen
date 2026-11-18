@@ -123,8 +123,8 @@ fn comparison_reader_does_not_initialize_python() {
         let result =
             comparison::compare(&manifest, &manifest, &ComparisonOptions::default()).unwrap();
         assert_eq!(result.changes(), []);
-        // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
         assert_eq!(
+            // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
             unsafe { Py_IsInitialized() },
             0,
             "manifest comparison must not initialize Python"

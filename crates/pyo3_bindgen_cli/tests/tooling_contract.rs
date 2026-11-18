@@ -98,7 +98,7 @@ fn cli_analysis_run_span_fields_are_cataloged() {
     let contract = fs::read_to_string(root.join("docs/OBSERVABILITY_CONTRACT.md"))
         .expect("observability contract should exist");
 
-    for field in span.lines().filter_map(|line| {
+    let span_fields = span.lines().filter_map(|line| {
         let line = line.trim();
         let (name, _) = line.split_once('=')?;
         let name = name.trim();
@@ -107,7 +107,8 @@ fn cli_analysis_run_span_fields_are_cataloged() {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
         .then_some(name)
-    }) {
+    });
+    for field in span_fields {
         assert!(
             contract.contains(&format!("`{field}`")),
             "CLI analysis_run span field `{field}` is missing from the observability catalog"
@@ -216,10 +217,10 @@ fn workspace_dependencies_follow_the_recorded_architecture() {
             workspace_names.contains(&from),
             "unexpected workspace package {from}"
         );
-        for dependency in package["dependencies"]
+        let dependencies = package["dependencies"]
             .as_array()
-            .expect("package dependencies should be an array")
-        {
+            .expect("package dependencies should be an array");
+        for dependency in dependencies {
             let to = dependency["name"]
                 .as_str()
                 .expect("dependency should have a name");

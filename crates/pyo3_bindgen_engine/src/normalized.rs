@@ -51,7 +51,7 @@ pub(crate) struct AcquisitionFacts {
     provenance: Vec<String>,
     transport: SourceTransport,
     annotations: Arc<AnnotationFacts>,
-    selection_inventory: Option<Arc<SourceInventory>>,
+    selection_inventory: Option<SourceInventory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +67,7 @@ enum SourceTransport {
 
 impl AcquisitionFacts {
     pub(crate) fn with_selection_inventory(mut self, inventory: Option<SourceInventory>) -> Self {
-        self.selection_inventory = inventory.map(Arc::new);
+        self.selection_inventory = inventory;
         self
     }
 
@@ -301,18 +301,18 @@ impl Completeness {
 /// DTO is stored. The wrapper is intentionally narrow so individual
 /// syntax-owned member families can change without reopening source acquisition or report
 /// publication.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct NormalizedGraph {
     modules: Vec<Module>,
     source: SourceContext,
     diagnostics: Vec<DomainDiagnostic>,
     annotations: Arc<AnnotationFacts>,
-    selection_inventory: Option<Arc<SourceInventory>>,
+    selection_inventory: Option<SourceInventory>,
 }
 
 impl NormalizedGraph {
     pub(crate) fn selection_inventory(&self) -> Option<&SourceInventory> {
-        self.selection_inventory.as_deref()
+        self.selection_inventory.as_ref()
     }
 
     pub(crate) fn annotations(&self) -> &AnnotationFacts {
@@ -406,7 +406,11 @@ impl NormalizedGraph {
         collect_module_diagnostics(&modules, &mut completeness_diagnostics);
         let completeness = Completeness::from_diagnostics(&completeness_diagnostics);
         let identity = SourceIdentity::new(&acquisition, &modules, input_hashes)?;
-        debug_assert_eq!(identity.roots.len(), modules.len());
+        debug_assert_eq!(
+            identity.roots.len(),
+            modules.len(),
+            "source identity must record one root per normalized module"
+        );
         let source = SourceContext {
             identity,
             provenance: SourceProvenance::new(acquisition.provenance.clone())?,
@@ -660,7 +664,7 @@ pub(crate) fn normalize(input: NormalizationInput, budget: &BudgetTracker) -> Re
                     )
                     .map_err(SelectionResourceError::into_generation)?;
             }
-            acquisition.selection_inventory = inventory.map(Arc::new);
+            acquisition.selection_inventory = inventory;
         }
         acquisition
     };
@@ -1337,8 +1341,8 @@ impl<'graph> NormalizedPlan<'graph> {
         let GeneratedTypeIndex {
             paths: all_types,
             non_newtype_paths,
-        } = get_all_types_with_import_aliases(graph.modules(), &config, &import_mode)?;
-        let all_classes = get_all_classes(graph.modules(), &config);
+        } = all_types_with_import_aliases(graph.modules(), &config, &import_mode)?;
+        let all_classes = all_classes(graph.modules(), &config);
         let inherited_members = all_classes
             .iter()
             .filter(|(_, class)| class.uses_dedup_model(&import_mode_view))
@@ -1486,7 +1490,7 @@ fn collect_module_paths(modules: &[Module]) -> HashSet<Path> {
     paths
 }
 
-fn get_all_types(modules: &[Module], config: &Config) -> Vec<TypeBinding> {
+fn all_types(modules: &[Module], config: &Config) -> Vec<TypeBinding> {
     fn collect(input: &[Module], config: &Config) -> Vec<TypeBinding> {
         let mut types = Vec::new();
         for module in input {
@@ -1517,7 +1521,7 @@ fn get_all_types(modules: &[Module], config: &Config) -> Vec<TypeBinding> {
         .collect()
 }
 
-fn get_non_newtype_base_types(modules: &[Module], config: &Config) -> HashSet<Path> {
+fn non_newtype_base_types(modules: &[Module], config: &Config) -> HashSet<Path> {
     fn collect(modules: &[Module], config: &Config, paths: &mut HashSet<Path>) {
         for module in modules {
             if config.generate_enums {
@@ -1541,7 +1545,7 @@ fn get_non_newtype_base_types(modules: &[Module], config: &Config) -> HashSet<Pa
     paths
 }
 
-fn get_all_types_with_import_aliases(
+fn all_types_with_import_aliases(
     modules: &[Module],
     config: &Config,
     import_mode: &ImportMode,
@@ -1565,8 +1569,8 @@ fn get_all_types_with_import_aliases(
         }
     }
 
-    let direct_types = get_all_types(modules, config);
-    let direct_non_newtypes = get_non_newtype_base_types(modules, config);
+    let direct_types = all_types(modules, config);
+    let direct_non_newtypes = non_newtype_base_types(modules, config);
     if !config.generate_imports {
         return Ok(GeneratedTypeIndex {
             paths: direct_types,
@@ -1615,7 +1619,7 @@ fn get_all_types_with_import_aliases(
     })
 }
 
-fn get_all_classes<'module>(
+fn all_classes<'module>(
     modules: &'module [Module],
     config: &Config,
 ) -> HashMap<Path, &'module Class> {

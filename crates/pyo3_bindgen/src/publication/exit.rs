@@ -18,6 +18,7 @@ pub enum ExitClass {
 
 impl ExitClass {
     #[doc(hidden)]
+    #[must_use]
     pub const fn code(self) -> u8 {
         self as u8
     }

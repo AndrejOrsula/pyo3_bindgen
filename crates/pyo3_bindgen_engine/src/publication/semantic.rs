@@ -25,6 +25,7 @@ pub enum SemanticOperationCode {
 
 impl SemanticOperationCode {
     /// Stable machine-readable operation code.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Operation(code) => code.as_str(),
@@ -37,6 +38,7 @@ impl SemanticOperationCode {
     }
 
     /// Coarse compatibility category; the legacy enum cannot identify semantic delivery.
+    #[must_use]
     pub const fn legacy_code(self) -> OperationCode {
         match self {
             Self::Operation(code) => code,
@@ -63,13 +65,16 @@ impl SemanticOperationFailure {
             message: message.into(),
         }
     }
+    #[must_use]
     pub const fn code(&self) -> SemanticOperationCode {
         self.code
     }
+    #[must_use]
     pub fn message(&self) -> &str {
         &self.message
     }
     /// Preserve the message while reducing semantic-specific codes to legacy output categories.
+    #[must_use]
     pub fn into_legacy_failure(self) -> OperationFailure {
         OperationFailure::new(self.code.legacy_code(), self.message)
     }
@@ -111,16 +116,20 @@ pub struct SemanticDeliveryReceipt {
 }
 
 impl SemanticDeliveryReceipt {
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
     /// Ordinary artifact hash, separate from the JSON's SHA-256 association with Rust.
+    #[must_use]
     pub fn hash(&self) -> &str {
         &self.hash
     }
+    #[must_use]
     pub const fn bytes(&self) -> usize {
         self.bytes
     }
+    #[must_use]
     pub const fn durability(&self) -> &DeliveryDurability {
         &self.durability
     }
@@ -161,12 +170,15 @@ pub struct SemanticPublicationAttempt {
 }
 
 impl SemanticPublicationAttempt {
+    #[must_use]
     pub const fn delivery(&self) -> &SemanticDeliveryState {
         &self.delivery
     }
+    #[must_use]
     pub const fn failure(&self) -> Option<&SemanticOperationFailure> {
         self.failure.as_ref()
     }
+    #[must_use]
     pub fn into_parts(self) -> (SemanticDeliveryState, Option<SemanticOperationFailure>) {
         (self.delivery, self.failure)
     }

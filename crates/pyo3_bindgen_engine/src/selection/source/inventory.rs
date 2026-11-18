@@ -25,7 +25,7 @@ impl SourceInventory {
     ) -> Result<Self, SelectionResourceError> {
         meter.entry()?;
         let nested_owners = validated.nested_owners();
-        let c3_linearizations = validated.c3_linearizations().map(AsRef::as_ref);
+        let c3_linearizations = validated.c3_linearizations();
         let schema = validated.schema();
         let mut capture = Capture::default();
         for module in &schema.modules {

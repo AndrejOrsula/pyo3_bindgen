@@ -467,21 +467,17 @@ fn rss_bytes_from_raw(raw: libc::c_long) -> Option<u64> {
 ))]
 fn peak_rss_bytes() -> Option<u64> {
     let mut usage = MaybeUninit::<libc::rusage>::uninit();
-    let status = unsafe {
-        // SAFETY: `usage.as_mut_ptr()` points to aligned, writable storage for one
-        // `libc::rusage`, and it stays live for the call. `RUSAGE_SELF` is a valid
-        // selector. The kernel writes the result there on success; the status check
-        // below prevents reading the storage after a failed call.
-        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr())
-    };
+    // SAFETY: `usage.as_mut_ptr()` points to aligned, writable storage for one
+    // `libc::rusage`, and it stays live for the call. `RUSAGE_SELF` is a valid
+    // selector. The kernel writes the result there on success; the status check
+    // below prevents reading the storage after a failed call.
+    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
     if status != 0 {
         return None;
     }
-    let usage = unsafe {
-        // SAFETY: the preceding `getrusage` call returned zero, which means it
-        // initialized the complete `rusage` value in `usage` before this read.
-        usage.assume_init()
-    };
+    // SAFETY: the preceding `getrusage` call returned zero, which means it
+    // initialized the complete `rusage` value in `usage` before this read.
+    let usage = unsafe { usage.assume_init() };
     rss_bytes_from_raw(usage.ru_maxrss)
 }
 
@@ -496,14 +492,13 @@ fn peak_rss_bytes() -> Option<u64> {
         cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,
         ..PROCESS_MEMORY_COUNTERS::default()
     };
-    let status = unsafe {
-        // SAFETY: `GetCurrentProcess` supplies the current process's valid
-        // pseudo-handle and does not transfer ownership. `counters` is an
-        // aligned writable `PROCESS_MEMORY_COUNTERS` buffer, and `cb` is its
-        // exact byte size. The BOOL result is checked before reading the
-        // returned peak-working-set field.
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb)
-    };
+    // SAFETY: `GetCurrentProcess` supplies the current process's valid
+    // pseudo-handle and does not transfer ownership. `counters` is an
+    // aligned writable `PROCESS_MEMORY_COUNTERS` buffer, and `cb` is its
+    // exact byte size. The BOOL result is checked before reading the
+    // returned peak-working-set field.
+    let status =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
     (status != 0).then(|| u64::try_from(counters.PeakWorkingSetSize).ok())?
 }
 

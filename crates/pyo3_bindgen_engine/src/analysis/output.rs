@@ -36,10 +36,12 @@ impl AnalysisOutputOptions {
         self
     }
     /// The inclusive serialized-byte maximum.
+    #[must_use]
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
     }
     /// Optional policy; absence requests analysis without precision rejection.
+    #[must_use]
     pub const fn precision(&self) -> Option<&PrecisionPolicy> {
         self.precision.as_ref()
     }
@@ -71,18 +73,22 @@ impl AnalysisOutput {
         }
     }
     /// Selected Rust, ordinary report and immutable explanations.
+    #[must_use]
     pub const fn analyzed(&self) -> &AnalyzedArtifact {
         &self.analyzed
     }
     /// Assessment when a precision policy was requested and satisfied.
+    #[must_use]
     pub const fn assessment(&self) -> Option<&PrecisionAssessment> {
         self.assessment.as_ref()
     }
     /// Canonical UTF-8 JSON conforming to `analysis.json`, including one newline.
+    #[must_use]
     pub const fn sidecar(&self) -> &TextArtifact {
         &self.sidecar
     }
     /// Take ownership of the checked artifacts without regenerating or serializing.
+    #[must_use]
     pub fn into_parts(self) -> (AnalyzedArtifact, Option<PrecisionAssessment>, TextArtifact) {
         (self.analyzed, self.assessment, self.sidecar)
     }
@@ -101,10 +107,12 @@ impl AnalysisByteLimitExceeded {
         Self { observed, limit }
     }
     /// Size of the retained prefix plus the rejected append, not the eventual document size.
+    #[must_use]
     pub const fn observed(&self) -> u128 {
         self.observed
     }
     /// Inclusive configured byte maximum.
+    #[must_use]
     pub const fn limit(&self) -> usize {
         self.limit
     }

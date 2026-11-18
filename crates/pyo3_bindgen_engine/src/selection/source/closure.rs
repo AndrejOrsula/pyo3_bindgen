@@ -343,11 +343,11 @@ fn required_shadow_edges_metered(
         if !selection.retained.contains_key(&class_path.to_py()) {
             continue;
         }
-        for edge in class
+        let ancestor_edges = class
             .edges
             .iter()
-            .filter(|edge| edge.kind == EdgeKind::Ancestor)
-        {
+            .filter(|edge| edge.kind == EdgeKind::Ancestor);
+        for edge in ancestor_edges {
             meter.visit().map_err(SourceSelectionError::Resource)?;
             let ancestor = Path::from_py(&edge.target);
             let Some(members) = direct_members.get(&ancestor) else {

@@ -671,12 +671,12 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
 
     let handle = file.as_raw_handle() as HANDLE;
     let mut information = FILE_ID_INFO::default();
+    // SAFETY: `handle` is borrowed from the live `File`, so it remains a
+    // valid non-owning handle for this synchronous call. `information` is
+    // a properly aligned writable `FILE_ID_INFO` buffer and its exact size
+    // is supplied for `FileIdInfo`. The BOOL result is checked before any
+    // output fields are read; the call does not transfer handle ownership.
     if unsafe {
-        // SAFETY: `handle` is borrowed from the live `File`, so it remains a
-        // valid non-owning handle for this synchronous call. `information` is
-        // a properly aligned writable `FILE_ID_INFO` buffer and its exact size
-        // is supplied for `FileIdInfo`. The BOOL result is checked before any
-        // output fields are read; the call does not transfer handle ownership.
         GetFileInformationByHandleEx(
             handle,
             FileIdInfo,
@@ -711,12 +711,12 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
     }
 
     let mut file_system_name = [0_u16; 261];
+    // SAFETY: `handle` remains borrowed from the live `File`. The
+    // 261-element array is an initialized, aligned writable WCHAR buffer,
+    // and its element count is passed as the buffer size. The other output
+    // pointers are null with zero sizes, which this API permits. The BOOL
+    // result is checked before the array is used.
     if unsafe {
-        // SAFETY: `handle` remains borrowed from the live `File`. The
-        // 261-element array is an initialized, aligned writable WCHAR buffer,
-        // and its element count is passed as the buffer size. The other output
-        // pointers are null with zero sizes, which this API permits. The BOOL
-        // result is checked before the array is used.
         GetVolumeInformationByHandleW(
             handle,
             ptr::null_mut(),
@@ -749,21 +749,16 @@ fn windows_opened_file_identity(file: &File, path: &Path) -> Result<Vec<u8>, Str
         ));
     }
 
-    let mut information = unsafe {
-        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a C-compatible structure of
-        // integer and `FILETIME` fields, for which the all-zero bit pattern is
-        // valid. It is used as a writable output buffer and is not read until
-        // the API below reports success.
-        mem::zeroed::<BY_HANDLE_FILE_INFORMATION>()
-    };
-    if unsafe {
-        // SAFETY: `handle` remains valid through the borrowed `File`, and
-        // `information` is an aligned, writable output structure. The BOOL
-        // result is checked before its fields are consumed; this call borrows
-        // rather than closes or otherwise takes ownership of the handle.
-        GetFileInformationByHandle(handle, &raw mut information)
-    } == 0
-    {
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a C-compatible structure of
+    // integer and `FILETIME` fields, for which the all-zero bit pattern is
+    // valid. It is used as a writable output buffer and is not read until
+    // the API below reports success.
+    let mut information = unsafe { mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    // SAFETY: `handle` remains valid through the borrowed `File`, and
+    // `information` is an aligned, writable output structure. The BOOL
+    // result is checked before its fields are consumed; this call borrows
+    // rather than closes or otherwise takes ownership of the handle.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut information) } == 0 {
         return Err(format!(
             "Failed to inspect legacy NTFS artifact identity {} after 128-bit identity was \
              unavailable ({file_id_error}): {}",
@@ -974,13 +969,11 @@ pub fn windows_lexically_normalized_absolute_path(path: &Path) -> Result<PathBuf
         ));
     }
     input.push(0);
-    let required = unsafe {
-        // SAFETY: `input` is a live, NUL-terminated UTF-16 buffer. This
-        // zero-length call supplies the documented null output pointers to
-        // obtain the required capacity, so no output buffer is accessed. The
-        // returned size is checked before a writable buffer is allocated.
-        GetFullPathNameW(input.as_ptr(), 0, ptr::null_mut(), ptr::null_mut())
-    };
+    // SAFETY: `input` is a live, NUL-terminated UTF-16 buffer. This
+    // zero-length call supplies the documented null output pointers to
+    // obtain the required capacity, so no output buffer is accessed. The
+    // returned size is checked before a writable buffer is allocated.
+    let required = unsafe { GetFullPathNameW(input.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) };
     if required == 0 {
         return Err(format!(
             "Failed to normalize Windows artifact path {}: {}",
@@ -991,12 +984,12 @@ pub fn windows_lexically_normalized_absolute_path(path: &Path) -> Result<PathBuf
     let mut capacity = required;
     loop {
         let mut normalized = vec![0_u16; capacity as usize];
+        // SAFETY: `input` remains NUL-terminated and alive, while
+        // `normalized` owns `capacity` initialized WCHAR slots and stays
+        // mutable for the synchronous call. `lpFilePart` is the API's
+        // optional null output. The return value is checked before the
+        // buffer is truncated or converted.
         let written = unsafe {
-            // SAFETY: `input` remains NUL-terminated and alive, while
-            // `normalized` owns `capacity` initialized WCHAR slots and stays
-            // mutable for the synchronous call. `lpFilePart` is the API's
-            // optional null output. The return value is checked before the
-            // buffer is truncated or converted.
             GetFullPathNameW(
                 input.as_ptr(),
                 capacity,

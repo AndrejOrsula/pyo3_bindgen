@@ -389,9 +389,9 @@ fn file_security_descriptor(path: &Path, information: u32) -> Vec<usize> {
 
     let encoded = windows_test_path(path);
     let mut bytes_needed = 0;
+    // SAFETY: `encoded` is a live, NUL-terminated UTF-16 path and the null
+    // descriptor with zero length is the documented size probe.
     let _ = unsafe {
-        // SAFETY: `encoded` is a live, NUL-terminated UTF-16 path and the null
-        // descriptor with zero length is the documented size probe.
         GetFileSecurityW(
             encoded.as_ptr(),
             information,
@@ -407,9 +407,9 @@ fn file_security_descriptor(path: &Path, information: u32) -> Vec<usize> {
     );
 
     let mut descriptor = vec![0usize; (bytes_needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: `descriptor` has at least `bytes_needed` writable bytes and
+    // all pointers remain valid for this synchronous API call.
     let loaded = unsafe {
-        // SAFETY: `descriptor` has at least `bytes_needed` writable bytes and
-        // all pointers remain valid for this synchronous API call.
         GetFileSecurityW(
             encoded.as_ptr(),
             information,
@@ -438,9 +438,9 @@ fn file_owner_sid(path: &Path) -> Vec<u32> {
     let mut descriptor = file_security_descriptor(path, OWNER_SECURITY_INFORMATION);
     let mut owner_defaulted = 0;
     let mut owner = ptr::null_mut();
+    // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
+    // pointers are valid writable locals for this synchronous call.
     let queried = unsafe {
-        // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
-        // pointers are valid writable locals for this synchronous call.
         GetSecurityDescriptorOwner(
             descriptor.as_mut_ptr().cast(),
             &raw mut owner,
@@ -455,15 +455,14 @@ fn file_owner_sid(path: &Path) -> Vec<u32> {
     );
     assert!(!owner.is_null(), "destination owner SID must be present");
 
-    let sid_size = unsafe {
-        // SAFETY: `owner` is non-null and points into the live descriptor
-        // returned by `GetFileSecurityW`.
-        usize::try_from(GetLengthSid(owner)).expect("owner SID length must fit usize")
-    };
+    // SAFETY: `owner` is non-null and points into the live descriptor
+    // returned by `GetFileSecurityW`.
+    let sid_size =
+        unsafe { usize::try_from(GetLengthSid(owner)).expect("owner SID length must fit usize") };
     let mut owner_storage = vec![0u32; sid_size.div_ceil(size_of::<u32>())];
+    // SAFETY: both SID buffers are valid for `sid_size` bytes, and the
+    // destination has enough aligned storage for the copied SID.
     unsafe {
-        // SAFETY: both SID buffers are valid for `sid_size` bytes, and the
-        // destination has enough aligned storage for the copied SID.
         ptr::copy_nonoverlapping(
             owner.cast::<u8>(),
             owner_storage.as_mut_ptr().cast::<u8>(),
@@ -493,9 +492,9 @@ fn file_dacl(path: &Path) -> FileDacl {
     let mut dacl_present = 0;
     let mut dacl_defaulted = 0;
     let mut dacl = ptr::null_mut::<ACL>();
+    // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
+    // pointers are valid writable locals for this synchronous call.
     let queried = unsafe {
-        // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
-        // pointers are valid writable locals for this synchronous call.
         GetSecurityDescriptorDacl(
             descriptor.as_mut_ptr().cast(),
             &raw mut dacl_present,
@@ -514,9 +513,9 @@ fn file_dacl(path: &Path) -> FileDacl {
 
     let mut control = 0;
     let mut revision = 0;
+    // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
+    // pointers are valid writable locals for this synchronous call.
     let control_queried = unsafe {
-        // SAFETY: the descriptor was filled by `GetFileSecurityW`; the output
-        // pointers are valid writable locals for this synchronous call.
         GetSecurityDescriptorControl(
             descriptor.as_mut_ptr().cast(),
             &raw mut control,
@@ -530,30 +529,22 @@ fn file_dacl(path: &Path) -> FileDacl {
         io::Error::last_os_error()
     );
 
-    let ace_count = unsafe {
-        // SAFETY: `dacl` is non-null and was returned by
-        // `GetSecurityDescriptorDacl` for the live descriptor above.
-        (*dacl).AceCount
-    };
+    // SAFETY: `dacl` is non-null and was returned by
+    // `GetSecurityDescriptorDacl` for the live descriptor above.
+    let ace_count = unsafe { (*dacl).AceCount };
     let mut aces = Vec::with_capacity(ace_count as usize);
     for index in 0..u32::from(ace_count) {
         let mut ace = ptr::null_mut();
-        let found = unsafe {
-            // SAFETY: `dacl` is the live ACL returned above, `index` is bounded
-            // by its ACE count, and `ace` is a valid output pointer.
-            GetAce(dacl, index, &raw mut ace)
-        };
+        // SAFETY: `dacl` is the live ACL returned above, `index` is bounded
+        // by its ACE count, and `ace` is a valid output pointer.
+        let found = unsafe { GetAce(dacl, index, &raw mut ace) };
         assert_ne!(found, 0, "GetAce failed: {:?}", io::Error::last_os_error());
         assert!(!ace.is_null(), "ACL ACE pointer must be present");
-        let ace_size = unsafe {
-            // SAFETY: `ace` is a non-null ACE returned by `GetAce`.
-            (*ace.cast::<ACE_HEADER>()).AceSize as usize
-        };
+        // SAFETY: `ace` is a non-null ACE returned by `GetAce`.
+        let ace_size = unsafe { (*ace.cast::<ACE_HEADER>()).AceSize as usize };
         assert!(ace_size >= size_of::<ACE_HEADER>(), "ACL ACE is truncated");
-        let ace_type = unsafe {
-            // SAFETY: `ace` is a non-null ACE returned by `GetAce`.
-            (*ace.cast::<ACE_HEADER>()).AceType
-        };
+        // SAFETY: `ace` is a non-null ACE returned by `GetAce`.
+        let ace_type = unsafe { (*ace.cast::<ACE_HEADER>()).AceType };
         let meaningful_size = match ace_type {
             // These ACE forms end in a variable-length SID. The SID length is
             // always a multiple of four, so any bytes after this size are ACL
@@ -561,14 +552,12 @@ fn file_dacl(path: &Path) -> FileDacl {
             0..=3 | 17 => {
                 let sid_offset = size_of::<ACE_HEADER>() + size_of::<u32>();
                 assert!(ace_size >= sid_offset, "ACL ACE SID is truncated");
-                let sid = unsafe {
-                    // SAFETY: `sid_offset` is within this ACE, and the pointer
-                    // remains valid for this synchronous `GetLengthSid` call.
-                    ace.cast::<u8>().add(sid_offset).cast()
-                };
+                // SAFETY: `sid_offset` is within this ACE, and the pointer
+                // remains valid for this synchronous `GetLengthSid` call.
+                let sid = unsafe { ace.cast::<u8>().add(sid_offset).cast() };
+                // SAFETY: the OS supplied this SID-bearing ACE through
+                // `GetAce`; `sid` points at its SID payload.
                 let sid_size = unsafe {
-                    // SAFETY: the OS supplied this SID-bearing ACE through
-                    // `GetAce`; `sid` points at its SID payload.
                     usize::try_from(GetLengthSid(sid)).expect("ACE SID length must fit usize")
                 };
                 assert!(sid_size > 0, "ACL ACE SID must have a non-zero size");
@@ -580,12 +569,12 @@ fn file_dacl(path: &Path) -> FileDacl {
             meaningful_size <= ace_size,
             "ACL ACE meaningful bytes exceed its reported size"
         );
-        aces.push(unsafe {
+        aces.push(
             // SAFETY: the API-reported ACE size covers the live ACE returned by
             // `GetAce`; `meaningful_size` excludes only trailing alignment
             // padding, and the copied bytes outlive the descriptor allocation.
-            slice::from_raw_parts(ace.cast::<u8>(), meaningful_size).to_vec()
-        });
+            unsafe { slice::from_raw_parts(ace.cast::<u8>(), meaningful_size).to_vec() },
+        );
     }
     FileDacl {
         protected: control & SE_DACL_PROTECTED != 0,
@@ -604,34 +593,29 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
 
     let sid_storage = file_owner_sid(path);
     let sid = sid_storage.as_ptr().cast_mut().cast();
-    let sid_size = unsafe {
-        // SAFETY: `sid` points to the aligned, valid owner SID copied by
-        // `file_owner_sid` and remains live for this synchronous call.
-        usize::try_from(GetLengthSid(sid)).expect("owner SID length must fit usize")
-    };
+    // SAFETY: `sid` points to the aligned, valid owner SID copied by
+    // `file_owner_sid` and remains live for this synchronous call.
+    let sid_size =
+        unsafe { usize::try_from(GetLengthSid(sid)).expect("owner SID length must fit usize") };
 
     let acl_size_bytes = size_of::<ACL>() + size_of::<u32>() * 2 + sid_size;
     let acl_size =
         u32::try_from(acl_size_bytes).expect("owner-only ACL fixture must fit in a DWORD");
     let mut acl_storage = vec![0u32; acl_size_bytes.div_ceil(size_of::<u32>())];
     let acl = acl_storage.as_mut_ptr().cast::<ACL>();
-    let acl_initialized = unsafe {
-        // SAFETY: `acl` points to an aligned, writable buffer of `acl_size`
-        // bytes reserved for one access-allowed ACE.
-        InitializeAcl(acl, acl_size, ACL_REVISION)
-    };
+    // SAFETY: `acl` points to an aligned, writable buffer of `acl_size`
+    // bytes reserved for one access-allowed ACE.
+    let acl_initialized = unsafe { InitializeAcl(acl, acl_size, ACL_REVISION) };
     assert_ne!(
         acl_initialized,
         0,
         "InitializeAcl failed: {:?}",
         io::Error::last_os_error()
     );
-    let ace_added = unsafe {
-        // SAFETY: `acl` and the destination owner's `sid` remain live and
-        // initialized for this call; `FILE_ALL_ACCESS` keeps the test process
-        // able to replace and clean up the deliberately explicit owner ACE.
-        AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid)
-    };
+    // SAFETY: `acl` and the destination owner's `sid` remain live and
+    // initialized for this call; `FILE_ALL_ACCESS` keeps the test process
+    // able to replace and clean up the deliberately explicit owner ACE.
+    let ace_added = unsafe { AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid) };
     assert_ne!(
         ace_added,
         0,
@@ -640,22 +624,19 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
     );
 
     let mut descriptor = SECURITY_DESCRIPTOR::default();
-    let descriptor_initialized = unsafe {
-        // SAFETY: `descriptor` is a writable security-descriptor value and the
-        // revision is the documented SECURITY_DESCRIPTOR_REVISION value.
-        InitializeSecurityDescriptor((&raw mut descriptor).cast(), 1)
-    };
+    // SAFETY: `descriptor` is a writable security-descriptor value and the
+    // revision is the documented SECURITY_DESCRIPTOR_REVISION value.
+    let descriptor_initialized =
+        unsafe { InitializeSecurityDescriptor((&raw mut descriptor).cast(), 1) };
     assert_ne!(
         descriptor_initialized,
         0,
         "InitializeSecurityDescriptor failed: {:?}",
         io::Error::last_os_error()
     );
-    let dacl_set = unsafe {
-        // SAFETY: `descriptor` and `acl` remain live for this synchronous call;
-        // the explicit DACL is present and not defaulted.
-        SetSecurityDescriptorDacl((&raw mut descriptor).cast(), 1, acl, 0)
-    };
+    // SAFETY: `descriptor` and `acl` remain live for this synchronous call;
+    // the explicit DACL is present and not defaulted.
+    let dacl_set = unsafe { SetSecurityDescriptorDacl((&raw mut descriptor).cast(), 1, acl, 0) };
     assert_ne!(
         dacl_set,
         0,
@@ -664,9 +645,9 @@ fn set_nondefault_dacl(path: &Path) -> FileDacl {
     );
 
     let encoded = windows_test_path(path);
+    // SAFETY: `encoded`, `descriptor`, and its referenced ACL/SID buffers
+    // remain live for this synchronous call, and only the DACL is changed.
     let security_set = unsafe {
-        // SAFETY: `encoded`, `descriptor`, and its referenced ACL/SID buffers
-        // remain live for this synchronous call, and only the DACL is changed.
         SetFileSecurityW(
             encoded.as_ptr(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,

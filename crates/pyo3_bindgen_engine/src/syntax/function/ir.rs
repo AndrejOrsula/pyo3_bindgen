@@ -114,7 +114,7 @@ impl Function {
             .params
             .iter()
             .map(|param| {
-                let kind = param.kind.into();
+                let kind: ParameterKind = param.kind.into();
                 let mut parse_facts = ParseFacts::default();
                 // Variadic parameters carry a kind-fixed synthetic annotation in
                 // `Self::parse`; force the same here so the IR path stays byte-identical

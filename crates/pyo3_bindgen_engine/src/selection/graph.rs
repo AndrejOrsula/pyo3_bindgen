@@ -112,7 +112,7 @@ pub(super) struct Selection {
 
 impl Graph {
     #[cfg(test)]
-    pub(super) fn new(mut nodes: Vec<Node>) -> Result<Self, SelectionError> {
+    pub(super) fn try_new(mut nodes: Vec<Node>) -> Result<Self, SelectionError> {
         let mut meter = SelectionMeter::unbounded();
         Self::new_metered(&mut nodes, &mut meter)
     }
@@ -364,7 +364,7 @@ mod edge_kind_tests {
 
     #[test]
     fn shadow_and_export_keep_required_extents_under_dynamic_policy() {
-        let graph = Graph::new(vec![
+        let graph = Graph::try_new(vec![
             Node {
                 symbol: "pkg.run".to_owned(),
                 enabled: true,

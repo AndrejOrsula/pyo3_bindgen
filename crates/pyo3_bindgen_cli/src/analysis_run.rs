@@ -290,7 +290,10 @@ impl InputContext {
                 let stub_hash = stub
                     .schema_sha256()
                     .expect("recognized stub assessment has a schema hash");
-                debug_assert_eq!(capture_hash, stub_hash);
+                debug_assert_eq!(
+                    capture_hash, stub_hash,
+                    "recognized capture and stub assessments must share one schema hash"
+                );
                 ProducerAssessment::recognized(
                     capture.source_complete().unwrap_or(false)
                         && stub.source_complete().unwrap_or(false),

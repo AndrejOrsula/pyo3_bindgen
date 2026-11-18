@@ -19,26 +19,31 @@ impl TextArtifact {
     }
 
     /// Return the artifact contents.
+    #[must_use]
     pub fn contents(&self) -> &str {
         &self.contents
     }
 
     /// Return the artifact contents as bytes.
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         self.contents.as_bytes()
     }
 
     /// Return the artifact size in bytes.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.contents.len()
     }
 
     /// Return whether the artifact is empty.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.contents.is_empty()
     }
 
     /// Return the stable content hash used by generation reports.
+    #[must_use]
     pub fn hash(&self) -> String {
         report::stable_hash(self.bytes())
     }
@@ -87,31 +92,37 @@ impl RustArtifact {
     }
 
     /// Return the formatted Rust source.
+    #[must_use]
     pub fn contents(&self) -> &str {
         self.text.contents()
     }
 
     /// Borrow the exact formatted bytes as text, without parsing or copying.
+    #[must_use]
     pub const fn as_text(&self) -> &TextArtifact {
         &self.text
     }
 
     /// Return the formatted Rust source as bytes.
+    #[must_use]
     pub fn bytes(&self) -> &[u8] {
         self.text.bytes()
     }
 
     /// Return the formatted source size in bytes.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.text.len()
     }
 
     /// Return whether the formatted source is empty.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 
     /// Return the stable hash of the formatted source.
+    #[must_use]
     pub fn hash(&self) -> String {
         self.text.hash()
     }

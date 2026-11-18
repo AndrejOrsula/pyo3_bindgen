@@ -25,7 +25,7 @@ pub(crate) enum LiveOverloads<'py> {
 /// unusable API output. The returned values are the original Python function objects; this
 /// function does not inspect annotations or execute any declaration body.
 pub(crate) fn inspect<'py>(py: Python<'py>, callable: &Bound<'py, PyAny>) -> LiveOverloads<'py> {
-    let get_overloads = match get_overloads_api(py) {
+    let get_overloads = match overloads_api(py) {
         ApiLookup::Unavailable => return LiveOverloads::Unavailable,
         ApiLookup::Unreadable => return LiveOverloads::Unreadable,
         ApiLookup::Available(api) => api,
@@ -102,7 +102,7 @@ enum ApiLookup<'py> {
     Available(Bound<'py, PyAny>),
 }
 
-fn get_overloads_api(py: Python<'_>) -> ApiLookup<'_> {
+fn overloads_api(py: Python<'_>) -> ApiLookup<'_> {
     match runtime_sentinels::optional_attr(py, StdlibModule::Typing, "get_overloads") {
         Ok(Some(api)) if api.is_callable() => return ApiLookup::Available(api),
         Ok(Some(_)) | Err(_) => return ApiLookup::Unreadable,
@@ -171,7 +171,7 @@ mod tests {
                 "live_overloads_order",
             );
             let function = fixture.getattr("f").expect("implementation");
-            match get_overloads_api(py) {
+            match overloads_api(py) {
                 ApiLookup::Available(api) => {
                     let expected = api.call1((&function,)).expect("registered declarations");
                     let expected = expected.cast_exact::<PyList>().expect("list");
@@ -217,7 +217,7 @@ mod tests {
                 "live_overloads_descriptors",
             );
             let class = fixture.getattr("C").expect("class");
-            let provider = get_overloads_api(py);
+            let provider = overloads_api(py);
             let descriptor_groups = fixture
                 .getattr("_descriptor_groups")
                 .expect("controlled descriptor groups")

@@ -3,11 +3,10 @@ use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::types::{PyAny, PyAnyMethods, PyDict, PyDictMethods, PyModule, PyModuleMethods};
 use pyo3_bindgen_engine::{Codegen, Config, DiagnosticSeverity};
 use std::io::{self, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::{env, fs, process};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::{env, fs, process, thread};
 
 static OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PACKAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -81,13 +80,25 @@ fn cleanup_dependency_imports(
     errors
 }
 
+/// Runs fixture cleanup on its own thread and returns its errors.
+///
+/// Cleanup runs from `Drop`, possibly while a test is already unwinding, so neither a
+/// cleanup panic nor a failure to start the thread may panic here: both become errors.
+fn isolated_cleanup(what: &str, cleanup: impl FnOnce() -> Vec<String> + Send) -> Vec<String> {
+    thread::scope(
+        |scope| match thread::Builder::new().spawn_scoped(scope, cleanup) {
+            Ok(worker) => worker
+                .join()
+                .unwrap_or_else(|_| vec![format!("{what} panicked")]),
+            Err(error) => vec![format!("starting {what}: {error}")],
+        },
+    )
+}
+
 fn cleanup_dependency_imports_safely(root: &Path, package_name: &str) -> Vec<String> {
-    match catch_unwind(AssertUnwindSafe(|| {
+    isolated_cleanup("Python import cleanup", || {
         pyo3::Python::attach(|py| cleanup_dependency_imports(py, root, package_name))
-    })) {
-        Ok(errors) => errors,
-        Err(_) => vec!["Python import cleanup panicked".to_owned()],
-    }
+    })
 }
 
 struct TempDependencyPackage {
@@ -356,7 +367,7 @@ if _annotationlib is not None:
 
 impl Drop for HostileDependencyPackage {
     fn drop(&mut self) {
-        let cleanup = catch_unwind(AssertUnwindSafe(|| {
+        let mut errors = isolated_cleanup("Python hostile-fixture cleanup", || {
             pyo3::Python::attach(|py| {
                 let mut errors = cleanup_dependency_imports(py, &self.root, &self.name);
                 match py.import("sys") {
@@ -373,7 +384,9 @@ impl Drop for HostileDependencyPackage {
                             errors.push(format!("restoring sys.stderr: {error}"));
                         }
                     }
-                    Err(error) => errors.push(format!("importing sys for restoration: {error}")),
+                    Err(error) => {
+                        errors.push(format!("importing sys for restoration: {error}"));
+                    }
                 }
                 errors.extend(restore_protected_stdlib_snapshots(
                     py,
@@ -381,11 +394,7 @@ impl Drop for HostileDependencyPackage {
                 ));
                 errors
             })
-        }));
-        let mut errors = match cleanup {
-            Ok(errors) => errors,
-            Err(_) => vec!["Python hostile-fixture cleanup panicked".to_owned()],
-        };
+        });
         if let Err(error) = fs::remove_dir_all(&self.root) {
             if error.kind() != io::ErrorKind::NotFound {
                 errors.push(format!(
@@ -1196,64 +1205,76 @@ fn hostile_dependency_fixture_restores_snapshots_during_unwind() {
             ))
         })
         .unwrap();
-    let mut package_name = None;
-    let mut package_root = None;
+    let package_name = OnceLock::new();
+    let package_root = OnceLock::new();
 
-    let unwind = catch_unwind(AssertUnwindSafe(|| {
-        let package = HostileDependencyPackage::new_cleanup_failure();
-        package_name = Some(package.name.clone());
-        package_root = Some(package.root.clone());
-        let unowned_name = format!("{}_sibling", package.name);
-        let source = format!(
-            "class Imported:\n    __module__ = {name:?}\n",
-            name = package.name,
-        );
-        let error = Codegen::new(dependency_config(false))
-            .module_from_str(&source, "pyo3_bindgen_hostile_dependency_unwind_target")
-            .unwrap()
-            .generate_with_report()
-            .expect_err("dependency cleanup failure must reach the public Codegen result");
-        match error {
-            pyo3_bindgen_engine::PyBindgenError::PyError(error) => assert!(
-                error
-                    .to_string()
-                    .contains("hostile sys.__setattr__ failed for stdout"),
-                "unexpected public cleanup error: {error}"
-            ),
-            error => panic!("unexpected public cleanup error variant: {error}"),
-        }
+    let unwind = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let package = HostileDependencyPackage::new_cleanup_failure();
+                let _ = package_name.set(package.name.clone());
+                let _ = package_root.set(package.root.clone());
+                let unowned_name = format!("{}_sibling", package.name);
+                let source = format!(
+                    "class Imported:\n    __module__ = {name:?}\n",
+                    name = package.name,
+                );
+                let error = Codegen::new(dependency_config(false))
+                    .module_from_str(&source, "pyo3_bindgen_hostile_dependency_unwind_target")
+                    .unwrap()
+                    .generate_with_report()
+                    .expect_err("dependency cleanup failure must reach the public Codegen result");
+                match error {
+                    pyo3_bindgen_engine::PyBindgenError::PyError(error) => assert!(
+                        error
+                            .to_string()
+                            .contains("hostile sys.__setattr__ failed for stdout"),
+                        "unexpected public cleanup error: {error}"
+                    ),
+                    error => panic!("unexpected public cleanup error variant: {error}"),
+                }
 
-        // These assertions must observe production restoration before the fixture's Drop
-        // fallback runs during the intentional unwind below.
-        pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
-            assert_protected_stdlib_keeps_dependency_changes(py, &snapshots, &package.name)?;
-            let sys = py.import("sys")?;
-            assert!(
-                !sys.getattr("__class__")?.is(original_sys_class.bind(py)),
-                "the hostile sys class must still expose the failed cleanup before fallback"
-            );
-            assert!(
-                !sys.getattr("stdout")?.is(original_stdout.bind(py)),
-                "stdout must remain unrecovered before fallback"
-            );
-            assert!(
-                sys.getattr("stderr")?.is(original_stderr.bind(py)),
-                "stderr must be restored after stdout cleanup fails"
-            );
-            sys.getattr("modules")?
-                .set_item(unowned_name.as_str(), py.None())?;
-            let inspect = py.import("inspect")?;
-            inspect.setattr("signature", py.None())?;
-            inspect.setattr("_pyo3_bindgen_unwind_marker", py.None())?;
-            Ok(())
-        })
-        .unwrap();
-        panic!("intentional fixture cleanup unwind");
-    }));
+                // These assertions must observe production restoration before the fixture's Drop
+                // fallback runs during the intentional unwind below.
+                pyo3::Python::attach(|py| -> pyo3::PyResult<()> {
+                    assert_protected_stdlib_keeps_dependency_changes(
+                        py,
+                        &snapshots,
+                        &package.name,
+                    )?;
+                    let sys = py.import("sys")?;
+                    assert!(
+                        !sys.getattr("__class__")?.is(original_sys_class.bind(py)),
+                        "the hostile sys class must still expose the failed cleanup before fallback"
+                    );
+                    assert!(
+                        !sys.getattr("stdout")?.is(original_stdout.bind(py)),
+                        "stdout must remain unrecovered before fallback"
+                    );
+                    assert!(
+                        sys.getattr("stderr")?.is(original_stderr.bind(py)),
+                        "stderr must be restored after stdout cleanup fails"
+                    );
+                    sys.getattr("modules")?
+                        .set_item(unowned_name.as_str(), py.None())?;
+                    let inspect = py.import("inspect")?;
+                    inspect.setattr("signature", py.None())?;
+                    inspect.setattr("_pyo3_bindgen_unwind_marker", py.None())?;
+                    Ok(())
+                })
+                .unwrap();
+                panic!("intentional fixture cleanup unwind");
+            })
+            .join()
+    });
     assert!(unwind.is_err(), "the regression operation must panic");
 
-    let package_name = package_name.expect("fixture must be allocated before the unwind");
-    let package_root = package_root.expect("fixture root must be recorded before the unwind");
+    let package_name = package_name
+        .into_inner()
+        .expect("fixture must be allocated before the unwind");
+    let package_root = package_root
+        .into_inner()
+        .expect("fixture root must be recorded before the unwind");
     let unowned_name = format!("{package_name}_sibling");
     let state = pyo3::Python::attach(|py| -> pyo3::PyResult<_> {
         let sys = py.import("sys")?;

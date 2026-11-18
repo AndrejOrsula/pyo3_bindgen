@@ -149,7 +149,8 @@ fn small_hierarchy_preserves_base_trait_bounds_and_flat_opt_out() {
             .expect("module declarations should be formatted");
     }
     let mut generic_bounds = String::new();
-    for (name, _, _) in cases.iter().filter(|(_, deduplicate, _)| *deduplicate) {
+    let deduplicated_cases = cases.iter().filter(|(_, deduplicate, _)| *deduplicate);
+    for (name, _, _) in deduplicated_cases {
         writeln!(generic_bounds, "fn base_only_{name}<T: {name}::inheritance_base_traits::ShapeMethods>(value: &T, py: Python<'_>) -> PyResult<i64> {{ value.area(py) }}")
             .expect("base-trait consumer helper should be formatted");
     }

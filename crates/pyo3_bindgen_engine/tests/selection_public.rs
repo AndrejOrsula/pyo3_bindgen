@@ -44,8 +44,8 @@ fn generator() -> Codegen {
 
 #[test]
 fn public_selection_returns_bound_manifest_without_initializing_python() {
-    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
+        // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
         unsafe { Py_IsInitialized() },
         0,
         "external-IR selection must not initialize Python"
@@ -57,8 +57,8 @@ fn public_selection_returns_bound_manifest_without_initializing_python() {
         .unwrap()
         .generate_artifact_with_selection()
         .unwrap();
-    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
+        // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
         unsafe { Py_IsInitialized() },
         0,
         "external-IR selection must not initialize Python"

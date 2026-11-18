@@ -20,7 +20,7 @@ impl StubTargetProfile {
         python_minor: u8,
         platform: impl Into<String>,
     ) -> Result<Self, StubFailure> {
-        let platform = platform.into();
+        let platform: String = platform.into();
         if python_major == 0
             || platform.is_empty()
             || platform.len() > 128

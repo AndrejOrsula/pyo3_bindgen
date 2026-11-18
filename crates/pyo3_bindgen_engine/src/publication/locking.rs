@@ -92,12 +92,9 @@ impl Drop for ArtifactLock {
             return;
         }
         loop {
-            if unsafe {
-                // SAFETY: this guard still owns the live descriptor. LOCK_UN is
-                // a valid non-owning operation, and its return value is checked.
-                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN)
-            } == 0
-            {
+            // SAFETY: this guard still owns the live descriptor. LOCK_UN is
+            // a valid non-owning operation, and its return value is checked.
+            if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) } == 0 {
                 break;
             }
             let error = io::Error::last_os_error();
@@ -259,11 +256,9 @@ pub(super) fn artifact_lock_path(identity_key: &[u8]) -> Result<PathBuf, String>
 /// the root and separate `/tmp` namespaces would silently stop excluding each other.
 #[cfg(unix)]
 pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
-    let effective_uid = unsafe {
-        // SAFETY: `geteuid` has no pointer, ownership, or lifetime
-        // preconditions, and this libc binding matches the Unix ABI.
-        libc::geteuid()
-    };
+    // SAFETY: `geteuid` has no pointer, ownership, or lifetime
+    // preconditions, and this libc binding matches the Unix ABI.
+    let effective_uid = unsafe { libc::geteuid() };
     artifact_lock_directory_from(
         env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new),
         env::var_os("XDG_CACHE_HOME").as_deref().map(Path::new),
@@ -335,11 +330,9 @@ pub(super) fn secure_lock_directory(directory: &Path) -> Result<(), String> {
 fn secure_private_directory(directory: &Path) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let effective_uid = unsafe {
-        // SAFETY: `geteuid` has no pointer, ownership, or lifetime
-        // preconditions, and this libc binding matches the Unix ABI.
-        libc::geteuid()
-    };
+    // SAFETY: `geteuid` has no pointer, ownership, or lifetime
+    // preconditions, and this libc binding matches the Unix ABI.
+    let effective_uid = unsafe { libc::geteuid() };
     let metadata = fs::symlink_metadata(directory).map_err(|err| {
         format!(
             "Failed to inspect artifact lock directory {}: {err}",
@@ -406,13 +399,11 @@ pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
 
     impl ComInitialization {
         fn initialize() -> Result<Self, String> {
-            let status = unsafe {
-                // SAFETY: the reserved pointer is null as required, and
-                // `COINIT_APARTMENTTHREADED` is a valid single concurrency
-                // model. The HRESULT is matched below so only successful
-                // initializations are later balanced.
-                CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32)
-            };
+            // SAFETY: the reserved pointer is null as required, and
+            // `COINIT_APARTMENTTHREADED` is a valid single concurrency
+            // model. The HRESULT is matched below so only successful
+            // initializations are later balanced.
+            let status = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
             match status {
                 S_OK | S_FALSE => Ok(Self {
                     must_uninitialize: true,
@@ -431,11 +422,11 @@ pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
     impl Drop for ComInitialization {
         fn drop(&mut self) {
             if self.must_uninitialize {
+                // SAFETY: `must_uninitialize` is set only after this
+                // thread's `CoInitializeEx` returned S_OK or S_FALSE, so
+                // this synchronously dropped guard balances that success
+                // on the same thread.
                 unsafe {
-                    // SAFETY: `must_uninitialize` is set only after this
-                    // thread's `CoInitializeEx` returned S_OK or S_FALSE, so
-                    // this synchronously dropped guard balances that success
-                    // on the same thread.
                     CoUninitialize();
                 };
             }
@@ -444,12 +435,12 @@ pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
 
     let _com = ComInitialization::initialize()?;
     let mut raw_path = ptr::null_mut();
+    // SAFETY: the static `FOLDERID_LocalAppData` reference is valid, flags
+    // are zero, and the null token requests the current user. `raw_path`
+    // is a valid writable out-pointer initialized to null. The API's
+    // HRESULT is checked before dereferencing the result, and its task
+    // memory is freed below before normal control flow returns.
     let status = unsafe {
-        // SAFETY: the static `FOLDERID_LocalAppData` reference is valid, flags
-        // are zero, and the null token requests the current user. `raw_path`
-        // is a valid writable out-pointer initialized to null. The API's
-        // HRESULT is checked before dereferencing the result, and its task
-        // memory is freed below before normal control flow returns.
         SHGetKnownFolderPath(
             &FOLDERID_LocalAppData,
             0,
@@ -465,33 +456,31 @@ pub(super) fn artifact_lock_directory() -> Result<PathBuf, String> {
     } else if raw_path.is_null() {
         Err("Windows returned an empty LocalAppData lock root".to_owned())
     } else {
+        // SAFETY: successful `SHGetKnownFolderPath` returns a non-null,
+        // null-terminated UTF-16 string in one task-memory allocation.
+        // Each `add` stays within that allocation until its documented
+        // terminator, and the raw pointer does not escape this scan.
         let len = unsafe {
-            // SAFETY: successful `SHGetKnownFolderPath` returns a non-null,
-            // null-terminated UTF-16 string in one task-memory allocation.
-            // Each `add` stays within that allocation until its documented
-            // terminator, and the raw pointer does not escape this scan.
             let mut len = 0usize;
             while *raw_path.add(len) != 0 {
                 len += 1;
             }
             len
         };
-        let path = unsafe {
-            // SAFETY: `raw_path` is non-null and points to `len` initialized,
-            // aligned UTF-16 code units in the single allocation returned by
-            // the API; `len` excludes the terminator. `from_wide` copies the
-            // slice before `CoTaskMemFree` below invalidates that allocation.
-            slice::from_raw_parts(raw_path, len)
-        };
+        // SAFETY: `raw_path` is non-null and points to `len` initialized,
+        // aligned UTF-16 code units in the single allocation returned by
+        // the API; `len` excludes the terminator. `from_wide` copies the
+        // slice before `CoTaskMemFree` below invalidates that allocation.
+        let path = unsafe { slice::from_raw_parts(raw_path, len) };
         Ok(PathBuf::from(OsString::from_wide(path))
             .join("pyo3-bindgen")
             .join("artifact-locks"))
     };
+    // SAFETY: `raw_path` is either still null or the task-memory pointer
+    // supplied by `SHGetKnownFolderPath`, whose contract requires
+    // `CoTaskMemFree` even when that call fails. The borrowed path was
+    // copied before this sole cleanup call.
     unsafe {
-        // SAFETY: `raw_path` is either still null or the task-memory pointer
-        // supplied by `SHGetKnownFolderPath`, whose contract requires
-        // `CoTaskMemFree` even when that call fails. The borrowed path was
-        // copied before this sole cleanup call.
         CoTaskMemFree(raw_path.cast());
     };
     result
@@ -529,14 +518,11 @@ pub(super) fn open_artifact_lock_inner(path: &Path) -> io::Result<File> {
         .truncate(false)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)?;
-    if unsafe {
-        // SAFETY: `file` is an open, live `File`; its raw descriptor remains
-        // valid for this non-owning call. The operation combines the valid
-        // `LOCK_EX` and `LOCK_NB` flags, and the return value is checked before
-        // reporting `last_os_error` below.
-        libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
-    } == 0
-    {
+    // SAFETY: `file` is an open, live `File`; its raw descriptor remains
+    // valid for this non-owning call. The operation combines the valid
+    // `LOCK_EX` and `LOCK_NB` flags, and the return value is checked before
+    // reporting `last_os_error` below.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         Ok(file)
     } else {
         Err(io::Error::last_os_error())

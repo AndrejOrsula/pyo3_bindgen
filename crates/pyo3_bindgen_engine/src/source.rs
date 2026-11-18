@@ -34,8 +34,8 @@ impl ExternalIrSourceContext {
         byte_limit: usize,
         provenance: impl Into<String>,
     ) -> PyBindgenResult<Self> {
-        let sha256 = sha256.into();
-        let provenance = provenance.into();
+        let sha256: String = sha256.into();
+        let provenance: String = provenance.into();
         let digest = sha256.strip_prefix("sha256:").unwrap_or_default();
         if digest.len() != 64
             || !digest

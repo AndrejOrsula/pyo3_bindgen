@@ -276,8 +276,8 @@ impl IrAnnotationTypes {
 
     /// Exact-path lookup for a whole annotation token.
     #[must_use]
-    pub(crate) fn get(&self, path: &str) -> Option<&String> {
-        self.by_path.get(path)
+    pub(crate) fn get(&self, path: &str) -> Option<&str> {
+        self.by_path.get(path).map(String::as_str)
     }
 
     /// Rewrite candidates that can start at a byte equal to `first_byte`, longest first.

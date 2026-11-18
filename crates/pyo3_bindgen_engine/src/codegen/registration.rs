@@ -48,7 +48,7 @@ impl Codegen {
     }
 
     fn record_source_provenance(&mut self, provenance: impl Into<String>) {
-        let provenance = provenance.into();
+        let provenance: String = provenance.into();
         if !self.source_provenance.contains(&provenance) {
             self.source_provenance.push(provenance);
         }

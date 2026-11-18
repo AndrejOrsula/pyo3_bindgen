@@ -5,10 +5,9 @@ use pyo3_bindgen_engine::{
 };
 use std::cell::Cell;
 use std::ffi::CString;
-use std::io;
 use std::io::Write;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
+use std::{io, thread};
 use tracing::subscriber;
 
 #[path = "../test_support/python_fixture.rs"]
@@ -278,9 +277,12 @@ fn imported_python_module_alias_uses_its_resolved_name() {
 #[test]
 fn embedded_source_nul_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Codegen::default().module_from_str("value = '\0'", "nul_source")
-    }));
+    let result = thread::spawn(|| {
+        Codegen::default()
+            .module_from_str("value = '\0'", "nul_source")
+            .map(|_| ())
+    })
+    .join();
 
     let error = result
         .expect("interior NUL must not panic")
@@ -294,9 +296,12 @@ fn embedded_source_nul_is_an_error_instead_of_a_panic() {
 #[test]
 fn embedded_module_name_nul_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Codegen::default().module_from_str("value = 1", "nul\0name")
-    }));
+    let result = thread::spawn(|| {
+        Codegen::default()
+            .module_from_str("value = 1", "nul\0name")
+            .map(|_| ())
+    })
+    .join();
 
     let error = result
         .expect("interior NUL must not panic")
@@ -313,14 +318,15 @@ fn embedded_module_name_nul_is_an_error_instead_of_a_panic() {
 fn malformed_live_module_name_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let result = thread::spawn(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
             let module = PyModule::new(py, "malformed_name").unwrap();
             module.setattr("__name__", py.None()).unwrap();
-            Codegen::default().module(&module)
+            Codegen::default().module(&module).map(|_| ())
         })
-    }));
+    })
+    .join();
 
     let error = result
         .expect("malformed __name__ must not panic")
@@ -344,9 +350,12 @@ fn malformed_live_object_metadata_is_an_error_instead_of_a_panic() {
     .into_iter()
     .enumerate()
     {
-        let result = catch_unwind(|| {
-            Codegen::default().module_from_str(source, &format!("bad_metadata_{index}"))
-        });
+        let result = thread::spawn(move || {
+            Codegen::default()
+                .module_from_str(source, &format!("bad_metadata_{index}"))
+                .map(|_| ())
+        })
+        .join();
         let Ok(result) = result else {
             panic!("malformed metadata must not panic: {source}");
         };
@@ -364,7 +373,7 @@ fn missing_parent_package_is_a_generation_error_instead_of_a_panic() {
         Codegen::default().module(&module).unwrap()
     });
 
-    let result = catch_unwind(AssertUnwindSafe(|| codegen.generate()));
+    let result = thread::spawn(move || codegen.generate().map(|_| ())).join();
 
     let error = result
         .expect("missing parent import must not panic")
@@ -379,7 +388,7 @@ fn missing_parent_package_is_a_generation_error_instead_of_a_panic() {
 fn failing_module_dir_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let result = thread::spawn(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
             let source = CString::new(indoc::indoc! {"
@@ -402,9 +411,10 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
                 .unwrap()
                 .cast_into::<PyModule>()
                 .unwrap();
-            Codegen::default().module(&module)
+            Codegen::default().module(&module).map(|_| ())
         })
-    }));
+    })
+    .join();
 
     let error = result
         .expect("failing __dir__ must not panic")
@@ -419,7 +429,7 @@ fn failing_module_dir_is_an_error_instead_of_a_panic() {
 fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
     pyo3::Python::initialize();
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let result = thread::spawn(|| {
         pyo3::Python::attach(|py| {
             Codegen::prime_live_runtime(py).unwrap();
             let source = CString::new(indoc::indoc! {r#"
@@ -442,9 +452,10 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
                 .unwrap()
                 .cast_into::<PyModule>()
                 .unwrap();
-            Codegen::default().module(&module)
+            Codegen::default().module(&module).map(|_| ())
         })
-    }));
+    })
+    .join();
 
     let error = result
         .expect("empty __dir__ name must not panic")
@@ -458,9 +469,12 @@ fn empty_name_from_module_dir_is_an_error_instead_of_a_panic() {
 #[test]
 fn empty_name_from_module_all_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Codegen::default().module_from_str("__all__ = ['']", "empty_all_name")
-    }));
+    let result = thread::spawn(|| {
+        Codegen::default()
+            .module_from_str("__all__ = ['']", "empty_all_name")
+            .map(|_| ())
+    })
+    .join();
 
     let error = result
         .expect("empty __all__ name must not panic")
@@ -516,19 +530,22 @@ fn prelude_reexport_order_is_canonical_not_all_declaration_order() {
 #[test]
 fn empty_name_from_class_dir_is_an_error_instead_of_a_panic() {
     let _fixture = python_fixture::isolate();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Codegen::default().module_from_str(
-            indoc::indoc! {r#"
-                class EmptyDirMeta(type):
-                    def __dir__(cls):
-                        return [""]
+    let result = thread::spawn(|| {
+        Codegen::default()
+            .module_from_str(
+                indoc::indoc! {r#"
+                    class EmptyDirMeta(type):
+                        def __dir__(cls):
+                            return [""]
 
-                class Broken(metaclass=EmptyDirMeta):
-                    pass
-            "#},
-            "empty_class_dir_name",
-        )
-    }));
+                    class Broken(metaclass=EmptyDirMeta):
+                        pass
+                "#},
+                "empty_class_dir_name",
+            )
+            .map(|_| ())
+    })
+    .join();
 
     let error = result
         .expect("empty class __dir__ name must not panic")
@@ -543,9 +560,12 @@ fn empty_name_from_class_dir_is_an_error_instead_of_a_panic() {
 fn noncanonical_live_module_paths_are_rejected_without_panicking() {
     let _fixture = python_fixture::isolate();
     for module_name in ["", ".relative", "trailing.", "double..dot", "rust::path"] {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Codegen::default().module_from_str("value = 1", module_name)
-        }));
+        let result = thread::spawn(move || {
+            Codegen::default()
+                .module_from_str("value = 1", module_name)
+                .map(|_| ())
+        })
+        .join();
         let error = result
             .unwrap_or_else(|_| panic!("invalid path '{module_name}' must not panic"))
             .unwrap_err();

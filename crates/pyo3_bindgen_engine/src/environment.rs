@@ -200,6 +200,7 @@ pub struct LinkedPythonMetadata {
 /// No initialization, attachment or import occurs. Non-`CPython` builds return None
 /// without referencing symbols they may not export or assuming startup safety.
 #[doc(hidden)]
+#[must_use]
 pub fn linked_python_metadata() -> Option<LinkedPythonMetadata> {
     #[cfg(not(any(PyPy, GraalPy, RustPython)))]
     {

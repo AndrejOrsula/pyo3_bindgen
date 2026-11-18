@@ -26,8 +26,8 @@ fn generator() -> Codegen {
 
 #[test]
 fn combined_output_preserves_semantics_and_analysis_bytes_without_python() {
-    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
+        // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
         unsafe { Py_IsInitialized() },
         0,
         "external-IR output must not initialize Python"
@@ -41,8 +41,8 @@ fn combined_output_preserves_semantics_and_analysis_bytes_without_python() {
             SelectionOutputOptions::default().with_analysis(AnalysisOutputOptions::default()),
         )
         .unwrap();
-    // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
     assert_eq!(
+        // SAFETY: `Py_IsInitialized` is a read-only CPython query with no pointer arguments.
         unsafe { Py_IsInitialized() },
         0,
         "external-IR output must not initialize Python"

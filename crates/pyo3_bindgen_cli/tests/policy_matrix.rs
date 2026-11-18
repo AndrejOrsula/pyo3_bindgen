@@ -887,7 +887,8 @@ fn indexed_cli_conflicts_are_exercised_at_the_public_parser() {
         );
     }
 
-    for row in rows.iter().filter(|row| row.get("Kind") == "cli-flag") {
+    let cli_flag_rows = rows.iter().filter(|row| row.get("Kind") == "cli-flag");
+    for row in cli_flag_rows {
         let control = markdown_code(row.get("Control"));
         let applicability = row.get("Source-mode applicability");
         let conflicts = direct_conflict_flags(row);

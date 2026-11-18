@@ -32,11 +32,13 @@ pub enum PublicationPolicy {
 
 impl PublicationPolicy {
     #[doc(hidden)]
+    #[must_use]
     pub const fn cli() -> Self {
         Self::Cli
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn codegen() -> Self {
         Self::Codegen
     }
@@ -73,6 +75,7 @@ impl PublicationPlan {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn targets(&self) -> PublicationTargets<'_> {
         PublicationTargets::from_paths(&self.paths)
     }
@@ -106,11 +109,13 @@ impl PublicationSession {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn policy(&self) -> PublicationPolicy {
         self.policy
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn targets(&self) -> PublicationTargets<'_> {
         PublicationTargets::from_paths(&self.paths)
     }
@@ -399,23 +404,27 @@ pub struct PublicationTarget<'a> {
 
 impl<'a> PublicationTarget<'a> {
     #[doc(hidden)]
+    #[must_use]
     pub const fn kind(self) -> ArtifactPathKind {
         self.kind
     }
 
     /// The absolute spelling captured from the caller's request.
     #[doc(hidden)]
+    #[must_use]
     pub const fn requested_path(&self) -> &'a Path {
         self.absolute
     }
 
     /// The identity-resolved path used for delivery metadata.
     #[doc(hidden)]
+    #[must_use]
     pub const fn path(&self) -> &'a Path {
         self.resolved
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn was_present_at_snapshot(&self) -> bool {
         self.was_present_at_snapshot
     }
@@ -444,26 +453,31 @@ impl<'a> PublicationTargets<'a> {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn ir(self) -> Option<PublicationTarget<'a>> {
         self.ir
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn output(self) -> Option<PublicationTarget<'a>> {
         self.output
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub const fn report(self) -> Option<PublicationTarget<'a>> {
         self.report
     }
 
     /// The frozen analysis destination, with the same write-path policy as Rust/report targets.
+    #[must_use]
     pub const fn analysis(self) -> Option<&'a Path> {
         self.analysis
     }
 
     /// The frozen semantic-manifest destination under the complete write-path policy.
+    #[must_use]
     pub const fn semantic(self) -> Option<&'a Path> {
         self.semantic
     }

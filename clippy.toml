@@ -2,3 +2,6 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+disallowed-methods = [
+    { path = "std::panic::catch_unwind", reason = "Google Rust Style Guide: never rely on unwinding; observe a panic on a joined thread or clean up in Drop" },
+]

@@ -146,10 +146,12 @@ pub struct AnalysisCheck {
 
 impl AnalysisCheck {
     /// Status of the generated Rust artifact.
+    #[must_use]
     pub const fn output(&self) -> ArtifactStatus {
         self.output
     }
     /// Status of the analysis sidecar.
+    #[must_use]
     pub const fn analysis(&self) -> ArtifactStatus {
         self.analysis
     }
@@ -176,10 +178,12 @@ impl AnalysisSession {
     }
 
     /// Copy captured input diagnostics without exposing its filesystem identity.
+    #[must_use]
     pub fn ir_target(&self) -> Option<IrTarget> {
         self.base.ir_target()
     }
     /// Copy the frozen Rust output path, or return `None` for standard output.
+    #[must_use]
     pub fn output_path(&self) -> Option<PathBuf> {
         self.base.output_path()
     }
@@ -208,6 +212,7 @@ impl AnalysisSession {
         self.base.observe_report(report);
     }
     /// Whether Rust output bytes were positively delivered, even if not durable.
+    #[must_use]
     pub fn output_published(&self) -> bool {
         self.base.output_published()
     }
@@ -413,14 +418,17 @@ pub struct AnalysisRunFailure {
 
 impl AnalysisRunFailure {
     /// The primary failure that determined the run's exit classification.
+    #[must_use]
     pub const fn primary(&self) -> &AnalysisOperationFailure {
         &self.primary
     }
     /// Recovery or follow-up failures, in occurrence order.
+    #[must_use]
     pub fn related(&self) -> &[AnalysisOperationFailure] {
         &self.related
     }
     /// Primary message followed by each related failure message.
+    #[must_use]
     pub fn message(&self) -> String {
         let mut message = self.primary.message().to_owned();
         for related in &self.related {
