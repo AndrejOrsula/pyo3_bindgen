@@ -8,7 +8,7 @@ use pyo3_bindgen::pyo3::types::PyString;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{mem, thread};
@@ -281,7 +281,7 @@ impl Capture {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Captured> {
+    fn lock(&self) -> Option<MutexGuard<'_, Captured>> {
         lock(&self.state)
     }
 
@@ -299,7 +299,7 @@ impl Capture {
         let outcome = self.wait(deadline);
         // Only an expired drain cancels; every other outcome comes from a reader that has
         // already returned.
-        if self.cancellable || !self.lock().cancelled {
+        if self.cancellable || self.lock().is_none_or(|captured| !captured.cancelled) {
             if let Some(reader) = self.reader.take() {
                 // `drain` does not panic; a panicked reader leaves nothing more to collect.
                 let _ = reader.join();
@@ -311,7 +311,16 @@ impl Capture {
     fn wait(&self, deadline: Instant) -> (Option<Vec<u8>>, Option<Diagnostic>) {
         loop {
             {
-                let mut captured = self.lock();
+                let Some(mut captured) = self.lock() else {
+                    let failure = diagnostic(
+                        "probe_io_failed",
+                        format!(
+                            "Probe {} reader failed; its capture is unusable.",
+                            self.name
+                        ),
+                    );
+                    return (None, Some(failure));
+                };
                 if captured.oversized {
                     return (None, Some(self.limit_diagnostic()));
                 }
@@ -345,14 +354,20 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        // A capture abandoned without `collect` stops its reader too.
-        self.lock().cancelled = true;
+        // A capture abandoned without `collect` stops its reader too. A poisoned capture
+        // has no running reader left to stop.
+        if let Some(mut captured) = self.lock() {
+            captured.cancelled = true;
+        }
     }
 }
 
-fn lock(state: &Mutex<Captured>) -> MutexGuard<'_, Captured> {
-    // The reader never panics while holding the lock; recovering keeps the bytes it stored.
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+/// Locks a capture; `None` means a thread panicked while holding it.
+///
+/// Poisoning is terminal: the stored bytes and flags may be half-updated, so no caller
+/// reads them, and the capture reports a reader failure instead.
+fn lock(state: &Mutex<Captured>) -> Option<MutexGuard<'_, Captured>> {
+    state.lock().ok()
 }
 
 fn drain(mut stream: impl Source, state: &Mutex<Captured>) {
@@ -361,7 +376,9 @@ fn drain(mut stream: impl Source, state: &Mutex<Captured>) {
         let result = stream
             .ready(POLL)
             .and_then(|ready| ready.then(|| stream.read(&mut buffer)).transpose());
-        let mut captured = lock(state);
+        let Some(mut captured) = lock(state) else {
+            return;
+        };
         if captured.cancelled {
             return;
         }
@@ -424,7 +441,8 @@ fn terminate(child: &mut Child) -> io::Result<ExitStatus> {
 
 /// Why monitoring stopped before the direct probe exited.
 enum Interrupted {
-    /// A capture reached its sentinel byte; collecting that capture reports it.
+    /// A capture reached its sentinel byte or its reader failed; collecting that capture
+    /// reports it.
     Oversized,
     Failed(Diagnostic),
 }
@@ -436,7 +454,11 @@ fn monitor(
     timeout: Duration,
 ) -> Result<ExitStatus, Interrupted> {
     loop {
-        if captures.iter().any(|capture| capture.lock().oversized) {
+        // Collecting the capture reports the limit or the reader failure.
+        if captures
+            .iter()
+            .any(|capture| capture.lock().is_none_or(|captured| captured.oversized))
+        {
             return Err(Interrupted::Oversized);
         }
         if started.elapsed() >= timeout {
@@ -717,8 +739,77 @@ mod tests {
         )
     }
 
+    /// A stream whose reads block until the test sends data, as a Windows pipe read does:
+    /// `ready` cannot wait with a timeout, so a reader blocked in it cannot be cancelled.
+    struct Uncancellable(Receiver<Vec<u8>>);
+
+    impl Source for Uncancellable {
+        const CANCELLABLE: bool = false;
+
+        fn ready(&mut self, _timeout: Duration) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    impl Read for Uncancellable {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let chunk = self.0.recv().unwrap_or_default();
+            buffer[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(30)
+    }
+
+    #[test]
+    fn a_poisoned_capture_reports_a_reader_failure_without_its_bytes() {
+        let (sender, capture) = scripted();
+        sender
+            .send(Ok(b"partial".to_vec()))
+            .expect("scripted capture receiver remains connected");
+        let state = std::sync::Arc::clone(&capture.state);
+        let poisoner = thread::spawn(move || {
+            let _captured = state.lock();
+            panic!("poison the capture");
+        });
+        assert!(
+            poisoner.join().is_err(),
+            "the poisoning thread should panic while holding the capture"
+        );
+        drop(sender);
+        let (bytes, failure) = capture.collect(soon());
+        assert!(
+            bytes.is_none(),
+            "a poisoned capture's bytes are not trusted"
+        );
+        let failure = failure.expect("a poisoned capture reports its reader failure");
+        assert_eq!(failure.code, "probe_io_failed");
+        assert!(
+            failure.message.contains("reader failed"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn an_expired_drain_does_not_wait_for_an_uncancellable_reader() {
+        let (sender, receiver) = sync_channel(0);
+        let capture = Capture::spawn("stdout", Uncancellable(receiver))
+            .expect("uncancellable capture reader should start");
+        let (done, finished) = sync_channel(1);
+        thread::spawn(move || {
+            let _ = done.send(capture.collect(Instant::now() + Duration::from_millis(50)));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(10));
+        // Releases the blocked reader whether or not `collect` returned.
+        drop(sender);
+        let (bytes, failure) =
+            outcome.expect("collect returns at the deadline instead of joining a blocked reader");
+        assert_eq!(bytes.as_deref(), Some(&b""[..]));
+        let failure = failure.expect("an open stream keeps the capture incomplete");
+        assert_eq!(failure.code, "probe_io_failed");
     }
 
     #[test]
@@ -759,7 +850,14 @@ mod tests {
         }
         // The chunk carrying the sentinel byte is the last one the reader accepts.
         assert_eq!(accepted, MAX_CAPTURE / READ_CHUNK + 1);
-        assert_eq!(capture.lock().bytes.len(), MAX_CAPTURE + 1);
+        assert_eq!(
+            capture
+                .lock()
+                .expect("the capture is not poisoned")
+                .bytes
+                .len(),
+            MAX_CAPTURE + 1
+        );
         let (bytes, failure) = capture.collect(soon());
         assert!(bytes.is_none());
         assert_eq!(
@@ -798,7 +896,12 @@ mod tests {
         sender
             .send(Ok(b"partial".to_vec()))
             .expect("scripted capture receiver remains connected");
-        while capture.lock().bytes.is_empty() {
+        while capture
+            .lock()
+            .expect("the capture is not poisoned")
+            .bytes
+            .is_empty()
+        {
             thread::yield_now();
         }
         let started = Instant::now();
@@ -847,7 +950,12 @@ mod tests {
             .read_to_string(&mut descendant)
             .expect("shell fixture reports its descendant");
         assert!(shell.wait().expect("shell fixture exits").success());
-        while capture.lock().bytes.is_empty() {
+        while capture
+            .lock()
+            .expect("the capture is not poisoned")
+            .bytes
+            .is_empty()
+        {
             thread::yield_now();
         }
         let (bytes, failure) = capture.collect(Instant::now() + Duration::from_millis(50));

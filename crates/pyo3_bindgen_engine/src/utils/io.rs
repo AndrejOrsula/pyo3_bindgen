@@ -45,13 +45,20 @@ impl Drop for ReleaseOnUnwind<'_> {
     }
 }
 
+/// The error every acquisition returns once the coordination state is poisoned.
+///
+/// A panic while the state was held may have left `owner` and `depth` inconsistent,
+/// so poisoning is terminal: no later acquisition trusts them.
+fn poisoned_coordination() -> crate::PyBindgenError {
+    crate::PyBindgenError::CodegenError(
+        "Python output coordination is unusable after a panic while its state was held".to_owned(),
+    )
+}
+
 impl PythonOutputLock {
     fn acquire(&self) -> Result<std::thread::ThreadId> {
         let owner = std::thread::current().id();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock().map_err(|_| poisoned_coordination())?;
         // A free lock or same-thread reentrancy proceeds immediately: there is
         // nothing to wait for, and a thread re-entering a lock it already
         // holds could never resolve by waiting anyway. This is the genuine
@@ -80,10 +87,7 @@ impl PythonOutputLock {
                 timeout_milliseconds = PYTHON_OUTPUT_CROSS_THREAD_TIMEOUT.as_millis(),
                 "waiting for process-wide Python runtime coordination"
             );
-            state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = self.state.lock().map_err(|_| poisoned_coordination())?;
             while state
                 .owner
                 .as_ref()
@@ -106,7 +110,7 @@ impl PythonOutputLock {
                 (state, _) = self
                     .available
                     .wait_timeout(state, remaining)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .map_err(|_| poisoned_coordination())?;
             }
             state.owner = Some(owner);
             state.depth += 1;
@@ -129,10 +133,12 @@ impl PythonOutputLock {
     }
 
     fn release(&self, owner: std::thread::ThreadId) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut state) = self.state.lock() else {
+            // Poisoning is terminal (see `poisoned_coordination`): wake every waiter
+            // so each observes it instead of waiting for the timeout.
+            self.available.notify_all();
+            return;
+        };
         debug_assert_eq!(state.owner, Some(owner));
         state.depth -= 1;
         if state.depth == 0 {
@@ -1012,7 +1018,7 @@ class OneShotHostileSys(type(sys)):
             let mut state = lock
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .expect("the private coordination state is not poisoned");
             state.owner = Some(held_owner);
             state.depth = 1;
         }
@@ -1065,7 +1071,7 @@ class OneShotHostileSys(type(sys)):
             let mut state = lock
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .expect("the private coordination state is not poisoned");
             state.owner = Some(held_owner);
             state.depth = 1;
         }
@@ -1095,8 +1101,107 @@ class OneShotHostileSys(type(sys)):
         let state = lock
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .expect("a subscriber panic outside the state mutex must not poison it");
         assert_eq!(state.owner, None);
         assert_eq!(state.depth, 0);
+    }
+
+    #[test]
+    fn poisoned_coordination_state_is_terminal() {
+        let lock = Arc::new(PythonOutputLock {
+            state: Mutex::new(PythonOutputLockState {
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+        });
+        let poisoning_lock = Arc::clone(&lock);
+        let poisoner = std::thread::spawn(move || {
+            let _state = poisoning_lock
+                .state
+                .lock()
+                .expect("a fresh coordination state is not poisoned");
+            panic!("poison the coordination state");
+        });
+        assert!(
+            poisoner.join().is_err(),
+            "the poisoning thread should panic while holding the state"
+        );
+
+        let error = lock
+            .acquire()
+            .expect_err("a poisoned coordination state must refuse acquisition");
+        assert!(
+            error.to_string().contains("unusable after a panic"),
+            "unexpected poisoned-acquisition error: {error}"
+        );
+        // Releasing into a poisoned state neither panics nor reads the state.
+        lock.release(std::thread::current().id());
+    }
+
+    #[test]
+    fn poisoning_wakes_a_contended_waiter_with_an_error() {
+        let lock = Arc::new(PythonOutputLock {
+            state: Mutex::new(PythonOutputLockState {
+                owner: None,
+                depth: 0,
+            }),
+            available: Condvar::new(),
+        });
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner_thread = std::thread::spawn(move || {
+            owner_tx.send(std::thread::current().id()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let held_owner = owner_rx.recv().unwrap();
+        {
+            let mut state = lock
+                .state
+                .lock()
+                .expect("the private coordination state is not poisoned");
+            state.owner = Some(held_owner);
+            state.depth = 1;
+        }
+
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waiting_lock = Arc::clone(&lock);
+        let waiter_events = Arc::clone(&events);
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let subscriber =
+                tracing_subscriber::registry().with(PanicOnAcquiredEvent(waiter_events));
+            let outcome = tracing::subscriber::with_default(subscriber, || waiting_lock.acquire());
+            outcome_tx
+                .send(outcome.map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        wait_until(|| events.load(Ordering::SeqCst) >= 1);
+        // Give the waiter time to enter the condition-variable wait; poisoning
+        // before that point takes the re-lock error path, which must also fail.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let poisoning_lock = Arc::clone(&lock);
+        let poisoner = std::thread::spawn(move || {
+            let _state = poisoning_lock.state.lock();
+            panic!("poison the coordination state");
+        });
+        assert!(
+            poisoner.join().is_err(),
+            "the poisoning thread should panic while holding the state"
+        );
+        lock.release(held_owner);
+
+        let outcome = outcome_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a poisoned release must wake the waiter before the 300 s timeout");
+        let error = outcome.expect_err("a waiter must not acquire a poisoned coordination state");
+        assert!(
+            error.contains("unusable after a panic"),
+            "unexpected poisoned-wait error: {error}"
+        );
+        release_tx.send(()).unwrap();
+        owner_thread.join().unwrap();
+        waiter.join().unwrap();
     }
 }
