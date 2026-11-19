@@ -137,7 +137,8 @@ pub enum AnalysisOutputFailureKind {
 /// publish either artifact.
 #[derive(Debug)]
 pub struct AnalysisOutputFailure {
-    inner: FailureData,
+    // Boxed so that `Result<_, AnalysisOutputFailure>` stays one pointer wide on every target.
+    inner: Box<FailureData>,
 }
 
 #[derive(Debug)]
@@ -154,14 +155,14 @@ struct ByteFailure {
 }
 
 impl AnalysisOutputFailure {
-    pub(crate) const fn generation(failure: GeneratedArtifactFailure) -> Self {
+    pub(crate) fn generation(failure: GeneratedArtifactFailure) -> Self {
         Self {
-            inner: FailureData::Generation(failure),
+            inner: Box::new(FailureData::Generation(failure)),
         }
     }
-    pub(crate) const fn precision(failure: PrecisionFailure) -> Self {
+    pub(crate) fn precision(failure: PrecisionFailure) -> Self {
         Self {
-            inner: FailureData::Precision(failure),
+            inner: Box::new(FailureData::Precision(failure)),
         }
     }
     pub(crate) fn byte_limit(
@@ -169,28 +170,34 @@ impl AnalysisOutputFailure {
         error: AnalysisByteLimitExceeded,
     ) -> Self {
         Self {
-            inner: FailureData::ByteLimit(Box::new(ByteFailure { generated, error })),
+            inner: Box::new(FailureData::ByteLimit(Box::new(ByteFailure {
+                generated,
+                error,
+            }))),
         }
     }
     /// Typed failure category; precision retains its more specific original code.
+    #[must_use]
     pub const fn kind(&self) -> AnalysisOutputFailureKind {
-        match self.inner {
+        match *self.inner {
             FailureData::Generation(_) => AnalysisOutputFailureKind::Generation,
             FailureData::Precision(_) => AnalysisOutputFailureKind::Precision,
             FailureData::ByteLimit(_) => AnalysisOutputFailureKind::ByteLimit,
         }
     }
     /// Stable machine-readable failure code.
+    #[must_use]
     pub fn code(&self) -> &'static str {
-        match &self.inner {
+        match &*self.inner {
             FailureData::Generation(_) => "generation_failed",
             FailureData::Precision(failure) => failure.code(),
             FailureData::ByteLimit(_) => "analysis_byte_limit_exceeded",
         }
     }
     /// Ordinary report, preserving discovery completeness for policy/byte rejection.
+    #[must_use]
     pub fn report(&self) -> &GenerationReport {
-        match &self.inner {
+        match &*self.inner {
             FailureData::Generation(failure) => failure.report(),
             FailureData::Precision(failure) => failure.report(),
             FailureData::ByteLimit(failure) => &failure.generated.report,
@@ -198,29 +205,33 @@ impl AnalysisOutputFailure {
     }
     /// Generated Rust and its report, retained only when sidecar serialization
     /// exceeded its byte limit. Other failures do not return an artifact.
+    #[must_use]
     pub const fn generated_artifact(&self) -> Option<&crate::GeneratedArtifact> {
-        match &self.inner {
+        match &*self.inner {
             FailureData::ByteLimit(failure) => Some(&failure.generated),
             FailureData::Generation(_) | FailureData::Precision(_) => None,
         }
     }
     /// Existing typed generation error, including wall/RSS resource failures.
+    #[must_use]
     pub fn generation_error(&self) -> Option<&PyBindgenError> {
-        match &self.inner {
+        match &*self.inner {
             FailureData::Generation(failure) => Some(failure.error()),
             _ => None,
         }
     }
     /// Original precision rejection and its scoped explanations/assessment.
+    #[must_use]
     pub const fn precision_failure(&self) -> Option<&PrecisionFailure> {
-        match &self.inner {
+        match &*self.inner {
             FailureData::Precision(failure) => Some(failure),
             _ => None,
         }
     }
     /// Exact attempted append and limit for a byte-cap rejection.
+    #[must_use]
     pub fn byte_limit_exceeded(&self) -> Option<&AnalysisByteLimitExceeded> {
-        match &self.inner {
+        match &*self.inner {
             FailureData::ByteLimit(failure) => Some(&failure.error),
             _ => None,
         }
@@ -229,7 +240,7 @@ impl AnalysisOutputFailure {
 
 impl Display for AnalysisOutputFailure {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match &self.inner {
+        match &*self.inner {
             FailureData::Generation(failure) => failure.fmt(formatter),
             FailureData::Precision(failure) => failure.fmt(formatter),
             FailureData::ByteLimit(failure) => failure.error.fmt(formatter),
@@ -239,10 +250,25 @@ impl Display for AnalysisOutputFailure {
 
 impl error::Error for AnalysisOutputFailure {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        match &self.inner {
+        match &*self.inner {
             FailureData::Generation(failure) => Some(failure.error()),
             FailureData::Precision(failure) => Some(failure),
             FailureData::ByteLimit(failure) => Some(&failure.error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AnalysisOutputFailure;
+
+    #[test]
+    fn output_failure_is_one_pointer_wide() {
+        // `clippy::result_large_err` rejected the unboxed failure on aarch64-apple-darwin.
+        assert_eq!(
+            size_of::<AnalysisOutputFailure>(),
+            size_of::<usize>(),
+            "the failure payload must stay boxed"
+        );
     }
 }

@@ -198,24 +198,29 @@ pub struct SelectionOutputFailure(pub(crate) AnalysisOutputFailure);
 
 impl SelectionOutputFailure {
     /// Stable machine-readable failure code.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         self.0.code()
     }
     /// Generation report associated with the failure.
+    #[must_use]
     pub fn report(&self) -> &GenerationReport {
         self.0.report()
     }
     /// Typed generation error when generation itself failed; `None` for precision
     /// rejection and analysis-byte-limit rejection.
+    #[must_use]
     pub fn generation_error(&self) -> Option<&PyBindgenError> {
         self.0.generation_error()
     }
     /// Precision rejection details, or `None` for generation and byte-limit failures.
+    #[must_use]
     pub const fn precision_failure(&self) -> Option<&PrecisionFailure> {
         self.0.precision_failure()
     }
     /// Attempted append and configured limit for a byte-cap rejection; `None` for
     /// generation and precision failures.
+    #[must_use]
     pub fn analysis_byte_limit_exceeded(&self) -> Option<&AnalysisByteLimitExceeded> {
         self.0.byte_limit_exceeded()
     }
