@@ -160,6 +160,16 @@ fn workflow_job_has_continued_step(job: &Yaml) -> bool {
 const PUBLISH_RUNNER: &str = "ubuntu-24.04";
 const DENY_ADMISSION: &str = "${{ always() }}";
 
+/// Returns a `permissions` mapping as `(scope, level)` pairs in document order.
+fn permission_names(permissions: &Yaml) -> Option<Vec<(&str, &str)>> {
+    permissions.as_hash().map(|entries| {
+        entries
+            .iter()
+            .filter_map(|(name, level)| Some((name.as_str()?, level.as_str()?)))
+            .collect()
+    })
+}
+
 fn assert_workflow_runs_on_default_branch(name: &str, workflow: &str) {
     assert!(
         workflow.contains("push:") && workflow.contains("branches:"),
@@ -1901,6 +1911,192 @@ fn release_entrypoints_reject_empty_tag_values() {
 
 #[cfg(unix)]
 #[test]
+fn release_entrypoints_separate_verification_from_the_registry_token() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let run = |script: &str, args: &[&str], token: Option<&str>| {
+        let mut command = process::Command::new(root.join("scripts").join(script));
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default());
+        if let Some(token) = token {
+            command.env("CARGO_REGISTRY_TOKEN", token);
+        }
+        let output = command.output().expect("release entrypoint should run");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    // Each refusal precedes tool resolution, so no toolchain or tag is needed to reach it.
+    for (script, args, token, expected) in [
+        (
+            "release-preflight.sh",
+            &["--tag", "v0.0.0"][..],
+            Some("release-token-isolation-marker"),
+            "package verification must run before a registry credential exists",
+        ),
+        (
+            "release-preflight.sh",
+            &["--check", "--checksums", "/nonexistent/verified.sha256"][..],
+            None,
+            "--checksums is not available with --check",
+        ),
+        (
+            "release-preflight.sh",
+            &["--checksums", "relative.sha256"][..],
+            None,
+            "--checksums requires an absolute path",
+        ),
+        (
+            "publish-workspace.sh",
+            &[
+                "--tag",
+                "v0.0.0",
+                "--verified-checksums",
+                "/nonexistent/verified.sha256",
+            ][..],
+            None,
+            "CARGO_REGISTRY_TOKEN is required",
+        ),
+        (
+            "publish-workspace.sh",
+            &["--tag", "v0.0.0"][..],
+            Some("release-token-isolation-marker"),
+            "--verified-checksums is required",
+        ),
+    ] {
+        let (success, stderr) = run(script, args, token);
+        assert!(
+            !success && stderr.contains(expected) && !stderr.contains("isolation-marker"),
+            "{script} {args:?} should fail with '{expected}'\nstderr:\n{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_verified_checksums_bind_the_exact_package_list() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseTagFixture::new();
+    let output = fixture
+        .bash(
+            &root,
+            r#"set -Eeuo pipefail
+source "$RELEASE_COMMON"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+mkdir package
+printf 'first archive' > package/alpha-1.2.3.crate
+printf 'second archive' > package/beta-1.2.3.crate
+release_common_write_archive_checksums python3 "$PWD/verified.sha256" "$PWD/package" 1.2.3 alpha beta
+expected="$(cd package && sha256sum alpha-1.2.3.crate beta-1.2.3.crate)"
+[[ "$(<verified.sha256)" == "$expected" ]] || die 'writer must emit sha256sum lines in package order'
+read_back="$(release_common_read_verified_checksums "$PWD/verified.sha256" 1.2.3 alpha beta)"
+[[ "$read_back" == "$(cut -d' ' -f1 <<<"$expected")" ]] || die 'reader must return the written checksums'
+if release_common_write_archive_checksums python3 "$PWD/verified.sha256" "$PWD/package" 1.2.3 alpha missing 2>/dev/null; then
+    die 'writer must fail when an archive is missing'
+fi
+alpha="$(sed -n 1p <<<"$expected")"
+beta="$(sed -n 2p <<<"$expected")"
+reject() {
+    local reason="$1"
+    shift
+    printf '%s\n' "$@" > rejected.sha256
+    if release_common_read_verified_checksums "$PWD/rejected.sha256" 1.2.3 alpha beta >/dev/null 2>&1; then
+        die "reader must reject ${reason}"
+    fi
+}
+reject 'a missing package' "$alpha"
+reject 'an extra package' "$alpha" "$beta" "$beta"
+reject 'reordered packages' "$beta" "$alpha"
+reject 'another version' "${alpha/1.2.3/1.2.4}" "$beta"
+reject 'an uppercase digest' "${alpha^^}" "$beta"
+reject 'a short digest' "${alpha:1}" "$beta"
+reject 'a path in the archive name' "${alpha/alpha/..\/alpha}" "$beta"
+: > rejected.sha256
+if release_common_read_verified_checksums "$PWD/rejected.sha256" 1.2.3 alpha beta >/dev/null 2>&1; then
+    die 'reader must reject an empty file'
+fi
+if release_common_read_verified_checksums "$PWD/absent.sha256" 1.2.3 alpha beta >/dev/null 2>&1; then
+    die 'reader must reject a missing file'
+fi
+ln -s verified.sha256 linked.sha256
+if release_common_read_verified_checksums "$PWD/linked.sha256" 1.2.3 alpha beta >/dev/null 2>&1; then
+    die 'reader must reject a symlink'
+fi
+"#,
+        )
+        .output()
+        .expect("verified checksum subprocess should run");
+    assert!(
+        output.status.success(),
+        "verified checksums must round-trip and reject any other package list\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn release_token_runner_exposes_the_token_to_one_reduced_environment() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseTagFixture::new();
+    let output = fixture
+        .bash(
+            &root,
+            r#"set -Eeuo pipefail
+source "$RELEASE_COMMON"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+export HOME="$PWD" CARGO_HOME="$PWD/cargo" RUSTUP_HOME="$PWD/rustup" RUSTUP_AUTO_INSTALL=0
+export RUSTC_WRAPPER=/hostile/wrapper CARGO_BUILD_RUSTC_WRAPPER=/hostile/wrapper
+export RUSTFLAGS=--hostile CARGO_ENCODED_RUSTFLAGS=--hostile LD_PRELOAD= CARGO_TARGET_DIR="$PWD/target"
+export token=caller-exported-local-name name=caller-exported-loop-name
+readonly PINNED_EXPORT=readonly-and-exported
+export PINNED_EXPORT
+cat > probe <<'PROBE'
+#!/bin/bash
+tr '\0' ' ' < "/proc/$$/cmdline"
+printf '\n'
+/usr/bin/env | LC_ALL=C sort
+PROBE
+chmod 700 probe
+observed="$(release_common_exec_with_registry_token secret-marker "$PWD/probe" publish --no-verify)"
+argv="$(sed -n 1p <<<"$observed")"
+[[ "$argv" == *'probe publish --no-verify '* ]] || die "arguments were not forwarded: ${argv}"
+[[ "$argv" != *secret-marker* ]] || die 'the token reached a command line'
+names="$(sed 1d <<<"$observed" | cut -d= -f1 | grep -v -x -e _ -e PWD -e SHLVL -e OLDPWD | tr '\n' ' ')"
+[[ "$names" == 'CARGO_HOME CARGO_REGISTRY_TOKEN HOME PATH RUSTUP_AUTO_INSTALL RUSTUP_HOME ' ]] ||
+    die "unexpected environment for the token-bearing command: ${names}"
+grep -q -x 'CARGO_REGISTRY_TOKEN=secret-marker' <<<"$observed" || die 'the token did not reach the command'
+[[ ! -v CARGO_REGISTRY_TOKEN ]] || die 'the token leaked into the calling shell'
+[[ "$(/usr/bin/env)" != *secret-marker* ]] || die 'the token leaked to a later child'
+[[ "$(/usr/bin/env)" == *RUSTC_WRAPPER=/hostile/wrapper* ]] || die 'the calling environment must be unchanged'
+if release_common_exec_with_registry_token secret-marker /bin/false; then
+    die 'the command status must be returned'
+fi
+if release_common_exec_with_registry_token '' "$PWD/probe" >/dev/null 2>&1; then
+    die 'an empty token must be refused'
+fi
+"#,
+        )
+        .output()
+        .expect("token runner subprocess should run");
+    assert!(
+        output.status.success(),
+        "the token-bearing command must see only the allowlisted environment\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn release_metadata_rejects_field_delimiters() {
     let Some(root) = workspace_root() else {
         return;
@@ -3317,11 +3513,24 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "{name} should document that only check mode permits exact-version overrides"
         );
     }
+    // Verification (a build, so dependency code) lives only in the tokenless preflight.
+    // The publisher holds the token and must never build: both of its Cargo mutations
+    // carry --no-verify, and the verified checksum record replaces the build it skips.
     assert!(
         release_preflight.contains("--locked")
-            && workspace_publisher.contains("--locked")
-            && !workspace_publisher.contains("--no-verify"),
-        "release scripts must preserve lockfile and package verification gates"
+            && !release_preflight.contains("--no-verify")
+            && workspace_publisher.matches("--no-verify").count() == 4
+            && workspace_publisher.contains("`cargo publish --no-verify` in a reduced environment")
+            && workspace_publisher.contains(
+                "package --workspace --exclude pyo3_bindgen_examples --locked --no-verify\n"
+            )
+            && workspace_publisher.contains(
+                "publish --package \"$package\" --registry crates-io --locked --no-verify; then"
+            )
+            && workspace_publisher.contains("release_common_read_verified_checksums")
+            && workspace_publisher.contains("[[ \"$local_checksum\" == \"$verified_checksum\" ]]")
+            && release_preflight.contains("release_common_write_archive_checksums"),
+        "the preflight must verify packages and the token-holding publisher must never build"
     );
     assert!(
         release_preflight
@@ -3344,25 +3553,55 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let package_position = release_preflight
         .find("package --workspace --exclude pyo3_bindgen_examples --locked")
         .expect("release preflight should package the workspace");
+    let token_refusal_position = release_preflight
+        .find("if [[ \"$CHECK_ONLY\" == false && \"$REGISTRY_TOKEN_WAS_PRESENT\" == true ]]")
+        .expect("release preflight should refuse to verify while a token is present");
+    let tool_resolution_position = release_preflight
+        .find("release_common_resolve_executable \"$CARGO_BIN\" CARGO_BIN")
+        .expect("release preflight should resolve Cargo");
     assert!(
         token_flag_position < token_unset_position
-            && token_unset_position < package_position
+            && token_unset_position < token_refusal_position
+            && token_refusal_position < tool_resolution_position
+            && tool_resolution_position < package_position
             && release_preflight.contains("unset RELEASE_REGISTRY_TOKEN")
-            && release_preflight.contains("if [[ \"$REGISTRY_TOKEN_WAS_PRESENT\" != true ]]")
+            && !release_preflight.contains("CARGO_REGISTRY_TOKEN is required")
             && release_preflight.contains("export -n REGISTRY_TOKEN_WAS_PRESENT"),
-        "release preflight must retain only a non-exported token-presence flag"
+        "release preflight must refuse a registry token before it resolves or runs any tool"
     );
     assert!(
         workspace_publisher.contains("unset RELEASE_REGISTRY_TOKEN")
             && workspace_publisher.contains("export -n RELEASE_REGISTRY_TOKEN")
-            && workspace_publisher
-                .contains("CARGO_REGISTRY_TOKEN=\"$RELEASE_REGISTRY_TOKEN\" \"$PREFLIGHT\"")
+            && !workspace_publisher.contains("CARGO_REGISTRY_TOKEN=\"$RELEASE_REGISTRY_TOKEN\"")
             && workspace_publisher.contains(
-                "if ! CARGO_REGISTRY_TOKEN=\"$RELEASE_REGISTRY_TOKEN\" \\\n        \"$CARGO_BIN\""
+                "if ! release_common_exec_with_registry_token \"$RELEASE_REGISTRY_TOKEN\" \\\n        \"$CARGO_BIN\" \"+${RUST_TOOLCHAIN}\" publish"
+            )
+            && workspace_publisher.matches("\"$RELEASE_REGISTRY_TOKEN\"").count() == 2
+            && workspace_publisher.contains("[[ -n \"$RELEASE_REGISTRY_TOKEN\" ]] || die")
+            && workspace_publisher.matches("\"$PREFLIGHT\"").count() == 2
+            && workspace_publisher.contains(
+                "preflight_args=(--check)\n    if [[ -n \"$REQUESTED_TAG\" ]]; then\n        preflight_args+=(--tag \"$REQUESTED_TAG\")\n    fi\n    \"$PREFLIGHT\" \"${preflight_args[@]}\""
             )
             && !workspace_publisher.contains("export CARGO_REGISTRY_TOKEN"),
-        "publisher must keep the token private and pass it only to preflight and publish"
+        "publisher must pass the token only to the reduced-environment upload and run the preflight only in check mode"
     );
+    let token_runner = bounded_section(
+        &release_common,
+        "release_common_exec_with_registry_token() {",
+        "\n}\n",
+        "shared release policy",
+    );
+    for required in [
+        "PATH|HOME|CARGO_HOME|RUSTUP_HOME|RUSTUP_AUTO_INSTALL) ;;",
+        "*) export -n \"${exported_name?}\" ;;",
+        "done < <(compgen -e)",
+        "CARGO_REGISTRY_TOKEN=\"$registry_token\" exec \"$@\"",
+    ] {
+        assert!(
+            token_runner.contains(required),
+            "the token runner should contain {required}"
+        );
+    }
     for (name, script) in [
         ("release preflight", release_preflight.as_str()),
         ("workspace publisher", workspace_publisher.as_str()),
@@ -3408,11 +3647,12 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         workspace_publisher.contains(
             r#"release_head="$("$GIT_BIN" -C "$REPOSITORY_ROOT" rev-parse --verify 'HEAD^{commit}')" ||"#
         ) && workspace_publisher
-            .contains(r#"post_preflight_head="$("$GIT_BIN" rev-parse --verify 'HEAD^{commit}')" ||"#)
-            && workspace_publisher.contains("[[ \"$post_preflight_head\" == \"$release_head\" ]]")
+            .find("verify_release_identity \"before packaging workspace ${workspace_version}\"")
+            .zip(workspace_publisher.find("package --workspace --exclude pyo3_bindgen_examples"))
+            .is_some_and(|(identity, package)| identity < package)
             && workspace_publisher.contains("repository_url")
             && workspace_publisher.contains("public_remote"),
-        "publisher must pin repository identity across preflight"
+        "publisher must pin repository identity before it packages"
     );
     let publisher_loop = bounded_section(
         &workspace_publisher,
@@ -3536,6 +3776,41 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         identity_position < auth_position && auth_position < publish_position,
         "workflow identity gate must precede OIDC authentication and publication"
     );
+    let publish_yaml = parse_yaml("publish workflow", &publish_workflow);
+    let verify_job = workflow_job(&publish_yaml, "verify");
+    let publish_job = workflow_job(&publish_yaml, "publish");
+    let verify_runs = workflow_job_runs(verify_job).join("\n");
+    let publish_runs = workflow_job_runs(publish_job).join("\n");
+    assert!(
+        permission_names(&publish_yaml["permissions"]) == Some(vec![("contents", "read")])
+            && permission_names(&verify_job["permissions"]) == Some(vec![("contents", "read")])
+            && verify_job["environment"].is_badvalue()
+            && !workflow_job_uses(verify_job, "rust-lang/crates-io-auth-action@")
+            && !verify_runs.contains("publish-workspace.sh")
+            && !format!("{verify_job:?}").contains("CARGO_REGISTRY_TOKEN")
+            && verify_runs.contains(
+                "scripts/release-preflight.sh --tag \"$RELEASE_TAG\" --checksums \"$checksums\""
+            )
+            && verify_job["outputs"]["checksums"].as_str()
+                == Some("${{ steps.verify.outputs.checksums }}"),
+        "package verification must run in a job with no environment, OIDC permission or credential"
+    );
+    assert!(
+        permission_names(&publish_job["permissions"])
+            == Some(vec![("contents", "read"), ("id-token", "write")])
+            && publish_job["needs"].as_str() == Some("verify")
+            && publish_job["environment"].as_str() == Some("crates-io")
+            && workflow_job_use_count(publish_job, "rust-lang/crates-io-auth-action@") == 1
+            && publish_runs.matches("scripts/release-preflight.sh").count() == 1
+            && publish_runs.contains("scripts/release-preflight.sh --check --tag \"$RELEASE_TAG\"")
+            && publish_runs.contains(
+                "scripts/publish-workspace.sh --tag \"$RELEASE_TAG\" --verified-checksums \"${RUNNER_TEMP}/verified-archives.sha256\""
+            )
+            && !publish_runs.contains("cargo ")
+            && publish_workflow
+                .contains("VERIFIED_ARCHIVE_CHECKSUMS: ${{ needs.verify.outputs.checksums }}"),
+        "the credential-holding job must depend on verification and never build"
+    );
     assert!(
         security_workflow.contains("schedule:")
             && cargo_deny_workflow
@@ -3570,7 +3845,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         !publish_workflow.contains("--no-verify")
             && !publish_workflow.contains("CARGO_REGISTRY_TOKEN: ${{ secrets."),
-        "publishing should verify packages and use short-lived trusted credentials"
+        "publishing should leave verification to the scripts and use short-lived trusted credentials"
     );
     let workflow_input_lines = publish_workflow
         .lines()

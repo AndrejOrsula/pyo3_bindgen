@@ -62,12 +62,16 @@ readonly PYTHON_VERSION="${RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}}"
 
 CHECK_ONLY=false
 REQUESTED_TAG=""
+CHECKSUMS_FILE=""
 
 usage() {
     cat <<'EOF'
-Usage: scripts/release-preflight.sh [--check] [--tag vX.Y.Z]
+Usage: scripts/release-preflight.sh [--check] [--tag vX.Y.Z] [--checksums FILE]
 
-Fail-closed release preflight for the pyo3_bindgen workspace.
+Fail-closed release preflight for the pyo3_bindgen workspace. Normal mode
+builds every packaged crate, which runs dependency build scripts and proc
+macros, so it refuses to start while CARGO_REGISTRY_TOKEN is set: package
+verification happens before any registry credential exists.
 
   --check       Validate local configuration and print the release plan only.
                 This mode validates the local Rust toolchain inventory before
@@ -75,6 +79,10 @@ Fail-closed release preflight for the pyo3_bindgen workspace.
   --tag TAG     Require TAG to equal v<workspace version>. Normal mode also
                 requires HEAD and the advertised public GitHub tag to resolve
                 to the exact same commit.
+  --checksums FILE
+                After every gate passes, write the SHA-256 of each verified
+                archive to the absolute path FILE. The publisher requires
+                this record. Not available with --check.
   -h, --help    Show this help.
 
 Normal releases require the checked-in Rust 1.100.0 and shared CPython 3.10.22
@@ -94,6 +102,12 @@ while (($# > 0)); do
             REQUESTED_TAG="$2"
             shift 2
             ;;
+        --checksums)
+            (($# >= 2)) || die "--checksums requires a value"
+            [[ "$2" == /* ]] || die "--checksums requires an absolute path"
+            CHECKSUMS_FILE="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -103,6 +117,15 @@ while (($# > 0)); do
             ;;
     esac
 done
+
+if [[ "$CHECK_ONLY" == true && -n "$CHECKSUMS_FILE" ]]; then
+    die "--checksums is not available with --check"
+fi
+# Verification compiles the packaged crates, which runs dependency build scripts
+# and proc macros. Refuse to do that in a process tree that holds the credential.
+if [[ "$CHECK_ONLY" == false && "$REGISTRY_TOKEN_WAS_PRESENT" == true ]]; then
+    die "package verification must run before a registry credential exists; run it without CARGO_REGISTRY_TOKEN"
+fi
 
 release_common_resolve_executable "$CARGO_BIN" CARGO_BIN
 release_common_resolve_executable "$PYTHON_BIN" PYTHON_BIN
@@ -117,8 +140,8 @@ cd -- "$REPOSITORY_ROOT"
 
 metadata_line="$(release_common_workspace_metadata "$CARGO_BIN" "$PYTHON_BIN" "$RUST_TOOLCHAIN" sorted "$RUSTUP_BIN")" || die "could not read release metadata with stable Cargo"
 
-IFS=$'\t' read -r workspace_version _target_directory repository_url <<<"$metadata_line"
-[[ -n "$workspace_version" && -n "$repository_url" ]] || die "incomplete release metadata"
+IFS=$'\t' read -r workspace_version target_directory repository_url <<<"$metadata_line"
+[[ -n "$workspace_version" && -n "$target_directory" && -n "$repository_url" ]] || die "incomplete release metadata"
 
 expected_tag="v${workspace_version}"
 if [[ -n "$REQUESTED_TAG" && "$REQUESTED_TAG" != "$expected_tag" ]]; then
@@ -130,7 +153,7 @@ readonly public_remote="${repository_url}.git"
 
 if [[ "$CHECK_ONLY" == true ]]; then
     note "check OK: version=${workspace_version} tag=${expected_tag} repository=${repository_url} Rust=${RUST_TOOLCHAIN} Python=${PYTHON_VERSION}"
-    note "normal mode will verify a clean tagged tree, token presence, public tag parity, and locked packages"
+    note "normal mode will verify a clean tagged tree, token absence, public tag parity, and locked packages"
     exit 0
 fi
 
@@ -140,10 +163,6 @@ tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "
 head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not resolve HEAD"
 tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag")" || die "required local tag does not exist: ${expected_tag}"
 [[ "$head_commit" == "$tag_commit" ]] || die "HEAD ${head_commit} is not exactly local tag ${expected_tag} (${tag_commit})"
-
-if [[ "$REGISTRY_TOKEN_WAS_PRESENT" != true ]]; then
-    die "CARGO_REGISTRY_TOKEN is required"
-fi
 
 remote_commit="$(release_common_resolve_remote_tag_commit "$GIT_BIN" "$public_remote" "$expected_tag" "public tag")"
 [[ "$remote_commit" == "$head_commit" ]] || die "public tag ${expected_tag} resolves to ${remote_commit}, expected ${head_commit}"
@@ -162,4 +181,10 @@ final_tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expecte
 final_remote_commit="$(release_common_resolve_remote_tag_commit \
     "$GIT_BIN" "$public_remote" "$expected_tag" "public tag")"
 [[ "$final_remote_commit" == "$head_commit" ]] || die "public tag ${expected_tag} changed during package verification: now ${final_remote_commit}, expected ${head_commit}"
+if [[ -n "$CHECKSUMS_FILE" ]]; then
+    release_common_write_archive_checksums "$PYTHON_BIN" "$CHECKSUMS_FILE" \
+        "${target_directory}/package" "$workspace_version" "${RELEASE_PACKAGES[@]}" \
+        || die "could not record verified archive checksums in ${CHECKSUMS_FILE}"
+    note "recorded verified archive checksums in ${CHECKSUMS_FILE}"
+fi
 note "all release preflight gates passed"

@@ -408,3 +408,78 @@ for name, value in fields:
 print("\t".join(value for _, value in fields))
 ' "$package_order" "${RELEASE_PACKAGES[@]}"
 }
+
+# Writes `sha256sum`-style lines for the packaged archives, in the given package
+# order, to an absolute path. This is the record of what package verification
+# built; the publisher uploads nothing whose checksum differs from it.
+release_common_write_archive_checksums() {
+    local +x python_bin="$1"
+    local +x output_file="$2"
+    local +x package_directory="$3"
+    local +x version="$4"
+    shift 4
+
+    "$python_bin" -c '
+import hashlib
+import os
+import sys
+
+output_file, package_directory, version = sys.argv[1:4]
+lines = []
+for package in sys.argv[4:]:
+    name = "{}-{}.crate".format(package, version)
+    with open(os.path.join(package_directory, name), "rb") as archive:
+        lines.append("{}  {}\n".format(hashlib.sha256(archive.read()).hexdigest(), name))
+descriptor = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as output:
+    output.write("".join(lines))
+' "$output_file" "$package_directory" "$version" "$@"
+}
+
+# Prints the checksums recorded by release_common_write_archive_checksums, one
+# per line in package order. The file must name exactly the given packages at
+# the given version, in order; anything else fails.
+release_common_read_verified_checksums() {
+    local +x checksum_file="$1"
+    local +x version="$2"
+    shift 2
+    local +x -a packages=("$@")
+    local +x line
+    local +x index=0
+    local +x -a checksums=()
+    local +x -r line_pattern='^([0-9a-f]{64})  ([A-Za-z0-9_.-]+)$'
+
+    [[ -f "$checksum_file" && ! -L "$checksum_file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((index < ${#packages[@]})) || return 1
+        [[ "$line" =~ $line_pattern ]] || return 1
+        [[ "${BASH_REMATCH[2]}" == "${packages[$index]}-${version}.crate" ]] || return 1
+        checksums+=("${BASH_REMATCH[1]}")
+        index=$((index + 1))
+    done <"$checksum_file"
+    ((index == ${#packages[@]} && index > 0)) || return 1
+    printf '%s\n' "${checksums[@]}"
+}
+
+# Runs one command with the registry token in its environment and nothing else
+# from this shell except the names listed below. Dependency code never runs
+# here: the caller passes `cargo publish --no-verify`, which only lists and
+# archives files. The reduced environment removes compiler wrappers, flags and
+# every other inherited setting that could redirect that process. The token
+# travels in the environment only, never in an argument.
+release_common_exec_with_registry_token() {
+    local +x registry_token="$1"
+    shift
+
+    [[ -n "$registry_token" && $# -gt 0 ]] || return 1
+    (
+        while IFS= read -r exported_name; do
+            case "$exported_name" in
+                PATH|HOME|CARGO_HOME|RUSTUP_HOME|RUSTUP_AUTO_INSTALL) ;;
+                *) export -n "${exported_name?}" ;;
+            esac
+        done < <(compgen -e)
+        export -n exported_name
+        CARGO_REGISTRY_TOKEN="$registry_token" exec "$@"
+    )
+}

@@ -12,9 +12,9 @@ on:
         required: true
         type: string
 
+# Only the publish job may request an OIDC token; see its `permissions`.
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: crates-io-publish
@@ -25,10 +25,79 @@ env:
   RELEASE_PYTHON_VERSION: "3.10.22"
 
 jobs:
+  verify:
+    # Package verification compiles every packaged crate, which runs dependency
+    # build scripts and proc macros. This job therefore has no environment, no
+    # `id-token` permission and no registry credential, and its runner is
+    # discarded before the publish job starts. The publish job never builds: it
+    # repackages the same commit without compiling and uploads only archives
+    # whose checksums equal the ones recorded here.
+    #
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      checksums: ${{ steps.verify.outputs.checksums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind verification to the dispatched candidate
+        env:
+          CANDIDATE_TAG: ${{ inputs.tag }}
+          CANDIDATE_SHA: ${{ inputs.sha }}
+          EVENT_REPOSITORY: ${{ github.repository }}
+          EVENT_REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -Eeuo pipefail
+          # The publish job repeats these checks in full before it requests a
+          # credential; this copy only keeps verification on the candidate.
+          [[ "$EVENT_REPOSITORY" == 'AndrejOrsula/pyo3_bindgen' && "$EVENT_REPOSITORY_ID" == '745882942' ]] || {
+            printf 'release verification: unexpected repository: %s\n' "$EVENT_REPOSITORY" >&2
+            exit 1
+          }
+          [[ "$EVENT_REF" == "refs/tags/${CANDIDATE_TAG}" && "$EVENT_SHA" == "$CANDIDATE_SHA" ]] || {
+            printf 'release verification: dispatch ref or SHA is not the candidate\n' >&2
+            exit 1
+          }
+          [[ "$(git rev-parse --verify 'HEAD^{commit}')" == "$CANDIDATE_SHA" ]] || {
+            printf 'release verification: checked-out HEAD differs from candidate SHA\n' >&2
+            exit 1
+          }
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.RELEASE_PYTHON_VERSION }}
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: ${{ env.RELEASE_RUST_TOOLCHAIN }}
+      - name: Verify packages before any registry credential exists
+        id: verify
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -Eeuo pipefail
+          checksums="${RUNNER_TEMP}/verified-archives.sha256"
+          scripts/release-preflight.sh --tag "$RELEASE_TAG" --checksums "$checksums"
+          {
+            printf 'checksums<<%s\n' VERIFIED_ARCHIVE_CHECKSUMS
+            cat -- "$checksums"
+            printf '%s\n' VERIFIED_ARCHIVE_CHECKSUMS
+          } >> "$GITHUB_OUTPUT"
+
   publish:
+    needs: verify
+    # This job holds the registry credential and runs no dependency code.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,6 +197,10 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: scripts/release-preflight.sh --check --tag "$RELEASE_TAG"
+      - name: Record the checksums that verification built
+        env:
+          VERIFIED_ARCHIVE_CHECKSUMS: ${{ needs.verify.outputs.checksums }}
+        run: printf '%s\n' "$VERIFIED_ARCHIVE_CHECKSUMS" > "${RUNNER_TEMP}/verified-archives.sha256"
       - name: Acquire short-lived crates.io credential
         id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
@@ -135,4 +208,4 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: scripts/publish-workspace.sh --tag "$RELEASE_TAG"
+        run: scripts/publish-workspace.sh --tag "$RELEASE_TAG" --verified-checksums "${RUNNER_TEMP}/verified-archives.sha256"

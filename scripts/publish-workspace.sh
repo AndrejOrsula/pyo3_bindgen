@@ -66,6 +66,7 @@ readonly -a PACKAGES=("${RELEASE_PACKAGES[@]}")
 
 CHECK_ONLY=false
 REQUESTED_TAG=""
+VERIFIED_CHECKSUMS_FILE=""
 release_head=""
 REMOTE_STATE=""
 REMOTE_CHECKSUM=""
@@ -76,16 +77,24 @@ PUBLISH_NEEDED=()
 usage() {
     cat <<'EOF'
 Usage: scripts/publish-workspace.sh [--check] [--tag vX.Y.Z]
+                                    --verified-checksums FILE
 
-Publish the four pyo3_bindgen crates in dependency order. Normal mode runs the
-full release preflight first. Reruns are safe only when crates.io's checksum for
-an already-published exact version equals the locally packaged .crate checksum.
+Publish the four pyo3_bindgen crates in dependency order. This script holds the
+registry token, so it never builds anything: scripts/release-preflight.sh
+verifies the packages beforehand, without a token, and records their checksums
+with --checksums. Normal mode repackages the same tree without compiling it,
+requires every archive to equal that record, and uploads with
+`cargo publish --no-verify` in a reduced environment. Reruns are safe only when
+crates.io's checksum for an already-published exact version equals the locally
+packaged .crate checksum.
 
   --check       Validate metadata and print the publish plan only. The local
                 Rust toolchain is checked before Cargo; no token, network
                 access, build, or publication occurs.
-  --tag TAG     Require TAG to equal v<workspace version> and pass it through to
-                the release preflight.
+  --tag TAG     Require TAG to equal v<workspace version>.
+  --verified-checksums FILE
+                Checksums written by `release-preflight.sh --checksums FILE`
+                for this exact tree. Required unless --check is given.
   -h, --help    Show this help.
 
 Polling can be tuned with PUBLISH_POLL_TIMEOUT_SECONDS,
@@ -118,6 +127,12 @@ while (($# > 0)); do
             REQUESTED_TAG="$2"
             shift 2
             ;;
+        --verified-checksums)
+            (($# >= 2)) || die "--verified-checksums requires a value"
+            [[ -n "$2" ]] || die "--verified-checksums requires a non-empty value"
+            VERIFIED_CHECKSUMS_FILE="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -127,6 +142,11 @@ while (($# > 0)); do
             ;;
     esac
 done
+
+if [[ "$CHECK_ONLY" == false ]]; then
+    [[ -n "$RELEASE_REGISTRY_TOKEN" ]] || die "CARGO_REGISTRY_TOKEN is required"
+    [[ -n "$VERIFIED_CHECKSUMS_FILE" ]] || die "--verified-checksums is required: verify the packages first, without a token, with release-preflight.sh --checksums"
+fi
 
 is_positive_integer "$POLL_TIMEOUT_SECONDS" || die "PUBLISH_POLL_TIMEOUT_SECONDS must be a positive integer"
 is_positive_integer "$POLL_INTERVAL_SECONDS" || die "PUBLISH_POLL_INTERVAL_SECONDS must be a positive integer"
@@ -144,27 +164,20 @@ release_common_validate_release_versions "$CHECK_ONLY" "$RUST_TOOLCHAIN" "$PYTHO
 release_common_validate_python "$PYTHON_BIN" "$PYTHON_VERSION" false
 [[ -x "$PREFLIGHT" ]] || die "release preflight is not executable: ${PREFLIGHT}"
 
-preflight_args=()
+# Check mode delegates the structural checks to the preflight's check mode. Normal
+# mode never runs the preflight: its package build must not share a process tree
+# with the registry token.
 if [[ "$CHECK_ONLY" == true ]]; then
-    preflight_args+=(--check)
-fi
-if [[ -n "$REQUESTED_TAG" ]]; then
-    preflight_args+=(--tag "$REQUESTED_TAG")
-fi
-if [[ "$CHECK_ONLY" == false ]]; then
-    release_head="$("$GIT_BIN" -C "$REPOSITORY_ROOT" rev-parse --verify 'HEAD^{commit}')" || die "could not resolve release HEAD before preflight"
-fi
-if [[ "$CHECK_ONLY" == false ]]; then
-    CARGO_REGISTRY_TOKEN="$RELEASE_REGISTRY_TOKEN" "$PREFLIGHT" "${preflight_args[@]}"
-else
+    preflight_args=(--check)
+    if [[ -n "$REQUESTED_TAG" ]]; then
+        preflight_args+=(--tag "$REQUESTED_TAG")
+    fi
     "$PREFLIGHT" "${preflight_args[@]}"
+else
+    release_head="$("$GIT_BIN" -C "$REPOSITORY_ROOT" rev-parse --verify 'HEAD^{commit}')" || die "could not resolve release HEAD"
 fi
 
 cd -- "$REPOSITORY_ROOT"
-if [[ "$CHECK_ONLY" == false ]]; then
-    post_preflight_head="$("$GIT_BIN" rev-parse --verify 'HEAD^{commit}')" || die "could not resolve release HEAD after preflight"
-    [[ "$post_preflight_head" == "$release_head" ]] || die "HEAD changed across preflight: started at ${release_head}, ended at ${post_preflight_head}"
-fi
 
 metadata_line="$(release_common_workspace_metadata "$CARGO_BIN" "$PYTHON_BIN" "$RUST_TOOLCHAIN" release "$RUSTUP_BIN")" || die "could not read release package metadata"
 
@@ -318,11 +331,23 @@ wait_for_exact_checksum() {
     return 1
 }
 
-note "checking every local archive against crates.io before any publication"
+verified_checksums="$(release_common_read_verified_checksums \
+    "$VERIFIED_CHECKSUMS_FILE" "$workspace_version" "${PACKAGES[@]}")" \
+    || die "verified checksum record is missing, malformed, or names other packages: ${VERIFIED_CHECKSUMS_FILE}"
+mapfile -t VERIFIED_CHECKSUMS <<<"$verified_checksums"
+((${#VERIFIED_CHECKSUMS[@]} == ${#PACKAGES[@]})) || die "verified checksum record does not cover every release package"
+readonly -a VERIFIED_CHECKSUMS
+verify_release_identity "before packaging workspace ${workspace_version}"
+note "packaging ${workspace_version} without compiling it (verification ran before the token existed)"
+"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude pyo3_bindgen_examples --locked --no-verify
+
+note "checking every local archive against the verified record and crates.io before any publication"
 for package in "${PACKAGES[@]}"; do
     crate_file="${target_directory}/package/${package}-${workspace_version}.crate"
-    [[ -f "$crate_file" ]] || die "preflight did not produce expected package archive: ${crate_file}"
+    [[ -f "$crate_file" ]] || die "packaging did not produce expected package archive: ${crate_file}"
     local_checksum="$(sha256_file "$crate_file")"
+    verified_checksum="${VERIFIED_CHECKSUMS[${#LOCAL_CHECKSUMS[@]}]}"
+    [[ "$local_checksum" == "$verified_checksum" ]] || die "refusing release: ${package} ${workspace_version} packages to ${local_checksum}, but verification built ${verified_checksum}"
     LOCAL_CHECKSUMS+=("$local_checksum")
 
     if ! fetch_remote_checksum "$package" "$workspace_version"; then
@@ -371,8 +396,11 @@ for index in "${!PACKAGES[@]}"; do
     verify_release_identity "before publishing ${package} ${workspace_version}"
 
     note "publishing ${package} ${workspace_version}"
-    if ! CARGO_REGISTRY_TOKEN="$RELEASE_REGISTRY_TOKEN" \
-        "$CARGO_BIN" "+${RUST_TOOLCHAIN}" publish --package "$package" --registry crates-io --locked; then
+    # No dependency code runs while the token is set: --no-verify uploads without
+    # building, and the checksum wait below fails the run unless crates.io holds
+    # exactly the bytes that verification built.
+    if ! release_common_exec_with_registry_token "$RELEASE_REGISTRY_TOKEN" \
+        "$CARGO_BIN" "+${RUST_TOOLCHAIN}" publish --package "$package" --registry crates-io --locked --no-verify; then
         note "cargo publish failed; checking whether an identical upload became visible"
         if wait_for_exact_checksum "$package" "$workspace_version" "$local_checksum"; then
             continue
