@@ -3092,6 +3092,9 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose --target ${{ matrix.target }}",
         "cargo check -p pyo3_bindgen --all-targets --features numpy,num-complex --locked --verbose --target ${{ matrix.target }}",
         "cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target ${{ matrix.target }}",
+        // Target-dependent lints such as `result_large_err` fire only where a type's layout
+        // differs, so the Linux Clippy lane cannot stand in for this one.
+        "cargo clippy -p pyo3_bindgen_engine -p pyo3_bindgen_cli --all-targets --all-features --locked --no-deps --target ${{ matrix.target }} -- --deny warnings",
     ] {
         assert!(
             normalized_apple_cross_check_runs.contains(required),

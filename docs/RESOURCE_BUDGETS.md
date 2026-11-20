@@ -242,6 +242,14 @@ imports with a visited set and the same file/byte budget. Use iterative syntax
 walking and bounded alias resolution. No declaration is registered after a
 limit failure, and partial mode cannot convert a limit failure into success.
 
+Import resolution probes each source root for `module.pyi` and
+`module/__init__.pyi`. Probes have no budget of their own: an unresolved import
+acquires no file, so it does not count against `max_files`. Their number is
+bounded only indirectly, by the imports that fit in the acquired sources (file
+count, bytes, and syntax nodes) times the number of roots. In partial mode a
+stub with many missing imports therefore costs many directory lookups; keep the
+root list short for untrusted stub trees.
+
 The stub manifest has fixed reader limits independent of configurable
 acquisition limits. Serialization checks the source and diagnostic fields, schema
 depth, and the exact encoded manifest size before returning an envelope. An output

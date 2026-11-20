@@ -345,6 +345,7 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -356,6 +357,9 @@ jobs:
         run: cargo check -p pyo3_bindgen --all-targets --features numpy,num-complex --locked --verbose --target ${{ matrix.target }}
       - name: Cross-check CLI (compile only)
         run: cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target ${{ matrix.target }}
+      # Layout-dependent lints (for example result_large_err) differ by target.
+      - name: Clippy engine and CLI for the target (compile only)
+        run: cargo clippy -p pyo3_bindgen_engine -p pyo3_bindgen_cli --all-targets --all-features --locked --no-deps --target ${{ matrix.target }} -- --deny warnings
 
   python-compatibility:
     needs: rustfmt
