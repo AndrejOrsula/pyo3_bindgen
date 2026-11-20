@@ -119,7 +119,8 @@ These instructions target the unreleased `0.6.0` checkout. Until that release is
 published, projects with access to this source can use a local path dependency:
 replace `pyo3_bindgen = "=0.6.0"` below with
 `pyo3_bindgen = { path = "../pyo3_bindgen/crates/pyo3_bindgen" }`, adjusting the
-path relative to the consuming project's `Cargo.toml`. Install the matching CLI
+path relative to the consuming project's `Cargo.toml` and keeping any `features` the
+example enables (for example `features = ["macros"]`). Install the matching CLI
 from this repository with `cargo install --locked --path crates/pyo3_bindgen_cli`.
 The registry installation commands below apply after `0.6.0` is published;
 an unversioned installation currently selects the older released API.

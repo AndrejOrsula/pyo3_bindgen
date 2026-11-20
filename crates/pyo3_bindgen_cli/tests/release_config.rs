@@ -847,6 +847,132 @@ fn compile_sweep_fixture_lock_matches_the_workspace_lock() {
 }
 
 #[cfg(unix)]
+struct ReleaseTagFixture(PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReleaseTagFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+impl ReleaseTagFixture {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should follow the Unix epoch")
+            .as_nanos();
+        let path = env::temp_dir().join(format!(
+            "pyo3-bindgen-release-tag-{}-{nonce}-{}",
+            process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).expect("tag fixture directory should be creatable");
+        Self(path)
+    }
+
+    fn bash(&self, root: &Path, script: &str) -> process::Command {
+        let mut command = process::Command::new("bash");
+        command
+            .args(["-p", "-c", script])
+            .current_dir(&self.0)
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                self.0.parent().expect("tag fixture should have a parent"),
+            )
+            .env("RELEASE_COMMON", root.join("scripts/release-common.sh"));
+        command
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_local_tag_resolver_requires_exact_tag_ref() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseTagFixture::new();
+    let output = fixture
+        .bash(
+            &root,
+            r#"set -Eeuo pipefail
+source "$RELEASE_COMMON"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+git init --quiet --template= --object-format=sha1
+git config user.name 'Release Test'
+git config user.email release-test@example.invalid
+git commit --quiet --allow-empty -m fixture
+git tag v1.2.3
+git tag -a v1.2.4 -m annotated
+git branch refs/tags/v9.9.9
+head_commit="$(git rev-parse --verify 'HEAD^{commit}')"
+for tag in v1.2.3 v1.2.4; do
+    tag_commit="$(release_common_resolve_local_tag_commit git "$tag")" || die "could not resolve $tag"
+    [[ "$tag_commit" == "$head_commit" ]] || die "$tag did not peel to HEAD"
+done
+old_commit="$(git rev-parse --verify 'refs/tags/v9.9.9^{commit}')"
+[[ "$old_commit" == "$head_commit" ]] || die 'old lookup should resolve the branch to HEAD'
+if tag_commit="$(release_common_resolve_local_tag_commit git v9.9.9)" || [[ -n "$tag_commit" ]]; then
+    die 'local tag lookup must reject the branch in place of a missing tag'
+fi
+"#,
+        )
+        .output()
+        .expect("local tag resolver subprocess should run");
+    assert!(
+        output.status.success(),
+        "local tag lookup must peel exact tag refs and reject lookalike branches\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn release_remote_tag_resolver_rejects_rewritten_url() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseTagFixture::new();
+    let output = fixture
+        .bash(
+            &root,
+            r#"set -Eeuo pipefail
+source "$RELEASE_COMMON"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+tag_commit="$(release_common_resolve_remote_tag_commit git "${PINNED_PUBLIC_REPOSITORY_URL}.git" v0.6.0 "public tag")"
+printf '%s\n' "$tag_commit"
+"#,
+        )
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "url.https://mirror.invalid/.insteadOf")
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        // Keep this test offline even if the URL check regresses.
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .output()
+        .expect("remote tag resolver subprocess should run");
+    assert!(
+        !output.status.success()
+            && output.stdout.is_empty()
+            && String::from_utf8_lossy(&output.stderr).contains(
+                "public tag: Git rewrote remote URL https://github.com/AndrejOrsula/pyo3_bindgen.git to https://mirror.invalid/AndrejOrsula/pyo3_bindgen.git"
+            ),
+        "remote tag lookup must reject Git URL rewrites\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn release_remote_tag_parser_accepts_only_lightweight_or_annotated_tags() {
     use std::os::unix::fs::PermissionsExt;
@@ -890,7 +1016,16 @@ fn release_remote_tag_parser_accepts_only_lightweight_or_annotated_tags() {
     let git_args_log = test_directory.0.join("git-args.log");
     write_executable(
         &fake_git,
-        "#!/usr/bin/env bash\nprintf '%s\\0' \"$@\" > \"${RELEASE_TEST_GIT_ARGS_LOG:?}\"\nprintf '%s' \"${RELEASE_TEST_GIT_OUTPUT-}\"\n[[ \"${RELEASE_TEST_GIT_APPEND_NUL:-0}\" == 0 ]] || printf '\\0'\nexit \"${RELEASE_TEST_GIT_STATUS:-0}\"\n",
+        r#"#!/usr/bin/env bash
+if [[ "${1:-}" == ls-remote && "${2:-}" == --get-url ]]; then
+    printf '%s\n' "$3"
+    exit 0
+fi
+printf '%s\0' "$@" > "${RELEASE_TEST_GIT_ARGS_LOG:?}"
+printf '%s' "${RELEASE_TEST_GIT_OUTPUT-}"
+[[ "${RELEASE_TEST_GIT_APPEND_NUL:-0}" == 0 ]] || printf '\0'
+exit "${RELEASE_TEST_GIT_STATUS:-0}"
+"#,
     );
 
     let common = root.join("scripts/release-common.sh");
@@ -1590,6 +1725,212 @@ exit 99
 }
 
 #[cfg(unix)]
+struct ReleaseCheckFixture(PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReleaseCheckFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+impl ReleaseCheckFixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should follow the Unix epoch")
+            .as_nanos();
+        let fixture = Self(env::temp_dir().join(format!(
+            "pyo3-bindgen-release-check-{}-{nonce}-{}",
+            process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(fixture.0.join("bin"))
+            .expect("check fixture directory should be creatable");
+        // Stub the toolchain probes, but run the real embedded metadata reader.
+        for (name, source) in [
+            (
+                "rustup",
+                r#"#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ "$*" == 'toolchain list --verbose' ]] || exit 97
+printf '%s\n' "1.2.3-x86_64-unknown-linux-gnu ${RELEASE_TEST_TOOLCHAIN_ROOT:?}"
+"#,
+            ),
+            (
+                "bin/rustc",
+                "#!/usr/bin/env bash\n[[ \"${1:-}\" == --version ]] || exit 97\nprintf '%s\\n' 'rustc 1.2.3 (release check fixture)'\n",
+            ),
+            (
+                "bin/cargo",
+                r#"#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ "$*" == '+1.2.3 metadata --format-version 1 --no-deps --locked --offline' ]] || exit 97
+exec "${RELEASE_TEST_REAL_PYTHON:?}" -c '
+import json
+import os
+
+print(json.dumps({
+    "target_directory": os.environ.get("CARGO_TARGET_DIR", "/release-check-target"),
+    "packages": [
+        {
+            "name": name,
+            "version": os.environ.get("RELEASE_TEST_METADATA_VERSION", "1.2.3"),
+            "repository": os.environ.get(
+                "RELEASE_TEST_METADATA_REPOSITORY", "https://github.com/AndrejOrsula/pyo3_bindgen"
+            ),
+        }
+        for name in ("pyo3_bindgen_engine", "pyo3_bindgen_macros", "pyo3_bindgen", "pyo3_bindgen_cli")
+    ],
+}))
+'
+"#,
+            ),
+            (
+                "python",
+                r#"#!/usr/bin/env bash
+set -Eeuo pipefail
+while IFS= read -r -d '' entry; do
+    if [[ "${entry#*=}" == *release-token-isolation-marker* ]]; then
+        printf '%s\n' 'Python helper inherited the registry token' >&2
+        exit 98
+    fi
+done < <(/usr/bin/env -0)
+[[ "$1" == -c ]] || exit 97
+case "$2" in
+    *sys.implementation.name*) printf '%s\n' cpython ;;
+    *sys.version_info*) printf '%s\n' 3.99.0 ;;
+    *Py_ENABLE_SHARED*) printf '%s\n' 1 ;;
+    *) exec "${RELEASE_TEST_REAL_PYTHON:?}" "$@" ;;
+esac
+"#,
+            ),
+            ("git", "#!/usr/bin/env bash\nexit 97\n"),
+        ] {
+            let path = fixture.0.join(name);
+            fs::write(&path, source).expect("check fixture tool should be writable");
+            let mut permissions = fs::metadata(&path)
+                .expect("check fixture tool metadata should be readable")
+                .permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&path, permissions)
+                .expect("check fixture tool should become executable");
+        }
+        fixture
+    }
+
+    fn preflight(&self, root: &Path) -> process::Command {
+        let mut command = process::Command::new(root.join("scripts/release-preflight.sh"));
+        command
+            .arg("--check")
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
+            .env("CARGO_BIN", self.0.join("bin/cargo"))
+            .env("PYTHON_BIN", self.0.join("python"))
+            .env("GIT_BIN", self.0.join("git"))
+            .env("RUSTUP_BIN", self.0.join("rustup"))
+            .env("RELEASE_RUST_TOOLCHAIN", "1.2.3")
+            .env("RELEASE_PYTHON_VERSION", "3.99.0")
+            .env("RELEASE_TEST_TOOLCHAIN_ROOT", &self.0)
+            .env(
+                "RELEASE_TEST_REAL_PYTHON",
+                env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into()),
+            );
+        command
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_sanitizer_keeps_token_out_of_helper_environments() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseCheckFixture::new();
+    for reexec in [false, true] {
+        let mut command = fixture.preflight(&root);
+        command
+            .env("CARGO_REGISTRY_TOKEN", "release-token-isolation-marker")
+            .env("cargo_token", "caller-exported-local-name")
+            .env("cargo_registry_token", "caller-exported-bootstrap-name")
+            .env("RELEASE_REGISTRY_TOKEN", "caller-exported-release-name");
+        if reexec {
+            command.env("BASH_FUNC_x%%", "() { return 0; }");
+        }
+        let output = command.output().expect("token isolation check should run");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("check OK"),
+            "preflight helpers must not inherit the registry token (re-exec={reexec})\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_entrypoints_reject_empty_tag_values() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    for (name, relative_script) in [
+        ("release preflight", "scripts/release-preflight.sh"),
+        ("workspace publisher", "scripts/publish-workspace.sh"),
+    ] {
+        let output = process::Command::new(root.join(relative_script))
+            .args(["--check", "--tag", ""])
+            .env_clear()
+            .output()
+            .expect("empty-tag check should run");
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr)
+                    .contains("--tag requires a non-empty value"),
+            "{name} must reject an explicitly empty tag\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_metadata_rejects_field_delimiters() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseCheckFixture::new();
+    for (field, variable) in [
+        ("version", "RELEASE_TEST_METADATA_VERSION"),
+        ("target_directory", "CARGO_TARGET_DIR"),
+        ("repository", "RELEASE_TEST_METADATA_REPOSITORY"),
+    ] {
+        for delimiter in ['\t', '\r', '\n'] {
+            let output = fixture
+                .preflight(&root)
+                .env(variable, format!("before{delimiter}after"))
+                .output()
+                .expect("metadata delimiter check should run");
+            assert!(
+                !output.status.success()
+                    && String::from_utf8_lossy(&output.stderr).contains(&format!(
+                        "release metadata field {field} contains a tab, carriage return, or newline"
+                    )),
+                "preflight must reject {delimiter:?} in metadata field {field}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
     use std::os::unix::fs::PermissionsExt;
@@ -2036,6 +2377,54 @@ fn local_doc_checks_deny_rustdoc_warnings_like_ci() {
         format!("cargo doc {}", args.join(" ")),
         command,
         "the cargo-doc hook should run the CI doc command"
+    );
+}
+
+#[test]
+fn publisher_checks_exit_status_of_each_sha256_tool() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let publisher = fs::read_to_string(root.join("scripts/publish-workspace.sh"))
+        .expect("workspace publisher should be readable");
+    let sha256_file = normalize_whitespace(bounded_section(
+        &publisher,
+        "sha256_file() {",
+        "verify_release_identity() {",
+        "workspace publisher",
+    ));
+    for (tool, arguments) in [
+        ("sha256sum", "--"),
+        ("shasum", "-a 256 --"),
+        ("openssl", "dgst -sha256 -r --"),
+    ] {
+        assert!(
+            sha256_file.contains(&format!(
+                r#"{tool}) checksum="$("$SHA256_BIN" {arguments} "$file")" || die "could not compute SHA-256 for ${{file}} with ${{SHA256_TOOL}}""#
+            )),
+            "publisher must fail when {tool} exits nonzero, even if it printed a digest"
+        );
+    }
+}
+
+#[test]
+fn publisher_requires_checksum_response_tempfile_before_curl() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let publisher = fs::read_to_string(root.join("scripts/publish-workspace.sh"))
+        .expect("workspace publisher should be readable");
+    let before_curl = normalize_whitespace(bounded_section(
+        &publisher,
+        "fetch_remote_checksum() {",
+        r#"if ! http_status="$("$CURL_BIN""#,
+        "workspace publisher",
+    ));
+    assert!(
+        before_curl.contains(
+            r#"body_file="$(mktemp)" || die "could not create temporary file for crates.io checksum: ${package} ${version}" TEMP_FILES+=("$body_file")"#
+        ),
+        "publisher must fail on mktemp error before tracking the path or invoking curl"
     );
 }
 
@@ -2868,8 +3257,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         );
     }
     assert!(
-        publish_workflow.contains("RELEASE_RUST_TOOLCHAIN: \"1.97.0\"")
-            && release_common.contains("PINNED_RUST_TOOLCHAIN=\"1.97.0\"")
+        publish_workflow.contains("RELEASE_RUST_TOOLCHAIN: \"1.100.0\"")
+            && release_common.contains("PINNED_RUST_TOOLCHAIN=\"1.100.0\"")
             && release_preflight.contains("RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}")
             && workspace_publisher.contains("RELEASE_RUST_TOOLCHAIN:-${PINNED_RUST_TOOLCHAIN}")
             && release_preflight.contains("release_common_validate_release_versions")
@@ -2879,8 +3268,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "release packaging and publication should use one exact Rust toolchain"
     );
     assert!(
-        publish_workflow.contains("RELEASE_PYTHON_VERSION: \"3.10.21\"")
-            && release_common.contains("PINNED_PYTHON_VERSION=\"3.10.21\"")
+        publish_workflow.contains("RELEASE_PYTHON_VERSION: \"3.10.22\"")
+            && release_common.contains("PINNED_PYTHON_VERSION=\"3.10.22\"")
             && release_preflight.contains("RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}")
             && workspace_publisher.contains("RELEASE_PYTHON_VERSION:-${PINNED_PYTHON_VERSION}")
             && release_common.contains("sys.implementation.name")
@@ -2971,13 +3360,24 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && !workspace_publisher.contains("export CARGO_REGISTRY_TOKEN"),
         "publisher must keep the token private and pass it only to preflight and publish"
     );
+    for (name, script) in [
+        ("release preflight", release_preflight.as_str()),
+        ("workspace publisher", workspace_publisher.as_str()),
+    ] {
+        assert!(
+            !script.contains(r#"rev-parse --verify "refs/tags/"#),
+            "{name} must not resolve local tags with an ambiguous rev-parse lookup"
+        );
+    }
     assert!(
         release_preflight.contains(
-            r#"final_tag_commit="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")""#
+            "\ntag_commit=\"$(release_common_resolve_local_tag_commit \"$GIT_BIN\" \"$expected_tag\")\" ||"
+        ) && release_preflight.contains(
+            r#"final_tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag")" ||"#
         ) && release_preflight.contains("[[ \"$final_tag_commit\" == \"$head_commit\" ]]")
             && release_preflight
                 .contains("local tag ${expected_tag} changed during package verification"),
-        "release preflight must recheck local tag identity after packaging"
+        "release preflight must check exact local tag identity before and after packaging"
     );
     let publisher_identity = bounded_section(
         &workspace_publisher,
@@ -2990,7 +3390,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "[[ \"$current_head\" == \"$release_head\" ]]",
         r#"tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" ||"#,
         "[[ -z \"$tree_status\" ]]",
-        r#"current_tag="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" ||"#,
+        r#"current_tag="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag")" ||"#,
         "[[ \"$current_tag\" == \"$release_head\" ]]",
         "unset CARGO_REGISTRY_TOKEN",
         "release_common_resolve_remote_tag_commit",

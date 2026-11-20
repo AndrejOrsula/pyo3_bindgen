@@ -90,7 +90,7 @@ an already-published exact version equals the locally packaged .crate checksum.
 
 Polling can be tuned with PUBLISH_POLL_TIMEOUT_SECONDS,
 PUBLISH_POLL_INTERVAL_SECONDS, and PUBLISH_CURL_TIMEOUT_SECONDS.
-Normal releases require the checked-in Rust 1.97.0 and shared CPython 3.10.21
+Normal releases require the checked-in Rust 1.100.0 and shared CPython 3.10.22
 pins. --check accepts exact-version overrides for local structural validation.
 EOF
 }
@@ -114,6 +114,7 @@ while (($# > 0)); do
             ;;
         --tag)
             (($# >= 2)) || die "--tag requires a value"
+            [[ -n "$2" ]] || die "--tag requires a non-empty value"
             REQUESTED_TAG="$2"
             shift 2
             ;;
@@ -202,15 +203,15 @@ sha256_file() {
 
     case "$SHA256_TOOL" in
         sha256sum)
-            checksum="$("$SHA256_BIN" -- "$file")"
+            checksum="$("$SHA256_BIN" -- "$file")" || die "could not compute SHA-256 for ${file} with ${SHA256_TOOL}"
             checksum="${checksum%% *}"
             ;;
         shasum)
-            checksum="$("$SHA256_BIN" -a 256 -- "$file")"
+            checksum="$("$SHA256_BIN" -a 256 -- "$file")" || die "could not compute SHA-256 for ${file} with ${SHA256_TOOL}"
             checksum="${checksum%% *}"
             ;;
         openssl)
-            checksum="$("$SHA256_BIN" dgst -sha256 -r -- "$file")"
+            checksum="$("$SHA256_BIN" dgst -sha256 -r -- "$file")" || die "could not compute SHA-256 for ${file} with ${SHA256_TOOL}"
             checksum="${checksum%% *}"
             ;;
         *)
@@ -234,7 +235,7 @@ verify_release_identity() {
 
     current_head="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "${context}: could not resolve HEAD"
     tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "${context}: could not inspect working tree"
-    current_tag="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "${context}: local tag ${expected_tag} is missing"
+    current_tag="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag")" || die "${context}: local tag ${expected_tag} is missing"
     [[ "$current_head" == "$release_head" ]] || die "${context}: HEAD changed to ${current_head}; expected ${release_head}"
     [[ -z "$tree_status" ]] || die "${context}: working tree is not clean"
     [[ "$current_tag" == "$release_head" ]] || die "${context}: local tag ${expected_tag} changed to ${current_tag}; expected ${release_head}"
@@ -245,7 +246,7 @@ fetch_remote_checksum() {
     local version="$2"
     local body_file http_status version_state checksum
 
-    body_file="$(mktemp)"
+    body_file="$(mktemp)" || die "could not create temporary file for crates.io checksum: ${package} ${version}"
     TEMP_FILES+=("$body_file")
     if ! http_status="$("$CURL_BIN" --silent --show-error --location --connect-timeout "$CURL_TIMEOUT_SECONDS" \
         --max-time "$CURL_TIMEOUT_SECONDS" --output "$body_file" --write-out '%{http_code}' \

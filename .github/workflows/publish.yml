@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_RUST_TOOLCHAIN: "1.97.0"
-  RELEASE_PYTHON_VERSION: "3.10.21"
+  RELEASE_RUST_TOOLCHAIN: "1.100.0"
+  RELEASE_PYTHON_VERSION: "3.10.22"
 
 jobs:
   publish:

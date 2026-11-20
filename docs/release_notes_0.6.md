@@ -64,8 +64,31 @@ The [README](../README.md) has executable tutorials for each workflow; the
 
 ## Generated API breakage
 
-`PyBindgenError` gains the `ResourceLimitExceeded` and `ResourceMeasurementUnavailable`
-variants; exhaustive matches must add both arms.
+### Rust library API
+
+These changes affect crates that call the generator as a library (`pyo3_bindgen`,
+`pyo3_bindgen_engine`). They do not change generated bindings, reports, wire formats or
+the CLI.
+
+- `PyBindgenError` gains the `ResourceLimitExceeded` and `ResourceMeasurementUnavailable`
+  variants.
+- The enums `PyBindgenError`, `StubFailure`, `ResourceKind`, `ResourcePhase` and
+  `DiagnosticSeverity` are `#[non_exhaustive]`: a `match` on one of them needs a wildcard
+  arm, so that a later variant is not a breaking change.
+- The output and report structs `GeneratedArtifact`, `GenerationWork`,
+  `GeneratedBindings`, `GenerationReportDocument`, `GeneratorMetadata`, `PythonMetadata`,
+  `ModuleReport`, `EnumReport`, `EnumVariantReport`, `EnumAliasReport`, `GeneratedCounts`,
+  `GenerationDiagnostic`, `OutputMetadata`, `ResourceLimitExceeded`,
+  `ResourceMeasurementUnavailable` and `EnumVariantPlan` are `#[non_exhaustive]`: code
+  outside the engine reads their fields but cannot build them with a struct literal or
+  match them without `..`. Build a diagnostic with the new `GenerationDiagnostic::new`.
+  `GenerationReport`, `Config`, `GenerationBudget` and the external-IR types stay
+  exhaustive and are still built with literals and `..` updates.
+- `StubTargetProfile::new` is renamed `StubTargetProfile::try_new` (feature `stubs`),
+  because it returns a `Result`.
+- Pure public functions are `#[must_use]`; a call that discards such a result now warns.
+
+### Generated bindings
 
 The output now follows PyO3 0.30's `Bound`, `Borrowed`, `FromPyObject`, and
 `IntoPyObject` APIs. Regeneration can therefore change imports, conversion impls,

@@ -3,8 +3,8 @@
 # Shared release-script policy. This file is sourced by the two public
 # release entrypoints after they have enabled strict Bash mode.
 
-readonly PINNED_RUST_TOOLCHAIN="1.97.0"
-readonly PINNED_PYTHON_VERSION="3.10.21"
+readonly PINNED_RUST_TOOLCHAIN="1.100.0"
+readonly PINNED_PYTHON_VERSION="3.10.22"
 readonly PINNED_PUBLIC_REPOSITORY_URL="https://github.com/AndrejOrsula/pyo3_bindgen"
 readonly -a RELEASE_PACKAGES=(
     pyo3_bindgen_engine
@@ -128,7 +128,7 @@ release_common_sanitize_environment() {
     local script_path="$1"
     shift
     local entry name
-    local cargo_token=""
+    local +x cargo_token=""
     local cargo_token_present=false
     local cargo_token_exported=false
     local scrub_marker=false
@@ -211,6 +211,7 @@ release_common_sanitize_environment() {
     # shellcheck disable=SC2016 # The single-quoted program expands in child Bash.
     exec /usr/bin/env "${remove_args[@]}" RELEASE_ENV_SANITIZED=1 /bin/bash -p -c '
         set -Eeuo pipefail
+        export -n cargo_registry_token
         IFS= read -r -N "$1" cargo_registry_token <&"$2"
         token_fd="$2"
         exec {token_fd}<&-
@@ -250,6 +251,18 @@ release_common_validate_local_rust_toolchain() {
     die "Rust toolchain ${rust_toolchain} is not installed locally; refusing Cargo before network access"
 }
 
+release_common_resolve_local_tag_commit() {
+    local git_bin="$1"
+    local tag="$2"
+    local commit
+
+    # rev-parse alone can find a branch when the exact tag ref is absent.
+    "$git_bin" show-ref --verify --quiet -- "refs/tags/${tag}" || return 1
+    commit="$("$git_bin" rev-parse --verify --quiet "refs/tags/${tag}^{commit}")" || return 1
+    [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s\n' "$commit"
+}
+
 release_common_resolve_remote_tag_commit() {
     local git_bin="$1"
     local remote="$2"
@@ -257,11 +270,18 @@ release_common_resolve_remote_tag_commit() {
     local context="${4:-remote tag}"
     local direct_ref="refs/tags/${tag}"
     local peeled_ref="refs/tags/${tag}^{}"
-    local refs line sha ref direct="" peeled=""
+    local resolved_remote refs line sha ref direct="" peeled=""
     local git_pid refs_fd git_status=0
     local saw_nul=false
     local direct_count=0
     local peeled_count=0
+
+    # Check Git's URL rewriting without contacting the remote. Preserve any
+    # trailing newlines in the URL itself, removing only Git's line terminator.
+    resolved_remote="$("$git_bin" ls-remote --get-url "$remote" && printf '.')" || die "${context}: could not resolve remote URL ${remote}; Git returned ${resolved_remote:-<no URL>}"
+    resolved_remote="${resolved_remote%.}"
+    resolved_remote="${resolved_remote%$'\n'}"
+    [[ "$resolved_remote" == "$remote" ]] || die "${context}: Git rewrote remote URL ${remote} to ${resolved_remote:-<no URL>}"
 
     coproc RELEASE_REMOTE_REFS {
         "$git_bin" ls-remote --exit-code "$remote" "$direct_ref" "$peeled_ref"
@@ -375,12 +395,16 @@ for package in selected:
             "{} does not permit publishing to crates-io".format(package["name"])
         )
 
-print(
-    next(iter(versions))
-    + "\t"
-    + metadata["target_directory"]
-    + "\t"
-    + next(iter(repositories))
+fields = (
+    ("version", next(iter(versions))),
+    ("target_directory", metadata["target_directory"]),
+    ("repository", next(iter(repositories))),
 )
+for name, value in fields:
+    if any(delimiter in value for delimiter in "\t\r\n"):
+        raise SystemExit(
+            "release metadata field {} contains a tab, carriage return, or newline".format(name)
+        )
+print("\t".join(value for _, value in fields))
 ' "$package_order" "${RELEASE_PACKAGES[@]}"
 }

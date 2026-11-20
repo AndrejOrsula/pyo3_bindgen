@@ -77,7 +77,7 @@ Fail-closed release preflight for the pyo3_bindgen workspace.
                 to the exact same commit.
   -h, --help    Show this help.
 
-Normal releases require the checked-in Rust 1.97.0 and shared CPython 3.10.21
+Normal releases require the checked-in Rust 1.100.0 and shared CPython 3.10.22
 pins. --check accepts exact-version overrides for local structural validation.
 EOF
 }
@@ -90,6 +90,7 @@ while (($# > 0)); do
             ;;
         --tag)
             (($# >= 2)) || die "--tag requires a value"
+            [[ -n "$2" ]] || die "--tag requires a non-empty value"
             REQUESTED_TAG="$2"
             shift 2
             ;;
@@ -137,7 +138,7 @@ tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "
 [[ -z "$tree_status" ]] || die "working tree is not clean; commit or remove every tracked and untracked change"
 
 head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not resolve HEAD"
-tag_commit="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "required local tag does not exist: ${expected_tag}"
+tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag")" || die "required local tag does not exist: ${expected_tag}"
 [[ "$head_commit" == "$tag_commit" ]] || die "HEAD ${head_commit} is not exactly local tag ${expected_tag} (${tag_commit})"
 
 if [[ "$REGISTRY_TOKEN_WAS_PRESENT" != true ]]; then
@@ -156,7 +157,7 @@ final_head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "cou
 [[ "$final_head_commit" == "$head_commit" ]] || die "HEAD changed during preflight: started at ${head_commit}, ended at ${final_head_commit}"
 final_tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "could not re-inspect working tree"
 [[ -z "$final_tree_status" ]] || die "working tree changed during package verification"
-final_tag_commit="$("$GIT_BIN" rev-parse --verify "refs/tags/${expected_tag}^{commit}")" || die "local tag ${expected_tag} disappeared during package verification"
+final_tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag")" || die "local tag ${expected_tag} disappeared during package verification"
 [[ "$final_tag_commit" == "$head_commit" ]] || die "local tag ${expected_tag} changed during package verification: now ${final_tag_commit}, expected ${head_commit}"
 final_remote_commit="$(release_common_resolve_remote_tag_commit \
     "$GIT_BIN" "$public_remote" "$expected_tag" "public tag")"
