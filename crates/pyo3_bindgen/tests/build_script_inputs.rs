@@ -10,7 +10,7 @@ mod bounded_consumer;
 fn section<'a>(readme: &'a str, title: &str) -> &'a str {
     let rest = readme
         .split_once(&format!("{title}\n"))
-        .unwrap_or_else(|| panic!("README is missing section {title}"))
+        .unwrap_or_else(|| panic!("usage guide is missing section {title}"))
         .1;
     rest.split_once("\n### ").map_or(rest, |(body, _)| body)
 }
@@ -19,9 +19,9 @@ fn snippet<'a>(section: &'a str, language: &str, index: usize) -> &'a str {
     section
         .split(&format!("```{language}\n"))
         .nth(index + 1)
-        .unwrap_or_else(|| panic!("README section is missing {language} block {index}"))
+        .unwrap_or_else(|| panic!("usage guide section is missing {language} block {index}"))
         .split_once("\n```")
-        .expect("README code fence must close")
+        .expect("usage guide code fence must close")
         .0
 }
 
@@ -150,8 +150,8 @@ fn documented_schema_build_tracks_inputs_and_retains_equal_output() {
     let Some(root) = bounded_consumer::workspace_root("documented_schema_build") else {
         return;
     };
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let schema_section = section(&readme, "### Reproducible schema builds");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let schema_section = section(&usage, "### Reproducible schema builds");
     let mut consumer = consumer(
         &root,
         "documented_schema_build",
@@ -211,8 +211,8 @@ fn documented_live_build_tracks_source_and_environment() {
     let Some(root) = bounded_consumer::workspace_root("documented_live_build") else {
         return;
     };
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let live = section(&readme, "Option 1: Build script");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let live = section(&usage, "Option 1: Build script");
     let mut consumer = consumer(
         &root,
         "documented_live_build",
@@ -259,9 +259,9 @@ fn documented_dynamic_consumer_extracts_and_rejects_mismatched_values() {
     let Some(root) = bounded_consumer::workspace_root("documented_dynamic_consumer") else {
         return;
     };
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let live = section(&readme, "Option 1: Build script");
-    let dynamic = section(&readme, "### Working with dynamic values");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let live = section(&usage, "Option 1: Build script");
+    let dynamic = section(&usage, "### Working with dynamic values");
     let mut consumer = consumer(
         &root,
         "documented_dynamic_consumer",
@@ -282,9 +282,9 @@ fn documented_builder_consumer_omits_and_supplies_python_defaults() {
     let Some(root) = bounded_consumer::workspace_root("documented_builder_consumer") else {
         return;
     };
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let live = section(&readme, "Option 1: Build script");
-    let builders = section(&readme, "### Omitting Python default arguments");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let live = section(&usage, "Option 1: Build script");
+    let builders = section(&usage, "### Omitting Python default arguments");
     let mut consumer = consumer(
         &root,
         "documented_builder_consumer",

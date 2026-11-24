@@ -15,57 +15,57 @@ pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
     author,
     version,
     about,
-    after_help = "API comparison: pyo3_bindgen compare OLD NEW compares semantic manifests without Python; see pyo3_bindgen compare --help for output and CI policy.\n\nTrusted capture: pyo3_bindgen capture saves a portable external-IR envelope; see pyo3_bindgen capture --help for strict/partial policy and text delivery.\n\nEnvironment diagnosis: pyo3_bindgen doctor inspects build and linked Python facts; see pyo3_bindgen doctor --help for explicit trusted startup/import probes.\n\nProducer utility: pyo3_bindgen name-plan reads a JSON batch from stdin and writes the canonical enum-variant name plan to stdout."
+    before_help = "Example:\n  pyo3_bindgen -m math --root math.sqrt -o bindings.rs\n\nLive generation imports and executes trusted Python modules."
 )]
 pub struct CliArgs {
     #[command(flatten)]
     args: Args,
-    #[arg(long, default_value_t = DEFAULT_MAX_IR_BYTES)]
+    #[arg(long, default_value_t = DEFAULT_MAX_IR_BYTES, help_heading = "Input")]
     /// Maximum raw external-IR input size in bytes.
     max_ir_bytes: usize,
-    #[arg(long, conflicts_with = "ir")]
+    #[arg(long, conflicts_with = "ir", help_heading = "Validation")]
     /// Fail when optional live submodule or dependency discovery is incomplete.
     strict_completeness: bool,
-    #[arg(long, conflicts_with = "check")]
+    #[arg(long, conflicts_with = "check", help_heading = "Output")]
     /// Retain and synchronize byte-identical output files instead of replacing them.
     write_if_changed: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Add typed call builders whose unused optional arguments keep Python defaults.
     call_builders: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Map explicitly declared Python None to checked Rust unit.
     explicit_none: bool,
     #[cfg(feature = "numpy")]
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Lower supported `NumPy` dtype and fixed-rank annotations when the numpy feature is enabled.
     typed_numpy: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Lower supported finite Literal and scalar-union annotations.
     literal_unions: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Emit explicitly named entries for retained correlated overload signatures.
     overloads: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Emit task helpers for retained awaited-return metadata.
     async_adapters: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Map retained `Flag` enum values.
     flag_enum_values: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Map retained values for open integer and external-IR string enums
     ///
     /// Live `StrEnum` declarations retain class identity and use the ordinary fallback
     open_enum_values: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Resolve imported enum aliases to their canonical definition identity.
     enum_alias_identity: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Generation")]
     /// Emit nested Python classes under their canonical owner hierarchy.
     nested_classes: bool,
-    #[arg(long, action = clap::ArgAction::Append)]
+    #[arg(long, action = clap::ArgAction::Append, help_heading = "Selection")]
     /// Select an exact qualified Python symbol; repeat for more roots (after full acquisition)
     root: Vec<String>,
-    #[arg(long, requires = "root", value_enum)]
+    #[arg(long, requires = "root", value_enum, help_heading = "Selection")]
     /// Handle referenced local types by inclusion (default) or explained dynamic fallback.
     referenced_types: Option<ReferencedTypeArg>,
     #[command(flatten)]
@@ -131,22 +131,22 @@ enum ReferencedTypeArg {
 /// Process-only controls; reusable `Args` struct literals remain compatible.
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct AnalysisArgs {
-    #[arg(long, requires = "root", value_parser = crate::args::FilePath)]
+    #[arg(long, requires = "root", value_parser = crate::args::FilePath, help_heading = "Analysis")]
     /// Write the semantic manifest to this file; may accompany analysis output.
     pub(crate) semantic_manifest: Option<PathBuf>,
-    #[arg(long, value_parser = crate::args::FilePath)]
+    #[arg(long, value_parser = crate::args::FilePath, help_heading = "Analysis")]
     /// Write the version-1 analysis sidecar to this file; stdout remains Rust only.
     pub(crate) analysis: Option<PathBuf>,
-    #[arg(long, requires = "analysis")]
+    #[arg(long, requires = "analysis", help_heading = "Analysis")]
     /// Inclusive sidecar byte limit, including its newline [default: 67108864]
     pub(crate) max_analysis_bytes: Option<usize>,
-    #[arg(long)]
+    #[arg(long, help_heading = "Validation")]
     /// Maximum canonical positions bearing selected fallback reasons; zero permits none.
     pub(crate) precision_budget: Option<usize>,
-    #[arg(long, requires = "precision_budget")]
+    #[arg(long, requires = "precision_budget", help_heading = "Validation")]
     /// Select an exact stable reason code; repeat to replace the default fallback set.
     pub(crate) precision_reason: Vec<String>,
-    #[arg(long, requires = "precision_budget")]
+    #[arg(long, requires = "precision_budget", help_heading = "Validation")]
     /// Select a canonical symbol, prefix.*, or *; repeat, and every pattern must match.
     pub(crate) precision_symbol: Vec<String>,
 }
@@ -213,65 +213,85 @@ impl AnalysisArgs {
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 pub struct Args {
-    #[arg(short='m', long="module-name", required_unless_present="ir", num_args=1..)]
+    #[arg(short='m', long="module-name", required_unless_present="ir", num_args=1.., help_heading = "Input")]
     /// Name of the Python module for which to generate the bindings.
     pub module_names: Vec<String>,
-    #[arg(long, conflicts_with = "module_names", value_parser = crate::args::FilePath)]
+    #[arg(long, conflicts_with = "module_names", value_parser = crate::args::FilePath, help_heading = "Input")]
     /// Path to a JSON `SchemaIr` file to drive generation instead of live introspection.
     pub ir: Option<PathBuf>,
-    #[arg(short, long, conflicts_with = "output_dir", value_parser = crate::args::FilePath)]
+    #[arg(short, long, conflicts_with = "output_dir", value_parser = crate::args::FilePath, help_heading = "Output")]
     /// Name of the output file to which to write the bindings [default: STDOUT]
     pub output: Option<PathBuf>,
-    #[arg(long, conflicts_with = "output", value_parser = crate::args::FilePath)]
+    #[arg(long, conflicts_with = "output", value_parser = crate::args::FilePath, help_heading = "Output")]
     /// Directory in which to write bindings.rs.
     pub output_dir: Option<PathBuf>,
-    #[arg(long, value_parser = crate::args::FilePath)]
+    #[arg(long, value_parser = crate::args::FilePath, help_heading = "Output")]
     /// Name of the JSON report file to write.
     pub report: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help_heading = "Validation")]
     /// Fail if generated output differs from the existing output file.
     pub check: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Validation")]
     /// Fail if generation emits any warning.
     pub deny_warnings: bool,
-    #[arg(long)]
+    #[arg(long, help_heading = "Validation")]
     /// Fail if generation emits more warnings than this budget.
     pub warning_budget: Option<usize>,
-    #[arg(long, conflicts_with = "ir")]
+    #[arg(long, conflicts_with = "ir", help_heading = "Selection")]
     /// Include private Python attributes during introspection (live-introspection only;
     /// the --ir path emits exactly the members present in the schema)
     pub include_private: bool,
-    #[arg(long = "no-traverse-submodules")]
+    #[arg(long = "no-traverse-submodules", help_heading = "Selection")]
     /// Do not recursively traverse Python submodules.
     pub no_traverse_submodules: bool,
-    #[arg(long = "blocklist-name", conflicts_with = "ir")]
+    #[arg(
+        long = "blocklist-name",
+        conflicts_with = "ir",
+        help_heading = "Selection"
+    )]
     /// Replace the default blocklisted Python attribute names (live-introspection only;
     /// the --ir path emits exactly the members present in the schema)
     pub blocklist_names: Vec<String>,
-    #[arg(long = "no-deduplicate-inherited-members", conflicts_with = "ir")]
+    #[arg(
+        long = "no-deduplicate-inherited-members",
+        conflicts_with = "ir",
+        help_heading = "Generation"
+    )]
     /// Disable deduplication of inherited members: redeclare every inherited member on
     /// each subclass (the historical, larger output). By default, inherited members are
     /// shared through `*Methods` supertrait bounds wherever that shrinks the output
     /// (live-introspection only; the --ir path always emits the deduplicated model)
     pub no_deduplicate_inherited_members: bool,
-    #[arg(long = "no-inherent-forwarders")]
+    #[arg(long = "no-inherent-forwarders", help_heading = "Generation")]
     /// Omit the inherent `pub fn` forwarders on deduplicated-model newtypes: own and
     /// inherited members are then reached only through the `*Methods` traits (bring the
     /// trait into scope and call `obj.name(py)`). A large size reduction for wide
     /// hierarchies; applies to the --ir path and the deduplicated live-introspection path.
     pub no_inherent_forwarders: bool,
-    #[arg(long = "lenient-ir", conflicts_with = "module_names")]
+    #[arg(
+        long = "lenient-ir",
+        conflicts_with = "module_names",
+        help_heading = "Generation"
+    )]
     /// Accept flag/open external-IR enums without a per-enum `plain_mirror` opt-in,
     /// emitting plain mirror enums with the flag/open semantics dropped. External-IR path only.
     pub lenient_ir: bool,
-    #[arg(long = "enum-class-fallback", conflicts_with = "module_names")]
+    #[arg(
+        long = "enum-class-fallback",
+        conflicts_with = "module_names",
+        help_heading = "Generation"
+    )]
     /// Emit an owning Python object wrapper for any external-IR enum that cannot be
     /// represented as a Rust mirror enum (colliding/unrepresentable member idents, a
     /// dangling alias target, or no members), instead of aborting generation. References
     /// to the enum then lower to the owning newtype and `set[E]` lowers to `Bound<PySet>`
     /// rather than `HashSet<E>`. External-IR path only.
     pub enum_class_fallback: bool,
-    #[arg(long = "enum-string-backed", conflicts_with = "module_names")]
+    #[arg(
+        long = "enum-string-backed",
+        conflicts_with = "module_names",
+        help_heading = "Generation"
+    )]
     /// Treat external-IR mirror enums as string-backed: their Python representation is the
     /// member string (e.g. Blender RNA enum properties like `obj.rotation_mode == 'XYZ'`),
     /// not a Python `enum.Enum` class. Enums then round-trip via their string value instead

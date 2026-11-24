@@ -18,8 +18,8 @@ fn documented_selection_and_python_free_ir_compile_and_run_through_the_facade() 
     let Some(root) = bounded_consumer::workspace_root("selection_consumer") else {
         return;
     };
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let section = readme
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let section = usage
         .split("### Selecting Python symbols\n")
         .nth(1)
         .unwrap()

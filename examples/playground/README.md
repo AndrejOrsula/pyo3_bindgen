@@ -1,19 +1,18 @@
 # pyo3_bindgen playground
 
-A static web page that runs `pyo3_bindgen` in the browser. Visitors paste Python
-source, install a package from PyPI, or name an importable module, and get the
-generated Rust bindings to read, copy, or download as a starter crate. Visitors
-can edit the generated `src/main.rs`, compile it, and run it in the browser.
-The application does not upload source for generation or compilation: Python
-and the real `pyo3_bindgen` generator run locally in [Pyodide](https://pyodide.org),
-and a browser worker runs the Rust compiler and linker. Pasted Python and imported packages execute in
-the browser and may make network requests themselves. Shared links include the
-Python source when it fits in the URL fragment. Rust edits are included in crate
-downloads, but not shared links.
+[Open the playground](https://andrejorsula.github.io/pyo3_bindgen/playground/).
+Choose an example or paste Python code, then select **Generate Rust**. You can
+also name an importable module or install a package from PyPI. Read or copy the
+bindings, download a starter crate, or edit and run its `src/main.rs` in the browser.
 
-This directory is unpublished and is not a workspace member. It has its own Cargo
-workspace and lock file, so that the root workspace, its packaging, and its
-release checks stay unchanged.
+Python runs locally in [Pyodide](https://pyodide.org). A browser worker compiles
+Rust. The app does not upload source for either operation. Python code and
+imported packages can make their own network requests. Shared links include
+Python source when it fits. Download the crate to keep your Rust edits.
+
+To work on the playground, follow the [local build and preview](#browser-build),
+[tests](#test), or [compiler VM recipe](compiler/VM_BUILD.md). This example has
+its own Cargo workspace and lockfile and is excluded from package releases.
 
 ## How it works
 

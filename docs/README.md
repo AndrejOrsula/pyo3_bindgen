@@ -1,15 +1,19 @@
 # Documentation
 
-- [External-IR contract](EXTERNAL_IR_LOWERING_CONTRACT.md): wire validation and generated mappings.
-- [Configuration matrix](CONFIG_CLI_POLICY_MATRIX.md): Config, CLI, macro, type families, symbol selection, semantic manifests, delivery/comparison, and consumer dependencies.
-- [Resource budgets](RESOURCE_BUDGETS.md): limits and measurement semantics.
-- [Observability contract](OBSERVABILITY_CONTRACT.md): events, correlation, and output policy.
-- [Producer support](PRODUCER_SUPPORT.md): naming protocol and report/provenance utilities.
-- [0.6 release notes](release_notes_0.6.md): consumer migration and release announcement source.
+Generate your first bindings from the [quick start](../README.md). To use them in a
+Rust project, follow the [usage guide](USAGE.md).
 
-Repository entry points: [README](../README.md),
-[security policy](../SECURITY.md),
-[browser playground](../examples/playground/README.md),
-[browser compiler VM recipe](../examples/playground/compiler/VM_BUILD.md),
-[local external-IR service](../examples/ir_service/README.md).
-Code/tests govern behavior. Update contracts with implementation. Run `scripts/check-docs.sh` after documentation changes.
+## Use the generator
+
+- Choose flags, features, or generated Rust types in the [configuration matrix](CONFIG_CLI_POLICY_MATRIX.md).
+- Supply a Python interface using the [external-IR contract](EXTERNAL_IR_LOWERING_CONTRACT.md) or [static stub and producer guide](PRODUCER_SUPPORT.md).
+- Try the [browser playground](../examples/playground/README.md) or run the [local external-IR service](../examples/ir_service/README.md).
+- Migrate an existing consumer using the [0.6 release notes](release_notes_0.6.md).
+
+## Work on the project
+
+- Check , [resource budgets](RESOURCE_BUDGETS.md), and [observability](OBSERVABILITY_CONTRACT.md) when changing engine behavior.
+- Build the playground compiler with the [VM recipe](../examples/playground/compiler/VM_BUILD.md).
+- Report a vulnerability through the [security policy](../SECURITY.md).
+
+Run `scripts/check-docs.sh` after changing a document or link.

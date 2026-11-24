@@ -63,24 +63,19 @@ fn bounded_section<'a>(document: &'a str, start: &str, end: &str, name: &str) ->
         )
 }
 
-fn readme_build_tutorials(readme: &str) -> [(&'static str, &str); 2] {
+fn usage_build_tutorials(usage: &str) -> [(&'static str, &str); 2] {
     [
         (
             "live",
-            bounded_section(
-                readme,
-                "Option 1: Build script",
-                "### Working with dynamic values",
-                "README",
-            ),
+            bounded_section(usage, "Option 1: Build script", "Option 2:", "usage guide"),
         ),
         (
             "schema",
             bounded_section(
-                readme,
+                usage,
                 "### Reproducible schema builds",
-                "## Current limitations",
-                "README",
+                "## Static interface stubs",
+                "usage guide",
             ),
         ),
     ]
@@ -453,6 +448,7 @@ fn release_version_examples_track_workspace_package_version() {
     );
 
     let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version);
@@ -463,16 +459,19 @@ fn release_version_examples_track_workspace_package_version() {
 
     assert!(
         readme.contains(&version_note),
-        "README API compatibility note should track workspace package minor version"
+        "README API compatibility note should track workspace package and PyO3 versions"
+    );
+    let usage_url = format!(
+        "https://github.com/AndrejOrsula/pyo3_bindgen/blob/v{workspace_version}/docs/USAGE.md"
     );
     assert!(
-        readme.contains(&dependency_snippet),
-        "README macro dependency example should track workspace package minor version"
+        readme.contains(&usage_url),
+        "README tagged usage guide link should track workspace package version"
     );
-    for (name, tutorial) in readme_build_tutorials(&readme) {
+    for (name, tutorial) in usage_build_tutorials(&usage) {
         assert!(
             tutorial.contains(&format!("pyo3_bindgen = \"={workspace_version}\"")),
-            "README {name} tutorial should pin the workspace package version"
+            "usage guide {name} tutorial should pin the workspace package version"
         );
     }
     assert!(
@@ -759,7 +758,7 @@ fn duplicated_pyo3_pins_track_the_workspace_version() {
         ),
         ("examples/playground/Cargo.toml", 1),
         ("examples/playground/compiler/Cargo.toml", 1),
-        ("README.md", 3),
+        ("docs/USAGE.md", 3),
     ] {
         let source = fs::read_to_string(root.join(path))
             .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));
@@ -3876,22 +3875,19 @@ fn pyo3_version_examples_track_workspace_pin() {
     let pyo3_minor_version = minor_version(&pyo3_version);
 
     let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
     let notes = release_notes(&root, &release_minor_version(&root));
 
-    let dependency_snippet = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
     let api_snippet = format!("targets the `pyo3` `{pyo3_minor_version}` API");
     let release_notes_snippet = format!("PyO3 `{pyo3_minor_version}`");
 
     assert!(
-        readme.contains(&dependency_snippet),
-        "README dependency example should track workspace pyo3 minor version"
-    );
-    assert!(
         readme.contains(&api_snippet),
         "README API compatibility note should track workspace pyo3 minor version"
     );
+    let dependency_snippet = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
     assert!(
         public_docs.contains(&dependency_snippet),
         "public crate docs dependency example should track workspace pyo3 minor version"
@@ -3900,10 +3896,10 @@ fn pyo3_version_examples_track_workspace_pin() {
         notes.contains(&release_notes_snippet),
         "release notes should name the workspace pyo3 minor version"
     );
-    for (name, tutorial) in readme_build_tutorials(&readme) {
+    for (name, tutorial) in usage_build_tutorials(&usage) {
         assert!(
             tutorial.contains(&format!(r#"pyo3 = {{ version = "={pyo3_version}""#)),
-            "README {name} tutorial should pin the workspace pyo3 patch version"
+            "usage guide {name} tutorial should pin the workspace pyo3 patch version"
         );
     }
 }
@@ -3922,12 +3918,16 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
         "pyo3_bindgen = {{ version = \"{release_minor_version}\", features = [\"macros\"] }}"
     );
 
-    let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
 
     for (name, document, build_dependency) in [
-        ("README", readme.as_str(), pinned_pyo3_dependency.as_str()),
+        (
+            "usage guide",
+            usage.as_str(),
+            pinned_pyo3_dependency.as_str(),
+        ),
         (
             "public docs",
             public_docs.as_str(),

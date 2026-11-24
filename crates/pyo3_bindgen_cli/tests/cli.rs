@@ -118,6 +118,40 @@ def ready():
         }
     }
 
+    #[test]
+    fn root_help_shows_a_live_example_and_task_grouped_options() {
+        for flag in ["-h", "--help"] {
+            let output = cli_command().arg(flag).output().unwrap();
+            assert_eq!(output.status.code(), Some(0), "{flag}: {output:?}");
+            let help = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                help.contains("pyo3_bindgen -m math --root math.sqrt -o bindings.rs"),
+                "{flag}: {help}"
+            );
+            assert!(
+                help.contains("trusted Python") || help.contains("trusted module"),
+                "{flag}: {help}"
+            );
+            for (heading, option) in [
+                ("Input", "--module-name"),
+                ("Output", "--output"),
+                ("Selection", "--root"),
+                ("Generation", "--call-builders"),
+                ("Analysis", "--analysis"),
+                ("Validation", "--check"),
+            ] {
+                let (_, group) = help.split_once(&format!("\n{heading}:\n")).unwrap();
+                assert!(
+                    group
+                        .lines()
+                        .take_while(|line| line.is_empty() || line.starts_with(' '))
+                        .any(|line| line.split_whitespace().any(|word| word == option)),
+                    "{flag} should list {option} under {heading}"
+                );
+            }
+        }
+    }
+
     #[cfg(not(feature = "stubs"))]
     #[test]
     fn stub_without_the_stubs_feature_reports_the_missing_feature() {

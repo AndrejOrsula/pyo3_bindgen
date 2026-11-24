@@ -193,10 +193,10 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
         eprintln!("SKIP capture tutorial: source workspace unavailable in package archive");
         return;
     };
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let section = readme
+    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let section = usage
         .split_once("### Capturing and replaying Python interfaces\n")
-        .expect("README capture tutorial must exist")
+        .expect("usage guide capture tutorial must exist")
         .1
         .split("\n### ")
         .next()
