@@ -28,7 +28,7 @@ use snapshot::read_external_ir_snapshot_with_policy;
 #[cfg(test)]
 use types::BARE_WARNING_PATH_LIMIT;
 pub(crate) use types::{
-    BareWarningSummary, ExternalIrInputError, ExternalIrSnapshot, external_ir_metadata,
+    BareWarningSummary, ExternalIrInputError, ExternalIrProvenance, ExternalIrSnapshot,
 };
 
 #[cfg(test)]

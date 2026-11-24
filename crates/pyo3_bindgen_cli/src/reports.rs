@@ -1,6 +1,6 @@
 use crate::args::Args;
 use crate::input::BareWarningSummary;
-use pyo3_bindgen::publication::Session;
+use pyo3_bindgen::publication::{OperationCode, OperationFailure, Session};
 use pyo3_bindgen::{
     ArtifactStatus, DiagnosticSeverity, GenerationDiagnostic, GenerationReport, RustArtifact,
 };
@@ -80,10 +80,14 @@ fn untracked_bare_warnings(report: &GenerationReport) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-pub(crate) fn apply_warning_policy(args: &Args, report: &mut GenerationReport, failed: &mut bool) {
+pub(crate) fn apply_warning_policy(
+    args: &Args,
+    report: &mut GenerationReport,
+) -> Option<OperationFailure> {
     let warning_count = report
         .warning_count()
         .saturating_add(untracked_bare_warnings(report));
+    let before = report.diagnostics.len();
     if args.deny_warnings && warning_count > 0 {
         tracing::warn!(
             warning_count,
@@ -95,7 +99,6 @@ pub(crate) fn apply_warning_policy(args: &Args, report: &mut GenerationReport, f
             None,
             format!("generation produced {warning_count} warning(s), but --deny-warnings is set"),
         );
-        *failed = true;
     }
     if let Some(warning_budget) = args.warning_budget {
         if warning_count > warning_budget {
@@ -112,9 +115,21 @@ pub(crate) fn apply_warning_policy(args: &Args, report: &mut GenerationReport, f
                     "generation produced {warning_count} warning(s), exceeding warning budget {warning_budget}"
                 ),
             );
-            *failed = true;
         }
     }
+    let policy_errors = &report.diagnostics[before..];
+    if policy_errors.is_empty() {
+        return None;
+    }
+    let message = policy_errors
+        .iter()
+        .map(|item| item.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(OperationFailure::new(
+        OperationCode::WarningPolicyFailed,
+        message,
+    ))
 }
 
 #[cfg(test)]
@@ -177,25 +192,24 @@ pub(crate) fn check_output(
     publication: &mut Session,
     artifact: &RustArtifact,
     report: &mut GenerationReport,
-    failed: &mut bool,
-) {
+    accepted: bool,
+) -> Option<OperationFailure> {
     let output = publication.output_path();
     let output_display = output.map_or_else(
         || "<unspecified>".to_owned(),
         |path| path.display().to_string(),
     );
-    match publication.check_output(artifact, !*failed) {
+    let (code, message) = match publication.check_output(artifact, accepted) {
         Ok(ArtifactStatus::Current) => {
             tracing::info!("generated output is current");
+            return None;
         }
         Ok(ArtifactStatus::Drifted) => {
             tracing::warn!("generated output drift detected");
-            report.push_error(
+            (
                 "output_drift",
-                Some(output_display.clone()),
                 format!("generated output drift detected for {output_display}"),
-            );
-            *failed = true;
+            )
         }
         Err(err) => {
             let err = err.message;
@@ -203,14 +217,17 @@ pub(crate) fn check_output(
                 error = %err,
                 "generated output check failed"
             );
-            report.push_error(
+            (
                 "output_missing",
-                Some(output_display.clone()),
                 format!("failed to read existing generated output {output_display}: {err}"),
-            );
-            *failed = true;
+            )
         }
-    }
+    };
+    report.push_error(code, Some(output_display), message.clone());
+    Some(OperationFailure::new(
+        OperationCode::OutputCheckFailed,
+        message,
+    ))
 }
 
 #[cfg(test)]

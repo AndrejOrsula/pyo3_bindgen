@@ -496,7 +496,9 @@ mod unix {
                 ),
                 analysis_present
             );
-            if expected_code != "report_write_failed" {
+            if expected_code == "report_write_failed" {
+                assert!(!dir.join("report.json").exists());
+            } else {
                 let report = json(&dir, "report.json");
                 assert_eq!(report["operation_id"], outcome.operation_id());
                 assert_eq!(
@@ -783,11 +785,14 @@ fn precision_rejection_preserves_both_outputs_and_reports_the_stable_code() {
     let report = json(&dir, "report.json");
     assert_eq!(report["outputs"], serde_json::json!([]));
     assert_eq!(report["complete"], true);
-    assert!(
+    assert_eq!(
         report["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["code"] == "precision_limit_exceeded")
+            .filter(|item| item["code"] == "precision_limit_exceeded")
+            .count(),
+        1,
+        "a report carrying the precision error must not duplicate it during CLI failure handling"
     );
 }

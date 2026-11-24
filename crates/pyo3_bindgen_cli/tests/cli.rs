@@ -2164,7 +2164,11 @@ def child_visible():
             .arg("--report")
             .arg(&strict_report)
             .assert()
-            .failure();
+            .failure()
+            .stderr(predicate::str::contains(concat!(
+                "strict completeness failed: submodule=attempted=2;emitted=1;skipped=1;failed=1;truncated=0;",
+                "dependency=attempted=0;emitted=0;skipped=0;failed=0;truncated=0"
+            )));
         assert_eq!(
             fs::read_to_string(strict_output).unwrap(),
             "sentinel: preserve on strict failure\n"

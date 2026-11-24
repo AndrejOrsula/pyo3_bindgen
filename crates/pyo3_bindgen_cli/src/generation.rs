@@ -4,7 +4,10 @@ use crate::{Args, OperationCode, OperationFailure, args, input, reports};
 #[cfg(test)]
 use crate::{DeliveryDurability, DeliveryKind, DeliveryReceipt, DeliveryState, ExitClass};
 use pyo3_bindgen::publication::{Outcome, Request, Session};
-use pyo3_bindgen::{DiagnosticSeverity, GenerationReport, OutputMetadata};
+use pyo3_bindgen::{
+    Codegen, GeneratedArtifact, GeneratedArtifactFailure, GenerationOptions, GenerationReport,
+    OutputMetadata, RustArtifact,
+};
 use std::io;
 use std::path::Path;
 
@@ -43,7 +46,7 @@ pub fn run(args: Args) -> Result<(), String> {
         args::DEFAULT_MAX_IR_BYTES,
         false,
         false,
-        pyo3_bindgen::GenerationOptions::new(),
+        GenerationOptions::new(),
         None,
     )
     .into_legacy_result()
@@ -54,7 +57,7 @@ pub(super) fn run_with_process_policy(
     max_ir_bytes: usize,
     strict_completeness: bool,
     write_if_changed: bool,
-    options: pyo3_bindgen::GenerationOptions,
+    options: GenerationOptions,
     selection: Option<SelectionOptions>,
 ) -> Outcome {
     let source = if args.ir.is_some() {
@@ -155,246 +158,23 @@ fn run_inner(
     max_ir_bytes: usize,
     strict_completeness: bool,
     write_if_changed: bool,
-    options: pyo3_bindgen::GenerationOptions,
+    options: GenerationOptions,
     selection: Option<SelectionOptions>,
 ) -> Outcome {
-    let requested_output = match args.output_target() {
-        Ok(output) => output,
-        Err(message) => {
-            return Request::new(args.ir.clone(), None, args.report.clone(), args.check).reject(
-                OperationFailure::new(OperationCode::InvalidArguments, message),
-            );
-        }
+    let request = match build_request(&args, write_if_changed) {
+        Ok(request) => request,
+        Err(outcome) => return outcome,
     };
-    if args
-        .ir
-        .as_deref()
-        .is_some_and(|path| path == Path::new("-"))
-        || args
-            .output
-            .as_deref()
-            .is_some_and(|path| path == Path::new("-"))
-        || args
-            .output_dir
-            .as_deref()
-            .is_some_and(|path| path == Path::new("-"))
-        || args
-            .report
-            .as_deref()
-            .is_some_and(|path| path == Path::new("-"))
-        || requested_output
-            .as_deref()
-            .is_some_and(|path| path == Path::new("-"))
-    {
-        return Request::new(
-            args.ir.clone(),
-            requested_output,
-            args.report.clone(),
-            args.check,
-        )
-        .reject(OperationFailure::new(
-            OperationCode::InvalidArguments,
-            "the path '-' is not supported for file inputs or outputs",
-        ));
-    }
-    let request = Request::new(
-        args.ir.clone(),
-        requested_output.clone(),
-        args.report.clone(),
-        args.check,
-    )
-    .with_write_if_changed(write_if_changed);
-    if args.check && requested_output.is_none() {
-        let primary = OperationFailure::new(
-            OperationCode::InvalidArguments,
-            "--check requires --output or --output-dir",
-        );
-        let mut report = GenerationReport::empty();
-        report.push_error("invalid_arguments", None, primary.message.clone());
-        return request.reject_with_report(primary, report);
-    }
-    if write_if_changed && requested_output.is_none() {
-        let primary = OperationFailure::new(
-            OperationCode::InvalidArguments,
-            "--write-if-changed requires --output or --output-dir",
-        );
-        let mut report = GenerationReport::empty();
-        report.push_error("invalid_arguments", None, primary.message.clone());
-        return request.reject_with_report(primary, report);
-    }
     let mut publication = match request.start() {
         Ok(publication) => publication,
         Err(outcome) => return outcome,
     };
     tracing::debug!("artifact locks acquired");
-    // The reusable engine policy returns an error before exposing its successful candidate
-    // report. The CLI enforces the same strictness after generation so `--report` can retain
-    // every per-origin discovery fact while still failing before artifact publication.
-    let cfg = args.config();
-    let mut external_ir_source = None;
-
-    // Generate the bindings either from a pre-built IR file (`--ir`) or by live
-    // introspection of the modules specified by `--module-name`.
-    let mut codegen = pyo3_bindgen::Codegen::new(cfg).with_generation_options(options);
-    if let Some(selection) = selection {
-        codegen = match codegen.with_selection(selection) {
-            Ok(codegen) => codegen,
-            Err(error) => {
-                return finish_failure_report(
-                    publication,
-                    GenerationReport::empty(),
-                    OperationFailure::new(OperationCode::InvalidArguments, error.to_string()),
-                    "invalid_arguments",
-                    None,
-                );
-            }
+    let (generated, external_ir_source) =
+        match generate_bindings(&args, &mut publication, max_ir_bytes, options, selection) {
+            Ok(result) => result,
+            Err(failure) => return failure.finish(publication),
         };
-    }
-    if let Some(ir_target) = publication.ir_target() {
-        let input::ExternalIrSnapshot {
-            schema,
-            raw_bytes,
-            sha256,
-            byte_limit,
-            warning_summary,
-            capture_metadata,
-            stub_metadata,
-            accepted_envelope,
-            ..
-        } = match input::load_external_schema_snapshot(
-            &mut publication,
-            max_ir_bytes,
-            args.deny_warnings,
-        ) {
-            Ok(snapshot) => snapshot,
-            Err(failure) => {
-                return publication.finish(vec![failure.operation]);
-            }
-        };
-        tracing::debug!(
-            input_bytes = raw_bytes.len(),
-            input_byte_limit = byte_limit,
-            input_sha256 = %sha256,
-            "bounded external IR source acquired"
-        );
-        let metadata = input::external_ir_metadata(&schema, &raw_bytes, accepted_envelope);
-        external_ir_source = Some((
-            raw_bytes,
-            sha256,
-            byte_limit,
-            warning_summary,
-            capture_metadata,
-            stub_metadata,
-        ));
-        let source_context = {
-            let (raw_bytes, sha256, byte_limit, _, _, _) = external_ir_source
-                .as_ref()
-                .expect("bounded external IR facts were just retained");
-            pyo3_bindgen::ExternalIrSourceContext::bounded(
-                sha256.clone(),
-                raw_bytes.len(),
-                *byte_limit,
-                "cli:bounded_file_snapshot",
-            )
-        };
-        codegen = match metadata
-            .and_then(|metadata| match metadata {
-                Some(metadata) => codegen.with_external_ir_metadata(metadata),
-                None => Ok(codegen),
-            })
-            .and_then(|codegen| {
-                source_context.and_then(|source_context| {
-                    codegen.modules_from_ir_with_source_context(schema, source_context)
-                })
-            }) {
-            Ok(codegen) => codegen,
-            Err(err) => {
-                let message = format!(
-                    "Failed to build bindings from IR file {}:\n{err}",
-                    ir_target.requested_path().display()
-                );
-                let (
-                    raw_bytes,
-                    sha256,
-                    byte_limit,
-                    warning_summary,
-                    capture_metadata,
-                    stub_metadata,
-                ) = external_ir_source
-                    .as_ref()
-                    .expect("external IR provenance is retained before lowering");
-                let mut failure_report = GenerationReport::empty();
-                reports::attach_external_ir_provenance(
-                    &mut failure_report,
-                    raw_bytes.len(),
-                    sha256,
-                    *byte_limit,
-                );
-                reports::attach_external_ir_warning_summary(&mut failure_report, warning_summary);
-                capture_metadata.attach(&mut failure_report);
-                stub_metadata.attach(&mut failure_report);
-                return finish_failure_report(
-                    publication,
-                    failure_report,
-                    OperationFailure::new(OperationCode::GenerationFailed, message),
-                    "ir_build_failed",
-                    None,
-                );
-            }
-        };
-    } else {
-        for module_name in &args.module_names {
-            codegen = match codegen.module_name(module_name) {
-                Ok(codegen) => codegen,
-                Err(err) => {
-                    let message = format!(
-                        "Failed to parse the content of '{module_name}' Python module:\n{err}"
-                    );
-                    return finish_failure_report(
-                        publication,
-                        GenerationReport::empty(),
-                        OperationFailure::new(OperationCode::ModuleParseFailed, message),
-                        "module_parse_failed",
-                        Some(module_name.clone()),
-                    );
-                }
-            };
-        }
-    }
-    let generated = match codegen.generate_artifact_with_report_detailed() {
-        Ok(generated) => generated,
-        Err(failure) => {
-            let (err, mut failure_report) = failure.into_parts();
-            let message = format!("Failed to generate bindings for Python modules:\n{err}");
-            if let Some((
-                raw_bytes,
-                sha256,
-                byte_limit,
-                warning_summary,
-                capture_metadata,
-                stub_metadata,
-            )) = external_ir_source.as_ref()
-            {
-                reports::attach_external_ir_provenance(
-                    &mut failure_report,
-                    raw_bytes.len(),
-                    sha256,
-                    *byte_limit,
-                );
-                reports::attach_external_ir_warning_summary(&mut failure_report, warning_summary);
-                capture_metadata.attach(&mut failure_report);
-                stub_metadata.attach(&mut failure_report);
-            }
-            publication.observe_report(&failure_report);
-            return finish_failure_report(
-                publication,
-                failure_report,
-                OperationFailure::new(OperationCode::GenerationFailed, message),
-                "generation_failed",
-                None,
-            );
-        }
-    };
     publication.observe_report(&generated.report);
     tracing::info!(
         operation_id = generated
@@ -408,205 +188,359 @@ fn run_inner(
     );
 
     let mut report = generated.report;
-    if let Some((raw_bytes, sha256, byte_limit, warning_summary, capture_metadata, stub_metadata)) =
-        external_ir_source.as_ref()
-    {
-        reports::attach_external_ir_provenance(&mut report, raw_bytes.len(), sha256, *byte_limit);
-        reports::attach_external_ir_warning_summary(&mut report, warning_summary);
-        capture_metadata.attach(&mut report);
-        stub_metadata.attach(&mut report);
-        tracing::debug!(bytes = raw_bytes.len(), sha256 = %sha256, "external IR provenance attached");
+    if let Some(provenance) = external_ir_source.as_ref() {
+        provenance.attach(&mut report);
+        tracing::debug!(bytes = provenance.bytes(), sha256 = %provenance.sha256(), "external IR provenance attached");
     }
-    // CLI reports describe delivered artifacts, not internal generation stages.
-    // Clear token-stream metadata before canonicalization so every later failure
-    // report remains explicit that nothing reached its destination.
     report.outputs.clear();
-    if strict_completeness {
-        let summary = |code: &str| {
-            report
-                .diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.code == code)
-                .map_or(
-                    "attempted=0;emitted=0;skipped=0;failed=0;truncated=0",
-                    |diagnostic| diagnostic.message.as_str(),
-                )
-        };
-        let incomplete = report.diagnostics.iter().any(|diagnostic| {
-            matches!(
-                diagnostic.code.as_str(),
-                "discovery_submodule_skipped"
-                    | "discovery_submodule_failed"
-                    | "discovery_submodule_truncated"
-                    | "discovery_dependency_skipped"
-                    | "discovery_dependency_failed"
-                    | "discovery_dependency_truncated"
-            )
-        });
-        if incomplete {
-            let message = format!(
-                "strict completeness failed: submodule={};dependency={}",
-                summary("discovery_submodule_summary"),
-                summary("discovery_dependency_summary"),
-            );
-            return finish_failure_report(
-                publication,
+    // The engine's strict policy hides its accepted report on failure. Apply it here so the
+    // CLI can preserve every discovery fact in `--report` before rejecting publication.
+    if let Some(message) = strict_completeness_failure(&report, strict_completeness) {
+        return finish_failure_report(
+            publication,
+            report,
+            OperationFailure::new(OperationCode::StrictCompletenessFailed, message),
+            "strict_completeness_failed",
+            None,
+        );
+    }
+    publish_generated(
+        publication,
+        &args,
+        generated.artifact,
+        report,
+        write_if_changed,
+    )
+}
+
+enum GenerationFailure {
+    Operation(OperationFailure),
+    Report {
+        report: Box<GenerationReport>,
+        primary: OperationFailure,
+        diagnostic: &'static str,
+        path: Option<String>,
+    },
+}
+
+impl GenerationFailure {
+    fn finish(self, publication: Session) -> Outcome {
+        match self {
+            Self::Operation(failure) => publication.finish(vec![failure]),
+            Self::Report {
                 report,
-                OperationFailure::new(OperationCode::StrictCompletenessFailed, message),
-                "strict_completeness_failed",
-                None,
-            );
+                primary,
+                diagnostic,
+                path,
+            } => finish_failure_report(publication, *report, primary, diagnostic, path),
         }
     }
-    let artifact = generated.artifact;
-    let output_path = publication.output_path();
-    let output_target = output_path.as_deref();
-    let delivered_output = || {
-        OutputMetadata::from_path_bytes(
-            output_target.map_or("stdout", |_| "file"),
-            output_target,
-            artifact.bytes(),
-        )
-    };
+}
 
-    let mut failed = false;
-    reports::apply_warning_policy(&args, &mut report, &mut failed);
-    let warning_failed = failed;
-    let mut operation_failures = Vec::new();
-    if warning_failed {
-        let message = report
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                matches!(
-                    diagnostic.code.as_str(),
-                    "warning_policy" | "warning_budget_exceeded"
-                )
-            })
-            .map(|diagnostic| diagnostic.message.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-        operation_failures.push(OperationFailure::new(
-            OperationCode::WarningPolicyFailed,
-            message,
+fn build_request(args: &Args, write_if_changed: bool) -> Result<Request, Outcome> {
+    let requested_output = args.output_target().map_err(|message| {
+        Request::new(args.ir.clone(), None, args.report.clone(), args.check).reject(
+            OperationFailure::new(OperationCode::InvalidArguments, message),
+        )
+    })?;
+    if has_dash_path(args, requested_output.as_deref()) {
+        return Err(Request::new(
+            args.ir.clone(),
+            requested_output,
+            args.report.clone(),
+            args.check,
+        )
+        .reject(OperationFailure::new(
+            OperationCode::InvalidArguments,
+            "the path '-' is not supported for file inputs or outputs",
+        )));
+    }
+    let request = Request::new(
+        args.ir.clone(),
+        requested_output.clone(),
+        args.report.clone(),
+        args.check,
+    )
+    .with_write_if_changed(write_if_changed);
+    if args.check && requested_output.is_none() {
+        return Err(invalid_mode_request(
+            request,
+            "--check requires --output or --output-dir",
         ));
     }
-
-    if args.check {
-        if let Err(error) = publication.revalidate() {
-            let message = format!("Artifact revalidation failed before output check: {error}");
-            return finish_failure_report(
-                publication,
-                report,
-                OperationFailure::new(OperationCode::ArtifactRevalidationFailed, message),
-                "artifact_revalidation_failed",
-                None,
-            );
-        }
-        let diagnostics_before_check = report.diagnostics.len();
-        reports::check_output(&mut publication, &artifact, &mut report, &mut failed);
-        if report.diagnostics.len() > diagnostics_before_check {
-            let message = report.diagnostics[diagnostics_before_check..]
-                .iter()
-                .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
-                .map(|diagnostic| diagnostic.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            operation_failures.push(OperationFailure::new(
-                OperationCode::OutputCheckFailed,
-                message,
-            ));
-        }
-        if !failed {
-            report.outputs.push(delivered_output());
-        }
+    if write_if_changed && requested_output.is_none() {
+        return Err(invalid_mode_request(
+            request,
+            "--write-if-changed requires --output or --output-dir",
+        ));
     }
+    Ok(request)
+}
 
-    if !args.check && !failed {
-        if let Err(error) = publication.revalidate() {
-            let message =
-                format!("Artifact revalidation failed before output publication: {error}");
-            return finish_failure_report(
-                publication,
-                report,
-                OperationFailure::new(OperationCode::ArtifactRevalidationFailed, message),
-                "artifact_revalidation_failed",
-                None,
-            );
+fn has_dash_path(args: &Args, requested_output: Option<&Path>) -> bool {
+    [
+        args.ir.as_deref(),
+        args.output.as_deref(),
+        args.output_dir.as_deref(),
+        args.report.as_deref(),
+        requested_output,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|path| path == Path::new("-"))
+}
+
+fn invalid_mode_request(request: Request, message: &str) -> Outcome {
+    let primary = OperationFailure::new(OperationCode::InvalidArguments, message);
+    let mut report = GenerationReport::empty();
+    report.push_error("invalid_arguments", None, primary.message.clone());
+    request.reject_with_report(primary, report)
+}
+
+fn generate_bindings(
+    args: &Args,
+    publication: &mut Session,
+    max_ir_bytes: usize,
+    options: GenerationOptions,
+    selection: Option<SelectionOptions>,
+) -> Result<(GeneratedArtifact, Option<input::ExternalIrProvenance>), GenerationFailure> {
+    let codegen = configured_codegen(args, options, selection)?;
+    let (codegen, provenance) = register_source(args, publication, max_ir_bytes, codegen)?;
+    let generated = codegen
+        .generate_artifact_with_report_detailed()
+        .map_err(|failure| generation_failure(publication, failure, provenance.as_ref()))?;
+    Ok((generated, provenance))
+}
+
+fn configured_codegen(
+    args: &Args,
+    options: GenerationOptions,
+    selection: Option<SelectionOptions>,
+) -> Result<Codegen, GenerationFailure> {
+    let mut codegen = Codegen::new(args.config()).with_generation_options(options);
+    if let Some(selection) = selection {
+        codegen = codegen
+            .with_selection(selection)
+            .map_err(|error| GenerationFailure::Report {
+                report: Box::new(GenerationReport::empty()),
+                primary: OperationFailure::new(OperationCode::InvalidArguments, error.to_string()),
+                diagnostic: "invalid_arguments",
+                path: None,
+            })?;
+    }
+    Ok(codegen)
+}
+
+fn register_source(
+    args: &Args,
+    publication: &mut Session,
+    max_ir_bytes: usize,
+    mut codegen: Codegen,
+) -> Result<(Codegen, Option<input::ExternalIrProvenance>), GenerationFailure> {
+    if let Some(ir_target) = publication.ir_target() {
+        let snapshot =
+            input::load_external_schema_snapshot(publication, max_ir_bytes, args.deny_warnings)
+                .map_err(|failure| GenerationFailure::Operation(failure.operation))?;
+        tracing::debug!(input_bytes = snapshot.raw_bytes.len(), input_byte_limit = snapshot.byte_limit,
+            input_sha256 = %snapshot.sha256, "bounded external IR source acquired");
+        let (provenance, registration) = snapshot.into_codegen(codegen);
+        codegen = registration.map_err(|error| {
+            let mut report = GenerationReport::empty();
+            provenance.attach(&mut report);
+            GenerationFailure::Report {
+                report: Box::new(report),
+                primary: OperationFailure::new(
+                    OperationCode::GenerationFailed,
+                    format!(
+                        "Failed to build bindings from IR file {}:\n{error}",
+                        ir_target.requested_path().display()
+                    ),
+                ),
+                diagnostic: "ir_build_failed",
+                path: None,
+            }
+        })?;
+        return Ok((codegen, Some(provenance)));
+    }
+    register_modules(args, codegen).map(|codegen| (codegen, None))
+}
+
+fn register_modules(args: &Args, mut codegen: Codegen) -> Result<Codegen, GenerationFailure> {
+    for module_name in &args.module_names {
+        codegen = codegen
+            .module_name(module_name)
+            .map_err(|error| GenerationFailure::Report {
+                report: Box::new(GenerationReport::empty()),
+                primary: OperationFailure::new(
+                    OperationCode::ModuleParseFailed,
+                    format!(
+                        "Failed to parse the content of '{module_name}' Python module:\n{error}"
+                    ),
+                ),
+                diagnostic: "module_parse_failed",
+                path: Some(module_name.clone()),
+            })?;
+    }
+    Ok(codegen)
+}
+
+fn generation_failure(
+    publication: &mut Session,
+    failure: GeneratedArtifactFailure,
+    provenance: Option<&input::ExternalIrProvenance>,
+) -> GenerationFailure {
+    let (error, mut report) = failure.into_parts();
+    if let Some(provenance) = provenance {
+        provenance.attach(&mut report);
+    }
+    publication.observe_report(&report);
+    GenerationFailure::Report {
+        report: Box::new(report),
+        primary: OperationFailure::new(
+            OperationCode::GenerationFailed,
+            format!("Failed to generate bindings for Python modules:\n{error}"),
+        ),
+        diagnostic: "generation_failed",
+        path: None,
+    }
+}
+
+fn strict_completeness_failure(report: &GenerationReport, strict: bool) -> Option<String> {
+    if !strict || !has_incomplete_discovery(report) {
+        return None;
+    }
+    let submodule = discovery_summary(report, "discovery_submodule_summary");
+    let dependency = discovery_summary(report, "discovery_dependency_summary");
+    Some(format!(
+        "strict completeness failed: submodule={submodule};dependency={dependency}"
+    ))
+}
+
+fn has_incomplete_discovery(report: &GenerationReport) -> bool {
+    report.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.code.as_str(),
+            "discovery_submodule_skipped"
+                | "discovery_submodule_failed"
+                | "discovery_submodule_truncated"
+                | "discovery_dependency_skipped"
+                | "discovery_dependency_failed"
+                | "discovery_dependency_truncated"
+        )
+    })
+}
+
+fn discovery_summary<'a>(report: &'a GenerationReport, code: &str) -> &'a str {
+    report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == code)
+        .map_or(
+            "attempted=0;emitted=0;skipped=0;failed=0;truncated=0",
+            |diagnostic| diagnostic.message.as_str(),
+        )
+}
+
+fn publish_generated(
+    publication: Session,
+    args: &Args,
+    artifact: RustArtifact,
+    mut report: GenerationReport,
+    write_if_changed: bool,
+) -> Outcome {
+    let mut failures = Vec::new();
+    failures.extend(reports::apply_warning_policy(args, &mut report));
+    if args.check {
+        return check_generated(publication, &artifact, report, failures);
+    }
+    deliver_generated(publication, &artifact, report, failures, write_if_changed)
+}
+
+fn output_metadata(publication: &Session, artifact: &RustArtifact) -> OutputMetadata {
+    let output_path = publication.output_path();
+    OutputMetadata::from_path_bytes(
+        output_path.as_deref().map_or("stdout", |_| "file"),
+        output_path.as_deref(),
+        artifact.bytes(),
+    )
+}
+
+fn revalidate_output(publication: &mut Session, action: &str) -> Result<(), DeliveryFailure> {
+    publication.revalidate().map_err(|error| DeliveryFailure {
+        failure: OperationFailure::new(
+            OperationCode::ArtifactRevalidationFailed,
+            format!("Artifact revalidation failed before {action}: {error}"),
+        ),
+        diagnostic: "artifact_revalidation_failed",
+        path: None,
+    })
+}
+
+struct DeliveryFailure {
+    failure: OperationFailure,
+    diagnostic: &'static str,
+    path: Option<String>,
+}
+
+impl DeliveryFailure {
+    fn finish(self, publication: Session, report: GenerationReport) -> Outcome {
+        finish_failure_report(
+            publication,
+            report,
+            self.failure,
+            self.diagnostic,
+            self.path,
+        )
+    }
+}
+
+fn check_generated(
+    mut publication: Session,
+    artifact: &RustArtifact,
+    mut report: GenerationReport,
+    mut failures: Vec<OperationFailure>,
+) -> Outcome {
+    if let Err(error) = revalidate_output(&mut publication, "output check") {
+        return error.finish(publication, report);
+    }
+    failures.extend(reports::check_output(
+        &mut publication,
+        artifact,
+        &mut report,
+        failures.is_empty(),
+    ));
+    if failures.is_empty() {
+        report.outputs.push(output_metadata(&publication, artifact));
+    }
+    finish_delivery(publication, report, failures)
+}
+
+fn deliver_generated(
+    mut publication: Session,
+    artifact: &RustArtifact,
+    mut report: GenerationReport,
+    mut failures: Vec<OperationFailure>,
+    write_if_changed: bool,
+) -> Outcome {
+    if failures.is_empty() {
+        if let Err(error) = revalidate_output(&mut publication, "output publication") {
+            return error.finish(publication, report);
         }
-        // Write the bindings to a file if the `--output` argument is provided
-        if let Some(output) = output_target {
-            let delivered = if write_if_changed {
-                publication.publish_output_if_changed(&artifact).map(|_| ())
+        if let Err(error) =
+            publish_artifact(&mut publication, artifact, &mut report, write_if_changed)
+        {
+            if error.failure.code == OperationCode::OutputDurabilityFailed {
+                failures.push(error.failure);
             } else {
-                publication.publish_output(&artifact)
-            };
-            if let Err(failure) = delivered {
-                match failure.code {
-                    OperationCode::OutputDurabilityFailed => {
-                        report.push_error(
-                            "output_durability_failed",
-                            Some(output.display().to_string()),
-                            failure.message.clone(),
-                        );
-                        operation_failures.push(failure);
-                        failed = true;
-                    }
-                    OperationCode::ArtifactRevalidationFailed => {
-                        return finish_failure_report(
-                            publication,
-                            report,
-                            failure,
-                            "artifact_revalidation_failed",
-                            Some(output.display().to_string()),
-                        );
-                    }
-                    OperationCode::OutputCheckFailed => {
-                        return finish_failure_report(
-                            publication,
-                            report,
-                            failure,
-                            "output_check_failed",
-                            Some(output.display().to_string()),
-                        );
-                    }
-                    OperationCode::OutputPublicationUncertain => {
-                        return finish_failure_report(
-                            publication,
-                            report,
-                            failure,
-                            "output_publication_uncertain",
-                            Some(output.display().to_string()),
-                        );
-                    }
-                    _ => {
-                        return finish_failure_report(
-                            publication,
-                            report,
-                            failure,
-                            "output_write_failed",
-                            Some(output.display().to_string()),
-                        );
-                    }
-                }
+                return error.finish(publication, report);
             }
-            if publication.output_published() {
-                report.outputs.push(delivered_output());
-            }
-        } else {
-            if let Err(failure) = publication.write_stdout(&artifact, &mut io::stdout()) {
-                let diagnostic = if failure.code == OperationCode::ArtifactRevalidationFailed {
-                    "artifact_revalidation_failed"
-                } else {
-                    "output_publication_uncertain"
-                };
-                return finish_failure_report(publication, report, failure, diagnostic, None);
-            }
-            report.outputs.push(delivered_output());
+        }
+        if publication.output_path().is_none() || publication.output_published() {
+            report.outputs.push(output_metadata(&publication, artifact));
         }
         tracing::info!(
             operation_id = report.operation_id.as_deref().unwrap_or("unavailable"),
-            target_kind = if output_target.is_some() {
+            target_kind = if publication.output_path().is_some() {
                 "output_file"
             } else {
                 "stdout"
@@ -615,19 +549,82 @@ fn run_inner(
             "bindings delivered"
         );
     }
+    finish_delivery(publication, report, failures)
+}
 
-    debug_assert_eq!(
-        failed,
-        !operation_failures.is_empty(),
-        "failure flag must match recorded operation failures (count={})",
-        operation_failures.len()
-    );
-    let report_failure = if operation_failures.is_empty() {
+fn publish_artifact(
+    publication: &mut Session,
+    artifact: &RustArtifact,
+    report: &mut GenerationReport,
+    write_if_changed: bool,
+) -> Result<(), DeliveryFailure> {
+    if let Some(output) = publication.output_path() {
+        publish_file(publication, artifact, report, &output, write_if_changed)
+    } else {
+        publication
+            .write_stdout(artifact, &mut io::stdout())
+            .map_err(|failure| DeliveryFailure {
+                diagnostic: if failure.code == OperationCode::ArtifactRevalidationFailed {
+                    "artifact_revalidation_failed"
+                } else {
+                    "output_publication_uncertain"
+                },
+                failure,
+                path: None,
+            })
+    }
+}
+
+fn publish_file(
+    publication: &mut Session,
+    artifact: &RustArtifact,
+    report: &mut GenerationReport,
+    output: &Path,
+    write_if_changed: bool,
+) -> Result<(), DeliveryFailure> {
+    let result = if write_if_changed {
+        publication.publish_output_if_changed(artifact).map(|_| ())
+    } else {
+        publication.publish_output(artifact)
+    };
+    result.map_err(|failure| file_delivery_failure(failure, output, report))
+}
+
+fn file_delivery_failure(
+    failure: OperationFailure,
+    output: &Path,
+    report: &mut GenerationReport,
+) -> DeliveryFailure {
+    let durability_failed = failure.code == OperationCode::OutputDurabilityFailed;
+    let diagnostic = match failure.code {
+        OperationCode::ArtifactRevalidationFailed => "artifact_revalidation_failed",
+        OperationCode::OutputCheckFailed => "output_check_failed",
+        OperationCode::OutputPublicationUncertain => "output_publication_uncertain",
+        OperationCode::OutputDurabilityFailed => "output_durability_failed",
+        _ => "output_write_failed",
+    };
+    let mut path = Some(output.display().to_string());
+    if durability_failed {
+        report.push_error(diagnostic, path.take(), failure.message.clone());
+    }
+    DeliveryFailure {
+        failure,
+        diagnostic,
+        path,
+    }
+}
+
+fn finish_delivery(
+    mut publication: Session,
+    mut report: GenerationReport,
+    mut failures: Vec<OperationFailure>,
+) -> Outcome {
+    let report_failure = if failures.is_empty() {
         publication.publish_report(&report)
     } else {
         publication.publish_report_recovery(&report)
     };
-    if operation_failures.is_empty() {
+    if failures.is_empty() {
         if let Some(failure) = report_failure
             .filter(|failure| failure.code == OperationCode::ArtifactRevalidationFailed)
         {
@@ -636,12 +633,11 @@ fn run_inner(
                 None,
                 failure.message.clone(),
             );
-            operation_failures.push(failure);
+            failures.push(failure);
             publication.publish_report_recovery(&report);
         }
     }
-
-    publication.finish(operation_failures)
+    publication.finish(failures)
 }
 
 #[cfg(test)]

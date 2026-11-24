@@ -561,19 +561,32 @@ fn replay_warning_policy_precedes_rust_and_analysis_delivery() {
         vec!["--analysis", "analysis.json"],
         vec!["--precision-budget", "100"],
     ] {
-        for policy in ["--deny-warnings", "--warning-budget=0"] {
+        let mut combined = vec!["warning_policy", "warning_budget_exceeded"];
+        if mode.is_empty() {
+            combined.push("output_drift");
+        }
+        for (flags, expected_codes) in [
+            (vec!["--deny-warnings"], vec!["warning_policy"]),
+            (vec!["--warning-budget=0"], vec!["warning_budget_exceeded"]),
+            (
+                vec!["--check", "--deny-warnings", "--warning-budget=0"],
+                combined,
+            ),
+        ] {
             fs::write(directory.join("bindings.rs"), "retained Rust").unwrap();
             fs::write(directory.join("analysis.json"), "retained analysis").unwrap();
             let result = replay_command(&directory)
-                .args(["-o", "bindings.rs", policy])
+                .args(["-o", "bindings.rs"])
+                .args(flags)
                 .args(&mode)
                 .assert()
                 .code(if cfg!(unix) { 1 } else { 3 });
-            assert_eq!((result.get_output().stdout).len(), 0);
+            assert_eq!(result.get_output().stdout, b"");
             assert!(
                 String::from_utf8_lossy(&result.get_output().stderr)
                     .contains("ERROR[warning_policy_failed]")
             );
+
             assert_eq!(
                 fs::read_to_string(directory.join("bindings.rs")).unwrap(),
                 "retained Rust"
@@ -583,16 +596,21 @@ fn replay_warning_policy_precedes_rust_and_analysis_delivery() {
                 "retained analysis"
             );
             let report = replay_report(&directory);
+            let policy_codes = report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|diagnostic| diagnostic["code"].as_str())
+                .filter(|code| {
+                    matches!(
+                        *code,
+                        "warning_policy" | "warning_budget_exceeded" | "output_drift"
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(policy_codes, expected_codes);
             assert!(has_diagnostic(&report, "capture_manifest"));
             assert!(has_diagnostic(&report, "capture_representation_loss"));
-            assert!(has_diagnostic(
-                &report,
-                if policy == "--deny-warnings" {
-                    "warning_policy"
-                } else {
-                    "warning_budget_exceeded"
-                }
-            ));
             assert_eq!(report["outputs"], json!([]));
         }
     }

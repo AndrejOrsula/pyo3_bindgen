@@ -36,7 +36,6 @@ pub(super) fn read_external_ir_snapshot_with_policy<R: Read>(
         raw_bytes,
         sha256,
         byte_limit: limit,
-        compatibility_warnings: decoded.warning_summary.paths.clone(),
         warning_summary: decoded.warning_summary,
         capture_metadata: decoded.capture_metadata,
         stub_metadata: decoded.stub_metadata,

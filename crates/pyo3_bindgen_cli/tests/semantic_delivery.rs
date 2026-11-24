@@ -78,6 +78,18 @@ fn selected_rust_manifest_and_analysis_share_one_artifact_and_check_together() {
         .arg("--check")
         .assert()
         .code(1);
+    let drift_report: Value = serde_json::from_slice(
+        &fs::read(directory.join("report.json")).expect("semantic drift report should be readable"),
+    )
+    .expect("semantic drift report should contain valid JSON");
+    let drift_codes = drift_report["diagnostics"]
+        .as_array()
+        .expect("semantic drift report should contain diagnostics")
+        .iter()
+        .filter_map(|diagnostic| diagnostic["code"].as_str())
+        .filter(|code| code.ends_with("_drift"))
+        .collect::<Vec<_>>();
+    assert_eq!(drift_codes, ["semantic_manifest_drift"]);
     assert_eq!(
         fs::read(directory.join("bindings.rs"))
             .expect("generated Rust artifact should remain readable"),

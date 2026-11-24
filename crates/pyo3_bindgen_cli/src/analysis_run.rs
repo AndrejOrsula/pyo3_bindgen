@@ -1,12 +1,12 @@
 //! Opt-in command policy over the existing ordinary and paired facade sessions.
 
 use crate::args::AnalysisArgs;
-use crate::input::{self, ExternalIrSnapshot, IrInputSession};
+use crate::input::{self, ExternalIrProvenance, IrInputSession};
 use crate::{
     Args, CliOperationCode, CliOperationFailure, CliOutcome, OperationCode, OperationFailure,
     reports,
 };
-use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions};
+use pyo3_bindgen::analysis::{AnalysisOutput, AnalysisOutputOptions, PrecisionPolicy};
 use pyo3_bindgen::publication::{
     AnalysisOperationCode, AnalysisSession, IrArtifactOpenError, IrTarget, Request,
     SemanticOperationCode, SemanticSession, Session,
@@ -15,12 +15,12 @@ use pyo3_bindgen::selection::{
     ProducerAssessment, SelectionOptions, SelectionOutput, SelectionOutputOptions,
 };
 use pyo3_bindgen::{
-    ArtifactStatus, Codegen, DiagnosticSeverity, ExternalIrSourceContext, GeneratedArtifact,
-    GenerationOptions, GenerationReport, OutputMetadata,
+    ArtifactStatus, Codegen, DiagnosticSeverity, GeneratedArtifact, GenerationOptions,
+    GenerationReport, OutputMetadata,
 };
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::field::Empty;
 
 enum Publication {
@@ -231,6 +231,18 @@ enum Artifacts {
     Semantic(Box<SelectionOutput>),
 }
 
+struct PreparedRequest {
+    args: Args,
+    publication: Publication,
+    policy: Option<PrecisionPolicy>,
+    sidecar: bool,
+    semantic: bool,
+    max_analysis_bytes: Option<usize>,
+    write_if_changed: bool,
+}
+
+type ArtifactGeneration = Result<Artifacts, (CliOperationFailure, Box<GenerationReport>)>;
+
 impl Artifacts {
     fn generated(&self) -> &GeneratedArtifact {
         match self {
@@ -269,59 +281,9 @@ fn reject(
     outcome.with_primary(failure)
 }
 
-struct InputContext {
-    bytes: usize,
-    sha256: String,
-    byte_limit: usize,
-    warnings: input::BareWarningSummary,
-    capture_metadata: input::CaptureMetadata,
-    stub_metadata: input::StubMetadata,
-}
-
-impl InputContext {
-    fn producer_assessment(&self) -> Result<ProducerAssessment, String> {
-        let capture = self.capture_metadata.producer_assessment()?;
-        let stub = self.stub_metadata.producer_assessment()?;
-        match (capture.status(), stub.status()) {
-            ("recognized", "recognized") => {
-                let capture_hash = capture
-                    .schema_sha256()
-                    .expect("recognized capture assessment has a schema hash");
-                let stub_hash = stub
-                    .schema_sha256()
-                    .expect("recognized stub assessment has a schema hash");
-                debug_assert_eq!(
-                    capture_hash, stub_hash,
-                    "recognized capture and stub assessments must share one schema hash"
-                );
-                ProducerAssessment::recognized(
-                    capture.source_complete().unwrap_or(false)
-                        && stub.source_complete().unwrap_or(false),
-                    capture.representation_complete().unwrap_or(false)
-                        && stub.representation_complete().unwrap_or(false),
-                    capture_hash,
-                )
-                .map_err(|error| error.to_string())
-            }
-            ("recognized", _) => Ok(capture),
-            (_, "recognized") => Ok(stub),
-            _ if !matches!(self.capture_metadata, input::CaptureMetadata::Absent) => Ok(capture),
-            _ => Ok(stub),
-        }
-    }
-}
-
-fn add_input_context(report: &mut GenerationReport, input: Option<&InputContext>) {
+fn add_input_context(report: &mut GenerationReport, input: Option<&ExternalIrProvenance>) {
     if let Some(input) = input {
-        reports::attach_external_ir_provenance(
-            report,
-            input.bytes,
-            &input.sha256,
-            input.byte_limit,
-        );
-        reports::attach_external_ir_warning_summary(report, &input.warnings);
-        input.capture_metadata.attach(report);
-        input.stub_metadata.attach(report);
+        input.attach(report);
     }
 }
 
@@ -425,15 +387,77 @@ fn run_inner(
     options: GenerationOptions,
     selection: Option<SelectionOptions>,
 ) -> CliOutcome {
+    let (request, codegen) =
+        match prepare_request(args, write_if_changed, analysis, options, selection, strict) {
+            Ok(request) => request,
+            Err(outcome) => return outcome,
+        };
+    acquire_input(request, codegen, max_ir_bytes)
+}
+
+fn prepare_request(
+    args: Args,
+    write_if_changed: bool,
+    analysis: AnalysisArgs,
+    options: GenerationOptions,
+    selection: Option<SelectionOptions>,
+    strict: bool,
+) -> Result<(PreparedRequest, Codegen), CliOutcome> {
+    let request = build_request(&args, &analysis, write_if_changed)?;
+    let policy = match analysis.policy(options.literal_unions()) {
+        Ok(policy) => policy,
+        Err(failure) => {
+            return Err(reject(
+                request,
+                analysis.analysis,
+                analysis.semantic_manifest,
+                failure,
+            ));
+        }
+    };
+    let sidecar = analysis.analysis.is_some();
+    let semantic = analysis.semantic_manifest.is_some();
+    let max_analysis_bytes = analysis.max_analysis_bytes;
+    let publication = Publication::start(request, analysis.analysis, analysis.semantic_manifest)?;
+    let codegen = match build_codegen(&args, strict, options, selection) {
+        Ok(codegen) => codegen,
+        Err(failure) => {
+            return Err(publication.fail(
+                GenerationReport::empty(),
+                failure,
+                "invalid_arguments",
+                None,
+            ));
+        }
+    };
+    Ok((
+        PreparedRequest {
+            args,
+            publication,
+            policy,
+            sidecar,
+            semantic,
+            max_analysis_bytes,
+            write_if_changed,
+        },
+        codegen,
+    ))
+}
+
+fn build_request(
+    args: &Args,
+    analysis: &AnalysisArgs,
+    write_if_changed: bool,
+) -> Result<Request, CliOutcome> {
     let output = match args.output_target() {
         Ok(output) => output,
         Err(message) => {
-            return reject(
-                Request::new(args.ir, None, args.report, args.check),
-                analysis.analysis,
-                analysis.semantic_manifest,
+            return Err(reject(
+                Request::new(args.ir.clone(), None, args.report.clone(), args.check),
+                analysis.analysis.clone(),
+                analysis.semantic_manifest.clone(),
                 OperationFailure::new(OperationCode::InvalidArguments, message).into(),
-            );
+            ));
         }
     };
     let request = Request::new(
@@ -449,231 +473,250 @@ fn run_inner(
         } else {
             "--write-if-changed"
         };
-        return reject(
+        return Err(reject(
             request,
-            analysis.analysis,
-            analysis.semantic_manifest,
+            analysis.analysis.clone(),
+            analysis.semantic_manifest.clone(),
             OperationFailure::new(
                 OperationCode::InvalidArguments,
                 format!("{flag} requires --output or --output-dir"),
             )
             .into(),
-        );
+        ));
     }
-    let policy = match analysis.policy(options.literal_unions()) {
-        Ok(policy) => policy,
+    Ok(request)
+}
+
+fn build_codegen(
+    args: &Args,
+    strict: bool,
+    options: GenerationOptions,
+    selection: Option<SelectionOptions>,
+) -> Result<Codegen, CliOperationFailure> {
+    let mut config = args.config();
+    config.strict_completeness = strict;
+    let codegen = Codegen::new(config).with_generation_options(options);
+    match selection {
+        Some(selection) => codegen.with_selection(selection).map_err(|error| {
+            OperationFailure::new(OperationCode::InvalidArguments, error.to_string()).into()
+        }),
+        None => Ok(codegen),
+    }
+}
+
+fn acquire_input(request: PreparedRequest, codegen: Codegen, max_ir_bytes: usize) -> CliOutcome {
+    let target = request.publication.ir_target();
+    if let Some(target) = target {
+        acquire_external_input(request, codegen, target, max_ir_bytes)
+    } else {
+        acquire_live_input(request, codegen)
+    }
+}
+
+fn acquire_external_input(
+    request: PreparedRequest,
+    codegen: Codegen,
+    target: IrTarget,
+    max_ir_bytes: usize,
+) -> CliOutcome {
+    let snapshot = match input::read_external_schema_snapshot_with_policy(
+        &request.publication,
+        max_ir_bytes,
+        request.args.deny_warnings,
+    ) {
+        Ok(snapshot) => snapshot,
         Err(failure) => {
-            return reject(
-                request,
-                analysis.analysis,
-                analysis.semantic_manifest,
-                failure,
+            return request
+                .publication
+                .finish_failure(failure.operation.into(), *failure.report);
+        }
+    };
+    tracing::debug!(input_bytes = snapshot.raw_bytes.len(), input_byte_limit = snapshot.byte_limit,
+        input_sha256 = %snapshot.sha256, "bounded external IR source acquired");
+    let (provenance, registration) = snapshot.into_codegen(codegen);
+    let codegen = match registration {
+        Ok(codegen) => codegen,
+        Err(error) => {
+            let mut report = GenerationReport::empty();
+            add_input_context(&mut report, Some(&provenance));
+            return request.publication.fail(
+                report,
+                OperationFailure::new(
+                    OperationCode::GenerationFailed,
+                    format!(
+                        "Failed to build bindings from IR file {}:\n{}",
+                        target.requested_path().display(),
+                        error
+                    ),
+                )
+                .into(),
+                "ir_build_failed",
+                None,
             );
         }
     };
-    let sidecar = analysis.analysis.is_some();
-    let semantic = analysis.semantic_manifest.is_some();
-    let mut publication =
-        match Publication::start(request, analysis.analysis, analysis.semantic_manifest) {
-            Ok(publication) => publication,
-            Err(outcome) => return outcome,
-        };
-    let mut config = args.config();
-    config.strict_completeness = strict;
-    let mut codegen = Codegen::new(config).with_generation_options(options);
-    if let Some(selection) = selection {
-        codegen = match codegen.with_selection(selection) {
+    generate_artifacts(request, codegen, Some(provenance))
+}
+
+fn acquire_live_input(request: PreparedRequest, codegen: Codegen) -> CliOutcome {
+    let mut codegen = match codegen.with_analysis() {
+        Ok(codegen) => codegen,
+        Err(error) => {
+            return request.publication.fail(
+                GenerationReport::empty(),
+                OperationFailure::new(OperationCode::GenerationFailed, error.to_string()).into(),
+                "generation_failed",
+                None,
+            );
+        }
+    };
+    for module in &request.args.module_names {
+        codegen = match codegen.module_name(module) {
             Ok(codegen) => codegen,
             Err(error) => {
-                return publication.fail(
+                return request.publication.fail(
                     GenerationReport::empty(),
-                    OperationFailure::new(OperationCode::InvalidArguments, error.to_string())
-                        .into(),
-                    "invalid_arguments",
-                    None,
+                    OperationFailure::new(
+                        OperationCode::ModuleParseFailed,
+                        format!(
+                            "Failed to parse the content of '{module}' Python module:\n{error}"
+                        ),
+                    )
+                    .into(),
+                    "module_parse_failed",
+                    Some(module.clone()),
                 );
             }
         };
     }
-    let mut input = None;
-    if let Some(target) = publication.ir_target() {
-        let snapshot = match input::read_external_schema_snapshot_with_policy(
-            &publication,
-            max_ir_bytes,
-            args.deny_warnings,
-        ) {
-            Ok(snapshot) => snapshot,
-            Err(failure) => {
-                return publication.finish_failure(failure.operation.into(), *failure.report);
-            }
-        };
-        tracing::debug!(input_bytes = snapshot.raw_bytes.len(), input_byte_limit = snapshot.byte_limit,
-            input_sha256 = %snapshot.sha256, "bounded external IR source acquired");
-        let metadata = input::external_ir_metadata(
-            &snapshot.schema,
-            &snapshot.raw_bytes,
-            snapshot.accepted_envelope,
-        );
-        let context = ExternalIrSourceContext::bounded(
-            snapshot.sha256.clone(),
-            snapshot.raw_bytes.len(),
-            snapshot.byte_limit,
-            "cli:bounded_file_snapshot",
-        );
-        // Move the schema into generation; retain only transport/provenance facts afterward.
-        let ExternalIrSnapshot {
-            schema,
-            raw_bytes,
-            sha256,
-            byte_limit,
-            warning_summary,
-            capture_metadata,
-            stub_metadata,
-            ..
-        } = snapshot;
-        input = Some(InputContext {
-            bytes: raw_bytes.len(),
-            sha256,
-            byte_limit,
-            warnings: warning_summary,
-            capture_metadata,
-            stub_metadata,
-        });
-        codegen = match metadata
-            .and_then(|metadata| match metadata {
-                Some(metadata) => codegen.with_external_ir_metadata(metadata),
-                None => Ok(codegen),
-            })
-            .and_then(|codegen| {
-                context.and_then(|context| {
-                    codegen.modules_from_ir_with_source_context(schema, context)
-                })
-            }) {
-            Ok(codegen) => codegen,
-            Err(error) => {
-                let mut report = GenerationReport::empty();
-                add_input_context(&mut report, input.as_ref());
-                return publication.fail(
-                    report,
-                    OperationFailure::new(
-                        OperationCode::GenerationFailed,
-                        format!(
-                            "Failed to build bindings from IR file {}:\n{error}",
-                            target.requested_path().display()
-                        ),
-                    )
-                    .into(),
-                    "ir_build_failed",
-                    None,
-                );
-            }
-        };
-    } else {
-        codegen = match codegen.with_analysis() {
-            Ok(codegen) => codegen,
-            Err(error) => {
-                return publication.fail(
+    generate_artifacts(request, codegen, None)
+}
+
+fn generate_artifacts(
+    mut request: PreparedRequest,
+    codegen: Codegen,
+    provenance: Option<ExternalIrProvenance>,
+) -> CliOutcome {
+    let producer = if request.semantic {
+        match provenance
+            .as_ref()
+            .map(ExternalIrProvenance::producer_assessment)
+            .transpose()
+        {
+            Ok(producer) => producer,
+            Err(message) => {
+                return request.publication.fail(
                     GenerationReport::empty(),
-                    OperationFailure::new(OperationCode::GenerationFailed, error.to_string())
-                        .into(),
+                    OperationFailure::new(OperationCode::GenerationFailed, message).into(),
                     "generation_failed",
                     None,
                 );
             }
-        };
-        for module in &args.module_names {
-            codegen =
-                match codegen.module_name(module) {
-                    Ok(codegen) => codegen,
-                    Err(error) => return publication.fail(
-                        GenerationReport::empty(),
-                        OperationFailure::new(
-                            OperationCode::ModuleParseFailed,
-                            format!(
-                                "Failed to parse the content of '{module}' Python module:\n{error}"
-                            ),
-                        )
-                        .into(),
-                        "module_parse_failed",
-                        Some(module.clone()),
-                    ),
-                };
         }
-    }
-    let generated = if semantic {
-        let mut options = SelectionOutputOptions::default();
-        if sidecar {
-            let mut analysis_options = AnalysisOutputOptions::default();
-            if let Some(maximum) = analysis.max_analysis_bytes {
-                analysis_options = analysis_options.with_max_bytes(maximum);
-            }
-            options = options.with_analysis(analysis_options);
-        }
-        if let Some(policy) = policy {
-            options = options.with_precision(policy);
-        }
-        if let Some(input) = input.as_ref() {
-            match input.producer_assessment() {
-                Ok(producer) => options = options.with_producer(producer),
-                Err(message) => {
-                    return publication.fail(
-                        GenerationReport::empty(),
-                        OperationFailure::new(OperationCode::GenerationFailed, message).into(),
-                        "generation_failed",
-                        None,
-                    );
-                }
-            }
-        }
-        codegen
-            .generate_artifact_with_selection_output(options)
-            .map(|output| Artifacts::Semantic(Box::new(output)))
-            .map_err(|failure| {
-                (
-                    generation_failure(failure.code(), failure.report(), failure.to_string()),
-                    failure.report().clone(),
-                )
-            })
-    } else if sidecar {
-        let mut options = AnalysisOutputOptions::default();
-        if let Some(maximum) = analysis.max_analysis_bytes {
-            options = options.with_max_bytes(maximum);
-        }
-        if let Some(policy) = policy {
-            options = options.with_precision(policy);
-        }
-        codegen
-            .generate_artifact_with_analysis_output(options)
-            .map(|output| Artifacts::Analysis(Box::new(output)))
-            .map_err(|failure| {
-                (
-                    generation_failure(failure.code(), failure.report(), failure.to_string()),
-                    failure.report().clone(),
-                )
-            })
     } else {
-        codegen
-            .generate_artifact_with_precision(
-                policy.expect("analysis mode without a sidecar requires precision"),
-            )
-            .map(|output| Artifacts::Rust(Box::new(output.into_parts().0.into_parts().0)))
-            .map_err(|failure| {
-                (
-                    generation_failure(failure.code(), failure.report(), failure.to_string()),
-                    failure.report().clone(),
-                )
-            })
+        None
     };
+    let generated = generate_for_request(&mut request, codegen, producer);
     let artifacts = match generated {
         Ok(artifacts) => artifacts,
         Err((failure, mut report)) => {
             report.outputs.clear();
-            add_input_context(&mut report, input.as_ref());
+            add_input_context(&mut report, provenance.as_ref());
             let code = failure.code().as_str();
-            return publication.fail(report, failure, code, None);
+            return request.publication.fail(*report, failure, code, None);
         }
     };
+    publish_artifacts(request, provenance, artifacts)
+}
+
+fn generate_for_request(
+    request: &mut PreparedRequest,
+    codegen: Codegen,
+    producer: Option<ProducerAssessment>,
+) -> ArtifactGeneration {
+    let policy = request.policy.take();
+    if request.semantic {
+        generate_semantic(codegen, request, producer, policy)
+    } else if request.sidecar {
+        generate_analysis(codegen, request.max_analysis_bytes, policy)
+    } else {
+        generate_precision_only(
+            codegen,
+            policy.expect("precision-only request has a policy"),
+        )
+    }
+}
+
+fn generate_semantic(
+    codegen: Codegen,
+    request: &PreparedRequest,
+    producer: Option<ProducerAssessment>,
+    policy: Option<PrecisionPolicy>,
+) -> ArtifactGeneration {
+    let mut options = SelectionOutputOptions::default();
+    if request.sidecar {
+        options = options.with_analysis(analysis_output_options(request.max_analysis_bytes));
+    }
+    if let Some(policy) = policy {
+        options = options.with_precision(policy);
+    }
+    if let Some(producer) = producer {
+        options = options.with_producer(producer);
+    }
+    codegen
+        .generate_artifact_with_selection_output(options)
+        .map(|output| Artifacts::Semantic(Box::new(output)))
+        .map_err(|failure| generation_error(failure.code(), failure.report(), failure.to_string()))
+}
+
+fn generate_analysis(
+    codegen: Codegen,
+    max_analysis_bytes: Option<usize>,
+    policy: Option<PrecisionPolicy>,
+) -> ArtifactGeneration {
+    let mut options = analysis_output_options(max_analysis_bytes);
+    if let Some(policy) = policy {
+        options = options.with_precision(policy);
+    }
+    codegen
+        .generate_artifact_with_analysis_output(options)
+        .map(|output| Artifacts::Analysis(Box::new(output)))
+        .map_err(|failure| generation_error(failure.code(), failure.report(), failure.to_string()))
+}
+
+fn generate_precision_only(codegen: Codegen, policy: PrecisionPolicy) -> ArtifactGeneration {
+    codegen
+        .generate_artifact_with_precision(policy)
+        .map(|output| Artifacts::Rust(Box::new(output.into_parts().0.into_parts().0)))
+        .map_err(|failure| generation_error(failure.code(), failure.report(), failure.to_string()))
+}
+
+fn analysis_output_options(maximum: Option<usize>) -> AnalysisOutputOptions {
+    maximum.map_or_else(AnalysisOutputOptions::default, |maximum| {
+        AnalysisOutputOptions::default().with_max_bytes(maximum)
+    })
+}
+
+fn generation_error(
+    code: &str,
+    report: &GenerationReport,
+    message: String,
+) -> (CliOperationFailure, Box<GenerationReport>) {
+    (
+        generation_failure(code, report, message),
+        Box::new(report.clone()),
+    )
+}
+
+fn publish_artifacts(
+    request: PreparedRequest,
+    provenance: Option<ExternalIrProvenance>,
+    artifacts: Artifacts,
+) -> CliOutcome {
     let generated = artifacts.generated();
+    let check = request.args.check;
+    let write_if_changed = request.write_if_changed;
+    let mut publication = request.publication;
     publication.observe_report(&generated.report);
     tracing::info!(
         operation_id = generated
@@ -687,116 +730,148 @@ fn run_inner(
     );
     let mut report = generated.report.clone();
     report.outputs.clear();
-    add_input_context(&mut report, input.as_ref());
-    let mut warning_failed = false;
-    reports::apply_warning_policy(&args, &mut report, &mut warning_failed);
-    if warning_failed {
-        let message = report
-            .diagnostics
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item.code.as_str(),
-                    "warning_policy" | "warning_budget_exceeded"
-                )
-            })
-            .map(|item| item.message.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return publication.finish_failure(
-            OperationFailure::new(OperationCode::WarningPolicyFailed, message).into(),
-            report,
-        );
+    add_input_context(&mut report, provenance.as_ref());
+    if let Some(failure) = reports::apply_warning_policy(&request.args, &mut report) {
+        return publication.finish_failure(failure.into(), report);
     }
-    let output = publication.output_path();
-    let delivered = || {
-        OutputMetadata::from_path_bytes(
-            if output.is_some() { "file" } else { "stdout" },
-            output.as_deref(),
-            generated.artifact.bytes(),
-        )
-    };
-    if args.check {
-        match publication.check(&artifacts) {
-            Ok((rust, sidecar, semantic)) => {
-                if rust == ArtifactStatus::Drifted {
-                    report.push_error(
-                        "output_drift",
-                        output.as_ref().map(|path| path.display().to_string()),
-                        "generated Rust output drift detected",
-                    );
-                }
-                if sidecar == Some(ArtifactStatus::Drifted) {
-                    report.push_error(
-                        "analysis_drift",
-                        publication
-                            .analysis_path()
-                            .map(|path| path.display().to_string()),
-                        "generated analysis output drift detected",
-                    );
-                }
-                if semantic == Some(ArtifactStatus::Drifted) {
-                    report.push_error(
-                        "semantic_manifest_drift",
-                        publication
-                            .semantic_path()
-                            .map(|path| path.display().to_string()),
-                        "generated semantic manifest drift detected",
-                    );
-                }
-                let code = if rust == ArtifactStatus::Drifted {
-                    Some(OperationCode::OutputCheckFailed.into())
-                } else if semantic == Some(ArtifactStatus::Drifted) {
-                    Some(CliOperationCode::SemanticPublication(
-                        SemanticOperationCode::CheckFailed,
-                    ))
-                } else if sidecar == Some(ArtifactStatus::Drifted) {
-                    Some(CliOperationCode::Publication(
-                        AnalysisOperationCode::CheckFailed,
-                    ))
-                } else {
-                    None
-                };
-                if let Some(code) = code {
-                    return publication.finish_failure(
-                        CliOperationFailure::new(
-                            code,
-                            "generated artifacts differ from existing files",
-                        ),
-                        report,
-                    );
-                }
-                report.outputs.push(delivered());
-            }
-            Err(failure) => {
-                let code = failure.code().as_str();
-                return publication.fail(report, failure, code, None);
-            }
-        }
+    if check {
+        check_outputs(publication, &artifacts, report)
     } else {
-        let result = publication.deliver(&artifacts, write_if_changed);
-        if publication.output_published() {
-            report.outputs.push(delivered());
-        }
-        if let Err(failure) = result {
+        deliver_outputs(publication, write_if_changed, &artifacts, report)
+    }
+}
+
+fn check_outputs(
+    mut publication: Publication,
+    artifacts: &Artifacts,
+    mut report: GenerationReport,
+) -> CliOutcome {
+    let output = publication.output_path();
+    let statuses = match publication.check(artifacts) {
+        Ok(statuses) => statuses,
+        Err(failure) => {
             let code = failure.code().as_str();
             return publication.fail(report, failure, code, None);
         }
-        tracing::info!(
-            operation_id = report.operation_id.as_deref().unwrap_or("unavailable"),
-            target_kind = if output.is_some() {
-                "output_file"
-            } else {
-                "stdout"
-            },
-            bytes = generated.artifact.len(),
-            "bindings delivered"
+    };
+    record_drift(&publication, statuses, output.as_deref(), &mut report);
+    if let Some(code) = drift_failure_code(statuses) {
+        return publication.finish_failure(
+            CliOperationFailure::new(code, "generated artifacts differ from existing files"),
+            report,
         );
     }
+    report
+        .outputs
+        .push(output_metadata(output.as_deref(), artifacts));
+    finish_report(publication, report)
+}
+
+fn deliver_outputs(
+    mut publication: Publication,
+    write_if_changed: bool,
+    artifacts: &Artifacts,
+    mut report: GenerationReport,
+) -> CliOutcome {
+    let output = publication.output_path();
+    let result = publication.deliver(artifacts, write_if_changed);
+    if publication.output_published() {
+        report
+            .outputs
+            .push(output_metadata(output.as_deref(), artifacts));
+    }
+    if let Err(failure) = result {
+        let code = failure.code().as_str();
+        return publication.fail(report, failure, code, None);
+    }
+    let generated = artifacts.generated();
+    tracing::info!(
+        operation_id = report.operation_id.as_deref().unwrap_or("unavailable"),
+        target_kind = if output.is_some() {
+            "output_file"
+        } else {
+            "stdout"
+        },
+        bytes = generated.artifact.len(),
+        "bindings delivered"
+    );
+    finish_report(publication, report)
+}
+
+fn finish_report(mut publication: Publication, report: GenerationReport) -> CliOutcome {
     if let Some(failure) = publication.publish_report(&report) {
         if failure.code().legacy_code() == OperationCode::ArtifactRevalidationFailed {
             return publication.fail(report, failure, "artifact_revalidation_failed", None);
         }
     }
     publication.finish()
+}
+
+fn output_metadata(output: Option<&Path>, artifacts: &Artifacts) -> OutputMetadata {
+    let generated = artifacts.generated();
+    OutputMetadata::from_path_bytes(
+        if output.is_some() { "file" } else { "stdout" },
+        output,
+        generated.artifact.bytes(),
+    )
+}
+
+fn record_drift(
+    publication: &Publication,
+    statuses: (
+        ArtifactStatus,
+        Option<ArtifactStatus>,
+        Option<ArtifactStatus>,
+    ),
+    output: Option<&Path>,
+    report: &mut GenerationReport,
+) {
+    let (rust, sidecar, semantic) = statuses;
+    if rust == ArtifactStatus::Drifted {
+        report.push_error(
+            "output_drift",
+            output.map(|path| path.display().to_string()),
+            "generated Rust output drift detected",
+        );
+    }
+    if sidecar == Some(ArtifactStatus::Drifted) {
+        report.push_error(
+            "analysis_drift",
+            publication
+                .analysis_path()
+                .map(|path| path.display().to_string()),
+            "generated analysis output drift detected",
+        );
+    }
+    if semantic == Some(ArtifactStatus::Drifted) {
+        report.push_error(
+            "semantic_manifest_drift",
+            publication
+                .semantic_path()
+                .map(|path| path.display().to_string()),
+            "generated semantic manifest drift detected",
+        );
+    }
+}
+
+fn drift_failure_code(
+    (rust, sidecar, semantic): (
+        ArtifactStatus,
+        Option<ArtifactStatus>,
+        Option<ArtifactStatus>,
+    ),
+) -> Option<CliOperationCode> {
+    if rust == ArtifactStatus::Drifted {
+        Some(OperationCode::OutputCheckFailed.into())
+    } else if semantic == Some(ArtifactStatus::Drifted) {
+        Some(CliOperationCode::SemanticPublication(
+            SemanticOperationCode::CheckFailed,
+        ))
+    } else if sidecar == Some(ArtifactStatus::Drifted) {
+        Some(CliOperationCode::Publication(
+            AnalysisOperationCode::CheckFailed,
+        ))
+    } else {
+        None
+    }
 }
