@@ -31,20 +31,10 @@ impl SourceInventory {
         for module in &schema.modules {
             capture.module_metered(module, meter)?;
         }
-        meter.charge(nested_owners.len())?;
-        for (class_path, owner_path) in nested_owners {
-            meter.visit()?;
-            let class_path = Path::from_py(class_path);
-            let owner_path = Path::from_py(owner_path);
-            if let Some(class) = capture.declarations.get_mut(&class_path) {
-                class.owner = Some(owner_path.clone());
-                class.scope = owner_path.clone();
-                class.remove_edges(EdgeKind::Owner);
-                class.add_edge(EdgeKind::Owner, owner_path.clone());
-                capture.scope_member_metered(&owner_path, &class_path, meter)?;
-            }
+        let nested = capture.attach_nested_owners(nested_owners, meter)?;
+        if !nested.is_empty() {
+            capture.inherited_nested_aliases(schema, &nested, c3_linearizations, meter)?;
         }
-        capture.inherited_nested_aliases(schema, c3_linearizations, meter)?;
         let inventory = capture.finish_metered(meter)?;
         meter.exit()?;
         Ok(inventory)
@@ -57,93 +47,126 @@ pub(in crate::selection) struct Capture {
     pub(super) aliases: Vec<AliasSpec>,
 }
 
-fn collect_classes<'a>(module: &'a ModuleIr, classes: &mut BTreeMap<String, &'a ClassIr>) {
+fn collect_classes<'a>(module: &'a ModuleIr, classes: &mut BTreeMap<&'a str, &'a ClassIr>) {
     for class in &module.classes {
-        classes.insert(class.name.clone(), class);
+        classes.insert(class.name.as_str(), class);
     }
     for submodule in &module.submodules {
         collect_classes(submodule, classes);
     }
 }
 
+fn resolve_ancestors<'a>(
+    class: &ClassIr,
+    classes: &BTreeMap<&str, &ClassIr>,
+    c3_linearizations: Option<&'a BTreeMap<String, Vec<String>>>,
+    meter: &mut SelectionMeter<'_>,
+) -> Result<Cow<'a, [String]>, SelectionResourceError> {
+    if let Some(linearizations) = c3_linearizations {
+        return Ok(Cow::Borrowed(
+            linearizations
+                .get(class.name.as_str())
+                .and_then(|mro| mro.get(1..))
+                .unwrap_or_default(),
+        ));
+    }
+
+    let mut seen_bases = BTreeSet::new();
+    let mut pending = class.base_classes.iter().rev().cloned().collect::<Vec<_>>();
+    let mut ancestors = Vec::new();
+    while let Some(base) = pending.pop() {
+        meter.visit()?;
+        if !seen_bases.insert(base.clone()) {
+            continue;
+        }
+        if let Some(base_class) = classes.get(base.as_str()) {
+            for ancestor in base_class.base_classes.iter().rev() {
+                pending.push(ancestor.clone());
+            }
+        }
+        ancestors.push(base);
+    }
+    Ok(Cow::Owned(ancestors))
+}
+
+fn plan_nested_aliases<'children, 'class>(
+    class_path: &'class str,
+    ancestors: &[String],
+    nested: &BTreeMap<&'children str, Vec<&'children str>>,
+    classes: &BTreeMap<&str, &ClassIr>,
+    plans: &mut Vec<(&'children str, String, &'class str)>,
+    meter: &mut SelectionMeter<'_>,
+) -> Result<(), SelectionResourceError> {
+    let mut planned_aliases = BTreeSet::new();
+    for base in ancestors {
+        meter.visit()?;
+        let Some(children) = nested.get(base.as_str()) else {
+            continue;
+        };
+        for child in children {
+            meter.visit()?;
+            let leaf = child.rsplit('.').next().ok_or_else(|| meter.overflow())?;
+            let alias = format!("{class_path}.{leaf}");
+            if classes.contains_key(alias.as_str()) || !planned_aliases.insert(alias.clone()) {
+                continue;
+            }
+            plans.push((*child, alias, class_path));
+        }
+    }
+    Ok(())
+}
+
 impl Capture {
+    fn attach_nested_owners<'a>(
+        &mut self,
+        nested_owners: &'a BTreeMap<String, String>,
+        meter: &mut SelectionMeter<'_>,
+    ) -> Result<BTreeMap<&'a str, Vec<&'a str>>, SelectionResourceError> {
+        meter.charge(nested_owners.len())?;
+        let mut nested = BTreeMap::<&str, Vec<&str>>::new();
+        for (class_path, owner_path) in nested_owners {
+            meter.visit()?;
+            nested
+                .entry(owner_path.as_str())
+                .or_default()
+                .push(class_path.as_str());
+            let class_path = Path::from_py(class_path);
+            let owner_path = Path::from_py(owner_path);
+            if let Some(class) = self.declarations.get_mut(&class_path) {
+                class.owner = Some(owner_path.clone());
+                class.scope = owner_path.clone();
+                class.remove_edges(EdgeKind::Owner);
+                class.add_edge(EdgeKind::Owner, owner_path.clone());
+                self.scope_member_metered(&owner_path, &class_path, meter)?;
+            }
+        }
+        Ok(nested)
+    }
+
     fn inherited_nested_aliases(
         &mut self,
         schema: &SchemaIr,
+        nested: &BTreeMap<&str, Vec<&str>>,
         c3_linearizations: Option<&BTreeMap<String, Vec<String>>>,
         meter: &mut SelectionMeter<'_>,
     ) -> Result<(), SelectionResourceError> {
-        let mut classes = BTreeMap::<String, &ClassIr>::new();
+        let mut classes = BTreeMap::<&str, &ClassIr>::new();
         for module in &schema.modules {
             collect_classes(module, &mut classes);
         }
-        let nested_class_paths = classes.keys().filter_map(|path| {
-            let (owner, _) = path.rsplit_once('.')?;
-            classes
-                .contains_key(owner)
-                .then_some((owner.to_owned(), path.clone()))
-        });
-        let mut nested = BTreeMap::<String, Vec<String>>::new();
-        for (owner, child) in nested_class_paths {
-            nested.entry(owner).or_default().push(child);
-        }
-        for children in nested.values_mut() {
-            children.sort();
-        }
-        if nested.is_empty() {
-            return Ok(());
-        }
-        let mut plans = Vec::<(String, String, String)>::new();
-        let mut planned_aliases = BTreeSet::new();
+        let mut plans = Vec::new();
         for (class_path, class) in &classes {
-            let ancestors: Cow<'_, [String]> = if let Some(linearizations) = c3_linearizations {
-                let mro = linearizations
-                    .get(class_path)
-                    .and_then(|mro| mro.get(1..))
-                    .unwrap_or_default();
-                Cow::Borrowed(mro)
-            } else {
-                let mut seen_bases = BTreeSet::new();
-                let mut pending = class.base_classes.iter().rev().cloned().collect::<Vec<_>>();
-                let mut ancestors = Vec::new();
-                while let Some(base) = pending.pop() {
-                    meter.visit()?;
-                    if !seen_bases.insert(base.clone()) {
-                        continue;
-                    }
-                    if let Some(base_class) = classes.get(&base) {
-                        for ancestor in base_class.base_classes.iter().rev() {
-                            pending.push(ancestor.clone());
-                        }
-                    }
-                    ancestors.push(base);
-                }
-                Cow::Owned(ancestors)
-            };
-            for base in ancestors.iter() {
-                meter.visit()?;
-                let Some(children) = nested.get(base) else {
-                    continue;
-                };
-                for child in children {
-                    meter.visit()?;
-                    let leaf = child.rsplit('.').next().ok_or_else(|| meter.overflow())?;
-                    let alias = format!("{class_path}.{leaf}");
-                    if classes.contains_key(&alias) || !planned_aliases.insert(alias.clone()) {
-                        continue;
-                    }
-                    plans.push((child.clone(), alias, class_path.clone()));
-                }
-            }
+            let ancestors = resolve_ancestors(class, &classes, c3_linearizations, meter)?;
+            plan_nested_aliases(class_path, &ancestors, nested, &classes, &mut plans, meter)?;
         }
         meter.charge(plans.len())?;
         for (origin, target, owner) in plans {
             meter.visit()?;
             self.aliases.push(AliasSpec {
-                origin: Path::from_py(&origin),
+                origin: Path::from_py(origin),
                 target: Path::from_py(&target),
-                owner: Path::from_py(&owner),
-                canonical_origin: Some(Path::from_py(&origin)),
+                owner: Path::from_py(owner),
+                canonical_origin: Some(Path::from_py(origin)),
             });
         }
         Ok(())

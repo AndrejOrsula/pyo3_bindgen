@@ -14,7 +14,7 @@ use super::deliver::{
 use super::identity::{self, ArtifactPath, ArtifactPathKind, ArtifactPaths};
 use super::lock_set::ArtifactLockSet;
 use super::outcome::{DeliveryKind, DeliveryState, OperationCode, OperationFailure};
-use super::writers::{synchronize_unchanged_output_artifact, write_output_artifact};
+use super::writers::{ArtifactTarget, synchronize_unchanged_output_artifact};
 use crate::artifact;
 use crate::artifact::{ArtifactStatus, ArtifactUpdate, RustArtifact, TextArtifact};
 use crate::report::GenerationReport;
@@ -230,7 +230,7 @@ impl PublicationSession {
                 )),
             };
         }
-        let write_result = write_output_artifact(artifact, output.resolved());
+        let write_result = ArtifactTarget::Output.write(artifact, output.resolved());
         let attempt = output_attempt(
             self.policy,
             output.resolved(),

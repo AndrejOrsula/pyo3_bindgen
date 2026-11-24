@@ -3,7 +3,7 @@
 use super::identity::ArtifactPaths;
 use super::outcome::{DeliveryDurability, OperationCode, OperationFailure};
 use super::session::{PublicationPlan, PublicationPolicy, PublicationSession};
-use super::writers;
+use super::writers::ArtifactTarget;
 use crate::artifact::{ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, TextArtifact};
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -288,7 +288,7 @@ impl PublicationSession {
         let attempt = semantic_attempt(
             path.resolved(),
             artifact,
-            writers::write_semantic_artifact(artifact, path.resolved()),
+            ArtifactTarget::SemanticManifest.write(artifact, path.resolved()),
         );
         if let SemanticDeliveryState::Published(receipt) = &attempt.delivery {
             tracing::info!(

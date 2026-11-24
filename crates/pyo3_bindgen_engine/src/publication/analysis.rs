@@ -3,7 +3,7 @@
 use super::identity::ArtifactPaths;
 use super::outcome::{DeliveryDurability, OperationCode, OperationFailure};
 use super::session::{PublicationPlan, PublicationPolicy, PublicationSession};
-use super::writers::write_analysis_artifact;
+use super::writers::ArtifactTarget;
 use crate::artifact::{ArtifactDurability, ArtifactStatus, ArtifactWriteFailure, TextArtifact};
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -274,7 +274,7 @@ impl PublicationSession {
         let attempt = analysis_attempt(
             path.resolved(),
             artifact,
-            write_analysis_artifact(artifact, path.resolved()),
+            ArtifactTarget::Analysis.write(artifact, path.resolved()),
         );
         if let AnalysisDeliveryState::Published(receipt) = &attempt.delivery {
             tracing::info!(

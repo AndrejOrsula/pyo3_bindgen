@@ -6,7 +6,7 @@ use super::outcome::{
     OperationFailure,
 };
 use super::session::{PublicationAttempt, PublicationPolicy, ReportWriteAttempt};
-use super::writers::write_report_artifact;
+use super::writers::ArtifactTarget;
 use crate::artifact;
 use crate::artifact::{
     ArtifactDurability, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt, TextArtifact,
@@ -294,7 +294,7 @@ pub(super) fn publish_report_inner(
         "writing generation report"
     );
     let artifact = TextArtifact::new(report_json);
-    let write_result = write_report_artifact(&artifact, path.resolved());
+    let write_result = ArtifactTarget::Report.write(&artifact, path.resolved());
     let identity = |durability| {
         delivery_receipt(
             DeliveryKind::Report,

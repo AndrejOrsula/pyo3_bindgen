@@ -9,7 +9,8 @@ use crate::schema::{
     ParameterKindIr, SchemaIr,
 };
 use crate::syntax::{IrSchemaAnnotations, Module, Path};
-use crate::{Config, GenerationBudget, PyBindgenError, schema_validation};
+use crate::{Config, GenerationBudget, GenerationOptions, PyBindgenError, schema_validation};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -146,6 +147,56 @@ fn validated_inventory_exact_budget_passes_and_one_less_is_typed() {
     let mut below = SelectionMeter::new(&tracker, ResourcePhase::Validation);
     let error = run_inventory(&schema, &cfg, &mut below).unwrap_err();
     assert_native_limit(error, ResourcePhase::Validation);
+}
+
+#[test]
+fn c3_self_alias_shadowing_does_not_consume_inventory_budget() {
+    const REQUIRED_NODES: usize = 49;
+
+    let cfg = Config::default();
+    let schema: SchemaIr = serde_json::from_value(json!({
+        "modules": [{
+            "name": "budget",
+            "is_package": false,
+            "classes": [
+                { "name": "budget.Base" },
+                { "name": "budget.Base.Child" },
+                { "name": "budget.Mixin" },
+                {
+                    "name": "budget.Derived",
+                    "base_classes": ["budget.Base", "budget.Mixin"]
+                }
+            ]
+        }]
+    }))
+    .expect("valid nested C3 budget fixture");
+    let validation_budget = BudgetTracker::new(budget(100_000));
+    let validated =
+        schema_validation::validate_schema_with_enum_values_and_budget_and_nested_selection(
+            &schema,
+            &cfg,
+            &GenerationOptions::new().with_nested_classes(true),
+            &BTreeMap::new(),
+            &validation_budget,
+            true,
+        )
+        .expect("nested C3 budget fixture validates");
+    assert!(validated.c3_linearizations().is_some());
+    assert_eq!(validated.nested_owners().len(), 1);
+
+    // The 49-node boundary is pinned from the pre-refactor inventory walk.
+    let tracker = BudgetTracker::new(budget(REQUIRED_NODES));
+    let mut exact = SelectionMeter::new(&tracker, ResourcePhase::Validation);
+    SourceInventory::from_validated_metered(&validated, &mut exact)
+        .expect("nested C3 inventory fits the original exact node boundary");
+    assert_eq!(exact.nodes(), REQUIRED_NODES);
+
+    let tracker = BudgetTracker::new(budget(REQUIRED_NODES - 1));
+    let mut below = SelectionMeter::new(&tracker, ResourcePhase::Validation);
+    assert_native_limit(
+        SourceInventory::from_validated_metered(&validated, &mut below).unwrap_err(),
+        ResourcePhase::Validation,
+    );
 }
 
 #[test]

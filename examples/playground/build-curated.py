@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,6 @@ EXAMPLES = (
             "The bindings call the embedded Python implementation and do not make it faster.",
             "Regeneration imports trusted Python source with the native generator.",
         ],
-        "call": "greeting",
         "expected_output": "greeting: Hello, Ada!",
     },
     {
@@ -48,7 +48,6 @@ EXAMPLES = (
             "Generated wrappers still invoke Python methods at runtime.",
             "Regeneration imports trusted Python source with the native generator.",
         ],
-        "call": "shapes",
         "expected_output": "shapes: Circle with area 12.57",
     },
     {
@@ -61,7 +60,6 @@ EXAMPLES = (
             "Python enum objects remain part of the runtime call path.",
             "Regeneration requires Python 3.14.2 and trusted fixture source.",
         ],
-        "call": "palette",
         "expected_output": "palette: yellow",
     },
 )
@@ -248,9 +246,9 @@ pyo3 = {{ version = "={PYO3_VERSION}", features = ["auto-initialize"] }}
 '''
 
 
-def starter_readme(example: dict[str, object], options: list[str], generator: dict[str, object]) -> str:
+def starter_readme(example: dict[str, object], generator: dict[str, object]) -> str:
     ident = str(example["id"])
-    opts = " ".join(options)
+    opts = " ".join(example["options"])
     limitations = "\n".join(f"- {item}" for item in example["limitations"])
     return f'''# {example.get('starter_title', example['title'])}
 
@@ -278,15 +276,39 @@ Limitations:
 '''
 
 
-def write_zip(path: Path, files: dict[str, bytes]) -> None:
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+def starter_zip(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
         for name in sorted(files):
             info = zipfile.ZipInfo(name, date_time=ZIP_TIME)
             info.create_system = 3
             info.external_attr = (stat.S_IFREG | 0o644) << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.flag_bits = 0
             archive.writestr(info, files[name], compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    return buffer.getvalue()
+
+
+def verify_starter(
+    archive: bytes,
+    crate: Path,
+    python_selection: Path,
+    cargo_target: Path,
+    expected_output: str,
+) -> None:
+    with zipfile.ZipFile(io.BytesIO(archive)) as starter:
+        starter.extractall(crate)
+    cargo_environment = os.environ.copy()
+    cargo_environment["PYO3_PYTHON"] = str(python_selection)
+    cargo_environment["CARGO_TARGET_DIR"] = str(cargo_target)
+    checked = run(
+        ["cargo", "run", "--locked", "--quiet", "--manifest-path", str(crate / "Cargo.toml")],
+        env=cargo_environment,
+        timeout=1800,
+    )
+    actual_output = checked.stdout.rstrip("\n")
+    if actual_output != expected_output:
+        raise BuildError(
+            f"{crate.name} consumer printed {actual_output!r}; expected {expected_output!r}"
+        )
 
 
 def check_output_directory(output: Path) -> None:
@@ -342,45 +364,31 @@ def generate(cli: Path, python: Path, python_selection: Path, output: Path, veri
                 str(cli),
                 "--module-name",
                 ident,
-                "--no-traverse-submodules",
+                *example["options"],
+                "--output",
+                str(generated),
             ]
-            if ident == "greeting":
-                command.append("--call-builders")
-            command.extend(["--output", str(generated)])
             run(command, env=environment)
             bindings = generated.read_text(encoding="utf-8")
             main = rust_main(example)
             files = {
                 "Cargo.lock": LOCK_TEMPLATE.read_bytes(),
                 "Cargo.toml": cargo_toml().encode(),
-                "README.md": starter_readme(example, list(example["options"]), provenance).encode(),
+                "README.md": starter_readme(example, provenance).encode(),
                 f"{ident}.py": source.encode(),
                 "src/bindings.rs": bindings.encode(),
                 "src/main.rs": main.encode(),
             }
-            archive_path = scratch / f"{ident}.zip"
-            write_zip(archive_path, files)
-            generated_archives[f"{ident}.zip"] = archive_path.read_bytes()
+            archive = starter_zip(files)
+            generated_archives[f"{ident}.zip"] = archive
             if verify:
-                crate = scratch / ident
-                (crate / "src").mkdir(parents=True)
-                for name, content in files.items():
-                    target = crate / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(content)
-                cargo_environment = os.environ.copy()
-                cargo_environment["PYO3_PYTHON"] = str(python_selection)
-                cargo_environment["CARGO_TARGET_DIR"] = str(cargo_target)
-                checked = run(
-                    ["cargo", "run", "--locked", "--quiet", "--manifest-path", str(crate / "Cargo.toml")],
-                    env=cargo_environment,
-                    timeout=1800,
+                verify_starter(
+                    archive,
+                    scratch / ident,
+                    python_selection,
+                    cargo_target,
+                    example["expected_output"],
                 )
-                actual_output = checked.stdout.rstrip("\n")
-                if actual_output != example["expected_output"]:
-                    raise BuildError(
-                        f"{ident} consumer printed {actual_output!r}; expected {example['expected_output']!r}"
-                    )
             items.append(
                 {
                     "id": ident,
