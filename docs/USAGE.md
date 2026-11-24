@@ -166,11 +166,40 @@ When version 0.6.0 is available on crates.io, install it with
 `cargo install --locked --version '=0.6.0' pyo3_bindgen_cli`. Add
 `--features numpy,num-complex` to enable those type mappings.
 
-Generate only `math.sqrt` in `bindings.rs`. Omit `-o` to print the Rust source.
+In a Rust binary crate, generate `math.sqrt` into `src/bindings.rs`. To start
+from an empty directory, run `cargo new --bin sqrt-consumer` and
+`cd sqrt-consumer` first. Omit `-o` to print the Rust source.
 
 ```sh
-pyo3_bindgen -m math --root math.sqrt -o bindings.rs
+pyo3_bindgen -m math --root math.sqrt -o src/bindings.rs
 ```
+
+Add PyO3 to the crate’s `Cargo.toml`. Generated bindings use it directly, and
+`auto-initialize` starts Python for this executable.
+
+```toml
+[dependencies]
+pyo3 = { version = "=0.30.1", features = ["auto-initialize"] }
+```
+
+Include the generated file from `src/main.rs`. The live `sqrt` binding returns a
+Python value. PyO3’s `extract` converts it to a Rust `f64`.
+
+```rs
+use pyo3::{Python, types::PyAnyMethods};
+
+include!("bindings.rs");
+
+fn main() -> pyo3::PyResult<()> {
+    Python::attach(|py| {
+        let result = math::sqrt(py, 81.0)?.extract::<f64>()?;
+        println!("{result}");
+        Ok(())
+    })
+}
+```
+
+Run `cargo run` from the crate directory. It prints `9`.
 
 Live recursive discovery is best-effort. Use `--strict-completeness` to reject incomplete optional discovery. `--write-if-changed` keeps byte-identical output files; it works with live or IR generation and conflicts with `--check`.
 

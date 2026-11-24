@@ -758,7 +758,7 @@ fn duplicated_pyo3_pins_track_the_workspace_version() {
         ),
         ("examples/playground/Cargo.toml", 1),
         ("examples/playground/compiler/Cargo.toml", 1),
-        ("docs/USAGE.md", 3),
+        ("docs/USAGE.md", 4),
     ] {
         let source = fs::read_to_string(root.join(path))
             .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));

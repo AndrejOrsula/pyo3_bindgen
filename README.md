@@ -6,20 +6,23 @@ Python still runs the original code.
 ## Quick start
 
 From a source checkout with Rust 1.85 or newer and a shared CPython installation,
-run this command to generate a binding for the standard library’s `math.sqrt`.
-
-```sh
-cargo run --locked -p pyo3_bindgen_cli -- -m math --root math.sqrt -o bindings.rs
-```
-
-Open `bindings.rs` and look for `pub fn sqrt`. To try a working Rust consumer
-from the same checkout, run the bundled example. It reads `math.pi` from Python.
+run the bundled Rust example.
 
 ```sh
 cargo run --locked -p pyo3_bindgen_examples --example math
 ```
 
-It prints `Python Pi: 3.141592653589793`.
+It prints `Python Pi: 3.141592653589793`. The example imports `math` at compile
+time through the experimental macro.
+
+To write a Rust binding for `math.sqrt` to a file, run the CLI.
+
+```sh
+cargo run --locked -p pyo3_bindgen_cli -- -m math --root math.sqrt -o bindings.rs
+```
+
+To call the generated binding from your own crate, follow the
+[CLI recipe](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/USAGE.md#option-3-cli-tool).
 
 Set `PYO3_PYTHON` before building to choose an interpreter.
 Live generation imports Python code with your process’s
