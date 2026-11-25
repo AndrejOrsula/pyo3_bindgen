@@ -121,11 +121,24 @@ function zipEntries(bytes) {
 }
 
 // `theme` is a scheme the visitor chose earlier, saved as the demo kit saves it.
-async function openPage({ viewport = { width: 1280, height: 850 }, colorScheme = 'light', initialPath = CURATED_ROUTE, theme = null } = {}) {
+async function openPage({
+  viewport = { width: 1280, height: 850 },
+  colorScheme = 'light',
+  initialPath = CURATED_ROUTE,
+  theme = null,
+  manifestBody,
+} = {}) {
   const context = await newPageContext(browser, { viewport, colorScheme, acceptDownloads: true });
   if (theme) await context.addInitScript(saveThemeOnce, theme);
   const page = await context.newPage();
   const problems = recordProblems(page);
+  if (manifestBody !== undefined) {
+    await page.route('**/curated/examples.json', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: manifestBody,
+    }));
+  }
   await page.goto(`${origin}${initialPath}`);
   return { context, page, problems };
 }
@@ -268,10 +281,14 @@ describe('curated examples page', () => {
       await page.waitForFunction(() => location.hash === '#example=shapes');
       assert.equal(await page.evaluate(() => window.demoTheme()), expected, 'the example fragment keeps the open scheme');
       // The example link carries no scheme, so opening it again follows the saved choice.
-      await page.reload();
-      await page.waitForSelector('#examples:not([hidden])');
-      assert.equal(await page.locator('html').getAttribute('data-theme'), saved);
+      const reopened = await context.newPage();
+      const reopenedProblems = recordProblems(reopened);
+      await reopened.goto(page.url());
+      await reopened.waitForSelector('#examples:not([hidden])');
+      assert.equal(await reopened.locator('html').getAttribute('data-theme'), saved);
+      assert.equal(await reopened.getAttribute('#tab-shapes', 'aria-selected'), 'true');
       assert.deepEqual(problems, []);
+      assert.deepEqual(reopenedProblems, []);
       await context.close();
     });
   }
@@ -444,14 +461,7 @@ describe('curated examples page', () => {
   ]) {
     it(`shows an accessible error for ${name}`, async () => {
       const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
-      const { context, page, problems } = await openPage();
-      await page.waitForSelector('#examples:not([hidden])');
-      await page.route('**/curated/examples.json', (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(mutate(manifest)),
-      }));
-      await page.reload();
+      const { context, page, problems } = await openPage({ manifestBody: JSON.stringify(mutate(manifest)) });
       await page.waitForSelector('#load-error:not([hidden])');
       assert.match(await page.locator('#load-error').textContent(), message);
       assert.equal(await page.isHidden('#examples'), true);
@@ -461,14 +471,8 @@ describe('curated examples page', () => {
   }
 
   it('rejects an oversized manifest without rendering partial data', async () => {
-    const { context, page, problems } = await openPage();
-    await page.waitForSelector('#examples:not([hidden])');
-    await page.route('**/curated/examples.json', (route) => route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: `${' '.repeat(1024 * 1024 + 1)}{}`,
-    }));
-    await page.reload();
+    const manifestBody = `${' '.repeat(1024 * 1024 + 1)}{}`;
+    const { context, page, problems } = await openPage({ manifestBody });
     await page.waitForSelector('#load-error:not([hidden])');
     assert.match(await page.locator('#load-error').textContent(), /exceeds the 1 MiB size limit/);
     assert.equal(await page.isHidden('#examples'), true);
