@@ -1,10 +1,10 @@
 {
   "inputs": {
     "v86": {
-      "file": "v86-0.5.471.tgz",
-      "url": "https://registry.npmjs.org/v86/-/v86-0.5.471.tgz",
-      "sha256": "e23f8e81cab1789e17ce61f4cf44a7c0732fe4d499f9daac773039e48023c54e",
-      "bytes": 4218637
+      "file": "v86-0.5.476.tgz",
+      "url": "https://registry.npmjs.org/v86/-/v86-0.5.476.tgz",
+      "sha256": "57864b2ba9038adb0f915e6c57136e8868d971c8ab4e88434aeca1dcffed2fc8",
+      "bytes": 4218976
     },
     "wasi": {
       "file": "browser_wasi_shim-0.4.2.tgz",
@@ -12,16 +12,16 @@
       "sha512": "/iHkCVUG3VbcbmEHn5iIUpIrh7a7WPiwZ3sHy4HZKZzBdSadwdddYDZAII2zBvQYV0Lfi8naZngPCN7WPHI/hA=="
     },
     "rustc_archive": {
-      "file": "rustc-1.93.0-i686-unknown-linux-gnu.tar.xz",
-      "url": "https://static.rust-lang.org/dist/2026-01-22/rustc-1.93.0-i686-unknown-linux-gnu.tar.xz",
-      "sha256": "72038681a14fe632e2b550392b83dadf40325c472dabecfff40a9efdc2d8e201",
-      "bytes": 95648060
+      "file": "rustc-1.100.0-i686-unknown-linux-gnu.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-i686-unknown-linux-gnu.tar.xz",
+      "sha256": "00f228fe9e5b17687ded094856adeda1b494b69d2e92e2d2544f81f2b1a49a11",
+      "bytes": 106163480
     },
     "linux": {
-      "file": "linux-6.8.12.tar.xz",
-      "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.8.12.tar.xz",
-      "sha256": "19b31956d229b5b9ca5671fa1c74320179682a3d8d00fc86794114b21da86039",
-      "bytes": 142594556
+      "file": "linux-7.3.6.tar.xz",
+      "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz",
+      "sha256": "8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723",
+      "bytes": 162613036
     },
     "busybox": {
       "file": "busybox-1.36.1.tar.bz2",
@@ -30,10 +30,10 @@
       "bytes": 2525473
     },
     "seabios": {
-      "file": "seabios-rel-1.16.2-source.tar.gz",
-      "url": "https://www.seabios.org/downloads/seabios-1.16.2.tar.gz",
-      "sha256": "efa8d529442ad168056f94ac6666b1b3543c62ff7af6d9e020561f4d0e32f959",
-      "bytes": 635918
+      "file": "seabios-1.17.0.tar.gz",
+      "url": "https://www.seabios.org/downloads/seabios-1.17.0.tar.gz",
+      "sha256": "5159a35fac5c1579dd5d702001033c826ce45d30d3bd657ec1b2695455997712",
+      "bytes": 617504
     },
     "linker_br": {
       "file": "llvm_opt.wasm.br",
@@ -42,96 +42,96 @@
       "bytes": 20794577
     },
     "rust_std": {
-      "file": "rust-std-1.93.0-wasm32-unknown-emscripten.tar.xz",
-      "url": "https://static.rust-lang.org/dist/2026-01-22/rust-std-1.93.0-wasm32-unknown-emscripten.tar.xz",
-      "sha256": "63cdbb1ea7f353060539c00f7346f4f5fb0d6f09899cacddc1f172ef07c4af8b",
-      "bytes": 22732144
+      "file": "rust-std-1.100.0-wasm32-unknown-emscripten.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-wasm32-unknown-emscripten.tar.xz",
+      "sha256": "349bcc4a17d198d071693cf00000d6545db55c2221dbf445d10f5e686d014043",
+      "bytes": 24387268
     },
     "libc6": {
-      "file": "libc6_2.36-9+deb12u14_i386.deb",
-      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.36-9+deb12u14_i386.deb",
-      "sha256": "76b12e06be66ec3fc2c1791d7d8cf34c2b828ed210e3913feeeb8edc9688f820",
-      "bytes": 2626392
+      "file": "libc6_2.41-12+deb13u5_i386.deb",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u5_i386.deb",
+      "sha256": "8b29b5d68814a9dd4cbc37e2ddbae7cef608e54083a369e6545d7fcca76e813b",
+      "bytes": 2720280
     },
     "libgcc_s1": {
-      "file": "libgcc-s1_12.2.0-14+deb12u1_i386.deb",
-      "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_i386.deb",
-      "sha256": "56b95a550b342418f6c4765d5c9b08df2c7167134767e44f1f1bc82ced363ece",
-      "bytes": 59560
+      "file": "libgcc-s1_14.2.0-19_i386.deb",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_i386.deb",
+      "sha256": "a4c71fd856d2a48a7505a087b4186e3cca23f94603c05e3fb7c799b27e72f761",
+      "bytes": 88164
     },
     "zlib1g": {
-      "file": "zlib1g_1.2.13.dfsg-1_i386.deb",
-      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib1g_1.2.13.dfsg-1_i386.deb",
-      "sha256": "3ca84a1245347652b7e1f8694db222851f7f1e7060515b21e1439b0cf84f96e1",
-      "bytes": 82644
+      "file": "zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_i386.deb",
+      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_i386.deb",
+      "sha256": "afae7e13993b441bcedf77b1497d81483ed0cec29c2ed90abbc03a46edb93754",
+      "bytes": 84544
     }
   },
   "sources": [
     {
-      "file": "glibc_2.36.orig.tar.xz",
-      "url": "https://deb.debian.org/debian/pool/main/g/glibc/glibc_2.36.orig.tar.xz",
-      "sha256": "a543c02070d46ccaf866957efd13f10c924daa74c86a90a0254db09a92a708ee",
-      "bytes": 19363988
+      "file": "glibc_2.41.orig.tar.xz",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/glibc_2.41.orig.tar.xz",
+      "sha256": "f24aa441021121a79266f0d75242706cab8843a47901fefe74527491807f1998",
+      "bytes": 20323540
     },
     {
-      "file": "glibc_2.36-9+deb12u14.debian.tar.xz",
-      "url": "https://deb.debian.org/debian/pool/main/g/glibc/glibc_2.36-9+deb12u14.debian.tar.xz",
-      "sha256": "cf4ac9cd98185452cae3ef34e2e4ee12753e3d93fd0c62c61396d4a47eec902f",
-      "bytes": 918488
+      "file": "glibc_2.41-12+deb13u5.debian.tar.xz",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/glibc_2.41-12+deb13u5.debian.tar.xz",
+      "sha256": "9f2cc9eaafec40954c7120e593376d6c964f531d596005529409dbaffdba16a6",
+      "bytes": 522972
     },
     {
-      "file": "glibc_2.36-9+deb12u14.dsc",
-      "url": "https://deb.debian.org/debian/pool/main/g/glibc/glibc_2.36-9+deb12u14.dsc",
-      "sha256": "cfe1f0b8dc1fa211ce5a45b3725cc38b29f88667f1140ebdca6de35cf9c6f1fd",
-      "bytes": 9765
+      "file": "glibc_2.41-12+deb13u5.dsc",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/glibc_2.41-12+deb13u5.dsc",
+      "sha256": "eba607a62d96947f8b7dbef8606d2e0c87f115393105bcf0f5bc1cee882a1e63",
+      "bytes": 7576
     },
     {
-      "file": "gcc-12_12.2.0.orig.tar.gz",
-      "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/gcc-12_12.2.0.orig.tar.gz",
-      "sha256": "b8298be16aeeb96a889c6afed0a8e2241b47452e89cc81fe65ea849d5c740fcb",
-      "bytes": 87090343
+      "file": "gcc-14_14.2.0.orig.tar.gz",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/gcc-14_14.2.0.orig.tar.gz",
+      "sha256": "e162a5ef3f0077ecae598c6556908d2ab80841532df3398072a96a6df6e6aa29",
+      "bytes": 94299633
     },
     {
-      "file": "gcc-12_12.2.0-14+deb12u1.debian.tar.xz",
-      "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/gcc-12_12.2.0-14+deb12u1.debian.tar.xz",
-      "sha256": "59f7f7763a0c355e3f27ff9e7ac80d06382b29939361a87e7b139226bfe7402e",
-      "bytes": 1675204
+      "file": "gcc-14_14.2.0-19.debian.tar.xz",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/gcc-14_14.2.0-19.debian.tar.xz",
+      "sha256": "31cbab4bafa48aa1c540497bd8098cbcf98e673778f927651ed944709f687781",
+      "bytes": 2577016
     },
     {
-      "file": "gcc-12_12.2.0-14+deb12u1.dsc",
-      "url": "https://deb.debian.org/debian/pool/main/g/gcc-12/gcc-12_12.2.0-14+deb12u1.dsc",
-      "sha256": "3aed0b189189c744dc9f4b74798a51d3e512ea85e492568db788a927c88e20ba",
-      "bytes": 27330
+      "file": "gcc-14_14.2.0-19.dsc",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/gcc-14_14.2.0-19.dsc",
+      "sha256": "7db1e202cce66617e9134a662c877a3a773de5b612fd52179815877e0ecfb847",
+      "bytes": 47347
     },
     {
-      "file": "zlib_1.2.13.dfsg.orig.tar.bz2",
-      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib_1.2.13.dfsg.orig.tar.bz2",
-      "sha256": "71feb7947e3c00ef125f83b79a4e529bde31171e5babe48b391f06758d1ab0a1",
-      "bytes": 1239825
+      "file": "zlib_1.3.dfsg+really1.3.1.orig.tar.gz",
+      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib_1.3.dfsg+really1.3.1.orig.tar.gz",
+      "sha256": "60dd315c07f616887caa029408308a018ace66e3d142726a97db164b3b8f69fb",
+      "bytes": 1325737
     },
     {
-      "file": "zlib_1.2.13.dfsg-1.debian.tar.xz",
-      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib_1.2.13.dfsg-1.debian.tar.xz",
-      "sha256": "f66cf3d4f2d7defcd4d1fd1fb0a11ee39f1e01b42ec7d059c9dc5c1695133c44",
-      "bytes": 15700
+      "file": "zlib_1.3.dfsg+really1.3.1-1+deb13u1.debian.tar.xz",
+      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib_1.3.dfsg+really1.3.1-1+deb13u1.debian.tar.xz",
+      "sha256": "4e99de80447700cf16ecf8ed3e77fabb39f085a5fffc66713466ccf07397cc04",
+      "bytes": 17836
     },
     {
-      "file": "zlib_1.2.13.dfsg-1.dsc",
-      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib_1.2.13.dfsg-1.dsc",
-      "sha256": "3fa1e6b2fc525062aa88207dda52fed8e045373c809d362fe8a2bfbf7cf515a8",
-      "bytes": 2399
+      "file": "zlib_1.3.dfsg+really1.3.1-1+deb13u1.dsc",
+      "url": "https://deb.debian.org/debian/pool/main/z/zlib/zlib_1.3.dfsg+really1.3.1-1+deb13u1.dsc",
+      "sha256": "7954224611bd043d62c094abf81cefcf9d97276479fc495767fcbc92cc6552f2",
+      "bytes": 3271
     },
     {
-      "file": "rustc-1.93.0-src.tar.xz",
-      "url": "https://static.rust-lang.org/dist/2026-01-22/rustc-1.93.0-src.tar.xz",
-      "sha256": "e30d898272c587a22f77679f03c5e8192b5645c7c9ccc3407ad1106761507cea",
-      "bytes": 270925104
+      "file": "rustc-1.100.0-src.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-src.tar.xz",
+      "sha256": "90dab90b8084eb57c35ae2b1d0b70c8e5138ace6023b22c60a5a400f586f63b2",
+      "bytes": 263313328
     },
     {
-      "file": "linux-6.8.12.tar.xz",
-      "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.8.12.tar.xz",
-      "sha256": "19b31956d229b5b9ca5671fa1c74320179682a3d8d00fc86794114b21da86039",
-      "bytes": 142594556
+      "file": "linux-7.3.6.tar.xz",
+      "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz",
+      "sha256": "8183d475a76a0faffa92d6cd500af421f589dfd0300a0f1060bb875e11d45723",
+      "bytes": 162613036
     },
     {
       "file": "busybox-1.36.1.tar.bz2",
@@ -140,16 +140,16 @@
       "bytes": 2525473
     },
     {
-      "file": "seabios-rel-1.16.2-source.tar.gz",
-      "sha256": "efa8d529442ad168056f94ac6666b1b3543c62ff7af6d9e020561f4d0e32f959",
-      "bytes": 635918,
-      "url": "https://www.seabios.org/downloads/seabios-1.16.2.tar.gz"
+      "file": "seabios-1.17.0.tar.gz",
+      "sha256": "5159a35fac5c1579dd5d702001033c826ce45d30d3bd657ec1b2695455997712",
+      "bytes": 617504,
+      "url": "https://www.seabios.org/downloads/seabios-1.17.0.tar.gz"
     },
     {
-      "file": "linux-6.8.12.config",
-      "sha256": "433cacd4299c5f2fb07c0bd1f7d2c594ba5bd4603ceaa4aad137ba733ef755c3",
-      "bytes": 133467,
-      "local": "compiler/provenance/linux-6.8.12.config"
+      "file": "linux-7.3.6.config",
+      "sha256": "12a466e2c0ecddc1a16c3cd7c2384b85ea5ca3a4042f8df2f10e34d13dd3c394",
+      "bytes": 138524,
+      "local": "compiler/provenance/linux-7.3.6.config"
     },
     {
       "file": "busybox-1.36.1.config",
@@ -165,19 +165,19 @@
     },
     {
       "file": "seabios-default.config",
-      "sha256": "2f3d992760829a18101d56a8afd37ce44118d6234919e19e927d6e41a1bda47b",
-      "bytes": 2068,
+      "sha256": "a1c7c36c8b96eb24b97d92ae326988e7e46f6e4ae1bde3a97bbbbbd014b5a8c6",
+      "bytes": 2049,
       "local": "compiler/provenance/seabios-default.config"
     },
     {
       "file": "v86-lib-softfloat-3e.c",
-      "url": "https://raw.githubusercontent.com/copy/v86/94faf3d6b19ecabc53a4010aaa24252fa6a162e2/lib/softfloat/softfloat.c",
+      "url": "https://raw.githubusercontent.com/copy/v86/9457e7a2f6890f3133bb6ac0f749e588f63c4c36/lib/softfloat/softfloat.c",
       "sha256": "c03900abf111b5900303162bf06717c6bb5e4154f42b4980954674b273257367",
       "bytes": 1324966
     },
     {
       "file": "v86-lib-zstd-1.4.5-xxhash.c",
-      "url": "https://raw.githubusercontent.com/copy/v86/94faf3d6b19ecabc53a4010aaa24252fa6a162e2/lib/zstd/zstddeclib.c",
+      "url": "https://raw.githubusercontent.com/copy/v86/9457e7a2f6890f3133bb6ac0f749e588f63c4c36/lib/zstd/zstddeclib.c",
       "sha256": "eb2df1130f9a66d71c660b7d9c7e7a3c675bb12768f16765072c8c3327c1099d",
       "bytes": 578415
     }
@@ -185,7 +185,7 @@
   "notices": [
     {
       "file": "v86-LICENSE.MIT",
-      "url": "https://raw.githubusercontent.com/copy/v86/94faf3d6b19ecabc53a4010aaa24252fa6a162e2/LICENSE.MIT",
+      "url": "https://raw.githubusercontent.com/copy/v86/9457e7a2f6890f3133bb6ac0f749e588f63c4c36/LICENSE.MIT",
       "sha256": "be2a564f95c110b381fde87ea17b24adb50a5cd4c279ecb7991dee7821041069",
       "bytes": 1141,
       "destination": "notices/v86-LICENSE.MIT"
@@ -248,45 +248,66 @@
   "archive_notices": [
     {
       "input": "rustc_archive",
-      "member": "rustc-1.93.0-i686-unknown-linux-gnu/COPYRIGHT",
+      "member": "rustc-1.100.0-i686-unknown-linux-gnu/COPYRIGHT",
       "sha256": "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
       "bytes": 1571,
       "destination": "notices/rust-COPYRIGHT"
     },
     {
       "input": "rustc_archive",
-      "member": "rustc-1.93.0-i686-unknown-linux-gnu/LICENSE-APACHE",
+      "member": "rustc/share/doc/rust/COPYRIGHT-library.html",
+      "sha256": "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799",
+      "bytes": 1512515,
+      "destination": "notices/rust-COPYRIGHT-library.html"
+    },
+    {
+      "input": "rustc_archive",
+      "member": "rustc/share/doc/rust/COPYRIGHT.html",
+      "sha256": "d5a611d33c23248dec086ca86ce6123ecfc26b2b9666e34beaa4dda012d53e4b",
+      "bytes": 14304607,
+      "destination": "notices/rust-COPYRIGHT.html"
+    },
+    {
+      "input": "rustc_archive",
+      "member": "rustc-1.100.0-i686-unknown-linux-gnu/LICENSE-APACHE",
       "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
       "bytes": 9723,
       "destination": "notices/rust-LICENSE-APACHE"
     },
     {
       "input": "rustc_archive",
-      "member": "rustc-1.93.0-i686-unknown-linux-gnu/LICENSE-MIT",
+      "member": "rustc-1.100.0-i686-unknown-linux-gnu/LICENSE-MIT",
       "sha256": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1",
       "bytes": 1068,
       "destination": "notices/rust-LICENSE-MIT"
     },
     {
-      "input": "rustc_archive",
-      "member": "rustc/share/doc/rust/COPYRIGHT.html",
-      "sha256": "ed776cb483639823551326501ea4a7d0e63a040a5589d25d68234c223bd9d9f9",
-      "bytes": 13722140,
-      "destination": "notices/rust-COPYRIGHT.html"
-    },
-    {
-      "input": "rustc_archive",
-      "member": "rustc/share/doc/rust/COPYRIGHT-library.html",
-      "sha256": "d93d65853736bde4e8649691233a98848ba709673873aeb39487bc1ca6ee292a",
-      "bytes": 425661,
-      "destination": "notices/rust-COPYRIGHT-library.html"
+      "input": "gcc-14_14.2.0.orig.tar.gz",
+      "member": "gcc-14-14.2.0/gcc-14.2.0-dfsg.tar.xz!gcc-14.2.0/COPYING.RUNTIME",
+      "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
+      "bytes": 3324,
+      "destination": "notices/GCC-Runtime-Library-Exception"
     },
     {
       "input": "linux",
-      "member": "linux-6.8.12/COPYING",
-      "sha256": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
-      "bytes": 496,
-      "destination": "notices/linux-COPYING"
+      "member": "linux-7.3.6/LICENSES/preferred/GPL-2.0",
+      "sha256": "8780e78a1a737e127f25a65f6d95269bffd36158dc261114de7859b490bfc5aa",
+      "bytes": 18600,
+      "destination": "notices/GPL-2.0"
+    },
+    {
+      "input": "gcc-14_14.2.0.orig.tar.gz",
+      "member": "gcc-14-14.2.0/gcc-14.2.0-dfsg.tar.xz!gcc-14.2.0/COPYING3",
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "bytes": 35147,
+      "destination": "notices/GPL-3.0-COPYING3"
+    },
+    {
+      "input": "glibc_2.41.orig.tar.xz",
+      "member": "glibc-2.41/COPYING.LIB",
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "bytes": 26530,
+      "destination": "notices/LGPL-2.1"
     },
     {
       "input": "busybox",
@@ -294,6 +315,27 @@
       "sha256": "bbfc9843646d483c334664f651c208b9839626891d8f17604db2146962f43548",
       "bytes": 18348,
       "destination": "notices/busybox-LICENSE"
+    },
+    {
+      "input": "gcc-14_14.2.0-19.debian.tar.xz",
+      "member": "debian/copyright",
+      "sha256": "20390f8a6f3b1e4d7cb45dd8652dabb259bbef688cbad839bcdb0b9ba7252f79",
+      "bytes": 69004,
+      "destination": "notices/gcc-debian-copyright"
+    },
+    {
+      "input": "glibc_2.41-12+deb13u5.debian.tar.xz",
+      "member": "debian/copyright",
+      "sha256": "f5788886720a2605a946e81d571e6c8162b09f58d2e2ceb8d36e5768fccd850d",
+      "bytes": 51200,
+      "destination": "notices/glibc-debian-copyright"
+    },
+    {
+      "input": "linux",
+      "member": "linux-7.3.6/COPYING",
+      "sha256": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
+      "bytes": 496,
+      "destination": "notices/linux-COPYING"
     },
     {
       "input": "seabios",
@@ -310,60 +352,18 @@
       "destination": "notices/seabios-COPYING.LESSER"
     },
     {
-      "input": "linux",
-      "member": "linux-6.8.12/LICENSES/preferred/GPL-2.0",
-      "sha256": "f6b78c087c3ebdf0f3c13415070dd480a3f35d8fc76f3d02180a407c1c812f79",
-      "bytes": 18729,
-      "destination": "notices/GPL-2.0"
+      "input": "zlib_1.3.dfsg+really1.3.1.orig.tar.gz",
+      "member": "zlib-1.3.1/LICENSE",
+      "sha256": "845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243",
+      "bytes": 1002,
+      "destination": "notices/zlib-LICENSE"
     },
     {
-      "input": "glibc_2.36-9+deb12u14.debian.tar.xz",
-      "member": "debian/copyright",
-      "sha256": "40c7e1f2118531f038ca22999bd976901254e1bc5cd1b0f0211bdd064c599987",
-      "bytes": 25467,
-      "destination": "notices/glibc-debian-copyright"
-    },
-    {
-      "input": "gcc-12_12.2.0-14+deb12u1.debian.tar.xz",
-      "member": "debian/copyright",
-      "sha256": "da8191658b3452ce9caf31638ba61dab31a38c619fa39df119812e050f592fd3",
-      "bytes": 68194,
-      "destination": "notices/gcc-debian-copyright"
-    },
-    {
-      "input": "zlib_1.2.13.dfsg-1.debian.tar.xz",
+      "input": "zlib_1.3.dfsg+really1.3.1-1+deb13u1.debian.tar.xz",
       "member": "debian/copyright",
       "sha256": "9e5b96d63773a5d177ba264254390f792be07e41748ebd94730981c6cac31cc6",
       "bytes": 2927,
       "destination": "notices/zlib-debian-copyright"
-    },
-    {
-      "input": "glibc_2.36.orig.tar.xz",
-      "member": "glibc-2.36/COPYING.LIB",
-      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
-      "bytes": 26530,
-      "destination": "notices/LGPL-2.1"
-    },
-    {
-      "input": "gcc-12_12.2.0.orig.tar.gz",
-      "member": "gcc-12-12.2.0/gcc-12.2.0-dfsg.tar.xz!gcc-12.2.0/COPYING3",
-      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
-      "bytes": 35147,
-      "destination": "notices/GPL-3.0-COPYING3"
-    },
-    {
-      "input": "gcc-12_12.2.0.orig.tar.gz",
-      "member": "gcc-12-12.2.0/gcc-12.2.0-dfsg.tar.xz!gcc-12.2.0/COPYING.RUNTIME",
-      "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
-      "bytes": 3324,
-      "destination": "notices/GCC-Runtime-Library-Exception"
-    },
-    {
-      "input": "zlib_1.2.13.dfsg.orig.tar.bz2",
-      "member": "zlib-1.2.13.dfsg/LICENSE",
-      "sha256": "845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243",
-      "bytes": 1002,
-      "destination": "notices/zlib-LICENSE"
     }
   ],
   "cargo_notices": [
@@ -452,11 +452,11 @@
       "destination": "notices/cargo-portable-atomic-1.15.0-LICENSE-MIT"
     },
     {
-      "crate": "target-lexicon-0.13.5",
+      "crate": "target-lexicon-0.13.6",
       "file": "LICENSE",
       "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
       "bytes": 12243,
-      "destination": "notices/cargo-target-lexicon-0.13.5-LICENSE"
+      "destination": "notices/cargo-target-lexicon-0.13.6-LICENSE"
     }
   ],
   "linker_output": {

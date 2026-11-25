@@ -5,9 +5,9 @@ const MAX_CACHED_WASM_BYTES = 16 * 1024 * 1024;
 const MAX_ASSET_CHUNK_BYTES = 16 * 1024 * 1024;
 const MAX_RUNTIME_TAR_BYTES = 512 * 1024 * 1024;
 const EXPECTED = {
-  rust_version: '1.93.0',
+  rust_version: '1.100.0',
   pyo3_version: '0.30.1',
-  pyodide_version: '314.0.7',
+  pyodide_version: '314.0.8',
   target: 'wasm32-unknown-emscripten',
   memory_bytes: 1_073_741_824,
 };
@@ -492,7 +492,7 @@ async function startEmulator(manifest, base, id) {
   ].join('\n');
   const result = await runCommand(script, 'compiler-bootstrap.sh', 240_000, ['__COMPILER_RUNTIME_READY__']);
   if (result.exitCode !== 0 || !result.output.includes('__COMPILER_RUNTIME_READY__')
-      || !result.output.includes('rustc 1.93.0 (254b59607 2026-01-19)')) {
+      || !result.output.includes('rustc 1.100.0 (0ef1bc386 2026-11-09)')) {
     throw new Error(`Guest compiler setup failed:\n${result.output}`);
   }
   emulatorReady = true;

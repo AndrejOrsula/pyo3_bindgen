@@ -37,7 +37,6 @@ repos:
     rev: 885128fe2600889194c69fa19326cf55a3462777 # v6.4.3
     hooks:
       - id: beautysh
-        additional_dependencies: ["setuptools<81"]
 
   - repo: https://github.com/codespell-project/codespell
     rev: 57b21406f092110c18776e39b0bda50d37c945c8 # v2.4.3
@@ -59,7 +58,7 @@ repos:
       - id: cargo-fmt
         name: cargo fmt (style guide options)
         alias: cargo-fmt-style-guide
-        entry: cargo +nightly-2026-07-26 fmt
+        entry: cargo +nightly-2026-11-24 fmt
         args: ["--all", "--", "--config", "imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true"]
       - id: cargo-clippy
         args: ["--workspace", "--all-targets", "--all-features", "--locked", "--", "--deny=warnings"]

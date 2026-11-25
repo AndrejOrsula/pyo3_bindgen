@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly zig_version="0.17.0"
+readonly zig_version="0.17.1"
 # One pinned Zig release per supported Linux architecture.
 case "$(uname -m)" in
     x86_64)
         zig_host="x86_64-linux"
-        zig_sha256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+        zig_sha256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
         ;;
     aarch64)
         zig_host="aarch64-linux"
-        zig_sha256="9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8"
+        zig_sha256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
         ;;
     *)
         printf 'no pinned Zig for host architecture: %s\n' "$(uname -m)" >&2

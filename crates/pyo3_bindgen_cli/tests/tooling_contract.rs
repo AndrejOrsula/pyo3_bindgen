@@ -613,12 +613,14 @@ fn playground_requires_the_real_rust_runner_and_state_suites() {
 }
 
 #[test]
-fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
+fn playground_browser_install_uses_scoped_ipv4_first_and_is_required() {
     let root = workspace_root();
     let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
     let build = workflow_job(&workflow, "build");
     let install = workflow_step(build, "Install test dependencies");
     let install_run = workflow_run(install, "browser test dependency install");
+    let workflow_text = fs::read_to_string(root.join(".github/workflows/playground.yml"))
+        .expect("playground workflow should be readable");
 
     assert!(
         install_run.contains("if browser=\"$(command -v google-chrome)\"; then")
@@ -627,9 +629,9 @@ fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
     );
     assert!(
         install_run.contains(
-            "node --require ./scripts/playwright-install-ipv4.cjs ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell"
+            "NODE_OPTIONS=--dns-result-order=ipv4first node ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell"
         ),
-        "the pinned Playwright CLI fallback should load the scoped IPv4 preload"
+        "the pinned Playwright installer should use Node's scoped IPv4-first option"
     );
     assert!(
         install_run.contains("npm ci --ignore-scripts --no-audit --no-fund")
@@ -638,27 +640,11 @@ fn playground_browser_install_ipv4_fallback_is_scoped_and_required() {
             && !install_run.contains("|| true"),
         "dependency install and browser fallback must remain required"
     );
-    let jobs = yaml_get(&workflow, "jobs");
-    let preload_count = jobs
-        .as_hash()
-        .expect("workflow jobs should be a mapping")
-        .values()
-        .map(workflow_job_steps)
-        .flat_map(|steps| steps.iter())
-        .filter_map(|step| {
-            step.as_hash()?
-                .get(&Yaml::String("run".to_owned()))?
-                .as_str()
-        })
-        .map(|run| run.matches("playwright-install-ipv4.cjs").count())
-        .sum::<usize>();
-    // A textual check covers workflow-, job-, and step-level `env` alike.
-    let has_node_options = fs::read_to_string(root.join(".github/workflows/playground.yml"))
-        .expect("playground workflow should be readable")
-        .contains("NODE_OPTIONS");
     assert!(
-        !has_node_options && preload_count == 1,
-        "the preload must not leak into browser runtime or corpus steps"
+        install_run.matches("NODE_OPTIONS=").count() == 1
+            && workflow_text.matches("NODE_OPTIONS").count() == 1
+            && !install_run.contains("--require"),
+        "the Node option must be limited to this downloader command without a preload"
     );
 }
 
@@ -1172,6 +1158,26 @@ fn all_linux_ci_jobs_use_supported_hosted_runners() {
     }
 }
 
+#[test]
+fn cross_compiler_zig_archives_are_pinned_for_both_linux_hosts() {
+    let root = workspace_root();
+    let setup_script = fs::read_to_string(root.join("scripts/setup-cross-c.sh"))
+        .expect("cross compiler setup script should be readable");
+
+    for required in [
+        "readonly zig_version=\"0.17.1\"",
+        "zig_host=\"x86_64-linux\"",
+        "zig_sha256=\"3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a\"",
+        "zig_host=\"aarch64-linux\"",
+        "zig_sha256=\"a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795\"",
+    ] {
+        assert!(
+            setup_script.contains(required),
+            "cross compiler setup script must pin {required}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn deny_aggregate_preserves_required_context_and_rejects_non_success_results() {
@@ -1298,7 +1304,7 @@ fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
         yaml_string(
             yaml_get(yaml_get(install_step, "with"), "tool"),
             "pinned dependency audit tool"
-        ) == "cargo-machete@0.9.2"
+        ) == "cargo-machete@0.10.1"
             && workflow_run_strings(&workflow)
                 .iter()
                 .map(|run| run.matches("cargo machete ").count())
@@ -1346,7 +1352,7 @@ fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
             })
         });
     assert!(
-        env_node_version == "24"
+        env_node_version == "26"
             && node_version == "${{ env.NODE_VERSION }}"
             && workflow_step_run(syntax_step, "JavaScript syntax check")
                 == "node --check examples/ir_service/site/app.js"
@@ -1358,7 +1364,7 @@ fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
             && workflow_run_strings(&workflow)
                 .iter()
                 .all(|run| !run.contains("npm run")),
-        "IR service CI should pin Node 24 and limit this UI gate to syntax while preserving protocol tests"
+        "IR service CI should use the Node 26 LTS major and limit this UI gate to syntax while preserving protocol tests"
     );
 }
 
@@ -1366,6 +1372,11 @@ fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
 fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
     let root = workspace_root();
     let workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
+    let sweep = fs::read_to_string(root.join("scripts/compile-sweep.sh"))
+        .expect("compile-sweep helper should exist");
+    let requirements = fs::read_to_string(root.join("scripts/compile-sweep-requirements.txt"))
+        .expect("compile-sweep requirements should exist");
+    let sweep_job = workflow_job(&workflow, "compile-sweep");
     let runs = workflow_run_strings(&workflow);
     assert!(
         runs.iter()
@@ -1376,6 +1387,34 @@ fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
         runs.iter()
             .all(|run| !run.contains("--test compile_sweep --locked --verbose")),
         "CI must not bypass the wrapper's zero-match guard"
+    );
+    assert_eq!(
+        requirements.lines().collect::<Vec<_>>(),
+        [
+            "numpy==2.2.6",
+            "pandas==2.3.3",
+            "scipy==1.15.3",
+            "PyYAML==6.0.4",
+            "requests==2.34.2",
+            "gymnasium==1.4.0",
+        ],
+        "the shared sweep requirements must pin the exact six tested packages"
+    );
+    assert!(
+        sweep.contains("scripts/compile-sweep-requirements.txt")
+            && workflow_step_run(
+                workflow_step(sweep_job, "Install pinned Python sweep dependencies"),
+                "compile-sweep install",
+            ) == "python -m pip install -r scripts/compile-sweep-requirements.txt",
+        "the helper and actual sweep CI install must use the shared requirements file"
+    );
+    let cargo_job = workflow_job(&workflow, "cargo");
+    assert!(
+        workflow_job_steps(cargo_job)
+            .iter()
+            .filter_map(|step| step["run"].as_str())
+            .any(|run| run.contains("gymnasium==1.3.0")),
+        "the qualification smoke must retain the exact Gymnasium 1.3.0 surface"
     );
 }
 

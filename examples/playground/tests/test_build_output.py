@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import unittest.mock
@@ -121,7 +122,7 @@ class BuildOutputGuardTests(unittest.TestCase):
         compiler = output / "compiler"
         compiler.mkdir()
         compiler_manifest = json.dumps(
-            { "download_bytes": 1, "pyodide_version": "314.0.7"}
+            {"download_bytes": 1, "pyodide_version": "314.0.8"}
         ).encode()
         (compiler / "manifest.json").write_bytes(compiler_manifest)
         digest = hashlib.sha256(compiler_manifest).hexdigest()
@@ -139,8 +140,8 @@ class BuildOutputGuardTests(unittest.TestCase):
             "build": "a" * 40,
             "generator": "0.6.0",
             "generator_revision": "",
-            "pyodide": "314.0.7",
-            "pyodide_url": "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/",
+            "pyodide": "314.0.8",
+            "pyodide_url": "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/",
             "compiler": "compiler/manifest.json",
             "compiler_download_bytes": 1,
             "wheel": f"wheels/{wheel}",
@@ -282,7 +283,7 @@ class BuildOutputGuardTests(unittest.TestCase):
         output = self.temp / "self-hosted-site"
         self.make_generated_site(output, demo_kit=True)
         pins = self.host_runtime(output)
-        result = self.validate_with_pins(output, "314.0.7", pins)
+        result = self.validate_with_pins(output, "314.0.8", pins)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_tampered_runtime_file_is_rejected(self) -> None:
@@ -290,7 +291,7 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.make_generated_site(output, demo_kit=True)
         pins = self.host_runtime(output)
         (output / "pyodide" / "pyodide.asm.wasm").write_bytes(b"tampered\n")
-        result = self.validate_with_pins(output, "314.0.7", pins)
+        result = self.validate_with_pins(output, "314.0.8", pins)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(
             "Pyodide runtime file does not match its pin: pyodide.asm.wasm",
@@ -302,7 +303,7 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.make_generated_site(output, demo_kit=True)
         pins = self.host_runtime(output)
         (output / "pyodide" / "python_stdlib.zip").unlink()
-        result = self.validate_with_pins(output, "314.0.7", pins)
+        result = self.validate_with_pins(output, "314.0.8", pins)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Pyodide runtime files do not match the pins", result.stderr)
 
@@ -410,6 +411,107 @@ class BuildOutputGuardTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep this file\n")
 
 
+class CargoRlibPackagingTests(unittest.TestCase):
+    def test_cargo_artifacts_drive_target_rlib_package_and_notices(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pyo3-cargo-artifacts-") as temporary:
+            root = pathlib.Path(temporary)
+            scratch, cache = root / "scratch", root / "cache"
+            scratch.mkdir()
+            emcc = root / "emcc"
+            cargo_home = cache / "cargo-home"
+            target = scratch / "cargo-target"
+            target_root = target / "wasm32-unknown-emscripten"
+            artifacts = (
+                ("pyo3", target_root, "debug/build/pyo3/hash/out/libpyo3-hash.rlib"),
+                ("libc", target_root, "debug/build/libc/hash/out/liblibc-hash.rlib"),
+                ("target-lexicon", target, "debug/deps/libtarget_lexicon-host.rlib"),
+                (
+                    "pyo3_no_macros_rlib",
+                    target_root,
+                    "debug/deps/libpyo3_no_macros_rlib-anchor.rlib",
+                ),
+            )
+            messages = []
+            for name, base, relative in artifacts:
+                path = base / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(path.name.encode() + b"\n")
+                messages.append(
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "target": {"name": name},
+                            "filenames": [str(path)],
+                        }
+                    )
+                )
+            (target_root / "debug/build/libc/hash/out/libstray.rlib").write_bytes(b"unreported\n")
+
+            rustc_result = subprocess.CompletedProcess(
+                [], 0, "rustc 1.100.0 (test)\n", ""
+            )
+            emcc_result = subprocess.CompletedProcess([], 0, "emcc 5.0.3\n", "")
+            cargo_result = subprocess.CompletedProcess(
+                [], 0, "\n".join(messages) + "\n", ""
+            )
+
+            with (
+                unittest.mock.patch.object(build_compiler.shutil, "which", return_value=str(emcc)),
+                unittest.mock.patch.object(
+                    build_compiler.subprocess,
+                    "run",
+                    side_effect=[rustc_result, emcc_result, cargo_result],
+                ) as run,
+            ):
+                built = build_compiler.compile_pyo3(
+                    scratch, cache, str(root / "rustc"), str(root / "cargo")
+                )
+
+            archive = root / "dependencies.tar.gz"
+            self.assertEqual(
+                build_compiler.deterministic_dependencies(built, archive),
+                "libpyo3-hash.rlib",
+            )
+            with tarfile.open(archive, "r:gz") as packed:
+                names = ["liblibc-hash.rlib", "libpyo3-hash.rlib"]
+                self.assertEqual(packed.getnames(), names)
+                self.assertEqual(
+                    {name: packed.extractfile(name).read() for name in names},
+                    {name: name.encode() + b"\n" for name in names},
+                )
+            self.assertIn(
+                "--message-format=json-render-diagnostics",
+                run.call_args_list[2].args[0],
+            )
+
+            license_bytes = b"libc notice\n"
+            license_path = cargo_home / "registry/src/index/libc-0.2.191/LICENSE"
+            license_path.parent.mkdir(parents=True)
+            license_path.write_bytes(license_bytes)
+            notice_pin = {
+                "file": "LICENSE",
+                "sha256": hashlib.sha256(license_bytes).hexdigest(),
+                "bytes": len(license_bytes),
+            }
+            notice_pins = [
+                {
+                    **notice_pin,
+                    "crate": "libc-0.2.191",
+                    "destination": "libc-LICENSE",
+                },
+                {
+                    **notice_pin,
+                    "crate": "target-lexicon-0.13.6",
+                    "destination": "target-lexicon-LICENSE",
+                },
+            ]
+            copied = build_compiler.copy_cargo_notices(
+                root / "output", cargo_home, notice_pins, built
+            )
+            self.assertEqual([path.name for path in copied], ["libc-LICENSE"])
+            self.assertEqual(copied[0].read_bytes(), license_bytes)
+
+
 class PyodidePinTests(unittest.TestCase):
     def test_build_version_has_pins_for_exactly_the_runtime(self) -> None:
         build = BUILDER.read_text(encoding="utf-8")
@@ -439,6 +541,35 @@ class DemoKitParityTests(unittest.TestCase):
 
 
 class VmBuildEnvironmentTests(unittest.TestCase):
+    def test_kernel_config_and_image_ignore_the_host_rust_compiler(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "fixture"
+            source.mkdir()
+            (source / "Makefile").write_text(
+                "olddefconfig:\n"
+                "\t@echo '$(ARCH) $(RUSTC)' > .config\n"
+                "bzImage:\n"
+                "\t@mkdir -p arch/x86/boot\n"
+                "\t@echo '$(ARCH) $(RUSTC)' > arch/x86/boot/bzImage\n",
+                encoding="ascii",
+            )
+            archive = root / "linux.tar.xz"
+            with tarfile.open(archive, "w:xz") as package:
+                package.add(source, arcname="linux")
+            config = root / "input.config"
+            config.write_bytes(b"CONFIG_EXAMPLE=y\n")
+
+            kernel, original, effective = prepare_vm.build_linux_kernel(
+                archive, config, root / "extract", {**os.environ, "RUSTC": "host-rustc"},
+                root, shutil.which("make") or "make", 1,
+            )
+
+            guest_config = b"i386 false\n"
+            self.assertEqual(original, hashlib.sha256(config.read_bytes()).hexdigest())
+            self.assertEqual(effective, hashlib.sha256(guest_config).hexdigest())
+            self.assertEqual(kernel.read_bytes(), guest_config)
+
     def test_task_local_loader_path_reaches_make_recipe_children(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pyo3-vm-env-test-") as temporary:
             root = pathlib.Path(temporary)

@@ -47,14 +47,14 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.14.2"
-  NODE_VERSION: "24"
+  NODE_VERSION: "26"
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
     # X64 is required by examples/playground/compiler/prepare-vm.py: it executes pinned
     # amd64 host tools and builds i386 SeaBIOS/Linux with native GCC/binutils.
-    # build-compiler.py also hardcodes the x86_64 Rust 1.93.0 host toolchain.
+    # build-compiler.py also hardcodes the x86_64 Rust 1.100.0 host toolchain.
     # Port both recipes and qualify the full build on ARM64 before widening.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -125,7 +125,7 @@ jobs:
           if browser="$(command -v google-chrome)"; then
             echo "PLAYGROUND_BROWSER=${browser}" >> "${GITHUB_ENV}"
           else
-            node --require ./scripts/playwright-install-ipv4.cjs ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell
+            NODE_OPTIONS=--dns-result-order=ipv4first node ./node_modules/playwright-core/cli.js install --no-progress chromium-headless-shell
           fi
       - name: Audit test dependencies
         working-directory: examples/playground

@@ -10,14 +10,14 @@ resolver = "3"
 
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
-hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper = { version = "=1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["server", "server-graceful", "service", "tokio"] }
 libc = "=0.2.191"
-jsonschema = { version = "=0.60.1", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "=0.63.1", default-features = false, features = ["arbitrary-precision"] }
 pyo3_bindgen = { path = "../../crates/pyo3_bindgen", version = "0.6.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "raw_value"] }
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-std", "io-util", "fs", "process"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "io-util", "process"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 
 [dev-dependencies]

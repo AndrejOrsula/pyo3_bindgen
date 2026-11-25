@@ -21,7 +21,7 @@ its own Cargo workspace and lockfile and is excluded from package releases.
 | [`src/lib.rs`](src/lib.rs) | A PyO3 extension module, `pyo3_bindgen_playground`, that calls `pyo3_bindgen::Codegen` in the running interpreter and returns the bindings, the generation report as JSON, and on request the type-mapping analysis as JSON. It reports the generator's defaults for the options that the page offers, and applies the playground's limits: 16 MiB of output, 8 MiB of analysis (beyond which the page shows the bindings without it), and 60 s of wall time. Analysis overflow retains the completed Rust artifact and its analyzed report identity; pasted source executes once per request. |
 | [`site/playground.py`](site/playground.py) | Python glue: validates module and skipped names, keeps pasted code from taking the name of a module Python can already import, installs packages with `micropip`, imports pasted code as a module, describes the public Python items of the generated modules with `inspect` (signatures, docstring summaries, enum members, and annotations as written when Python cannot evaluate them), and assembles the starter crate, with a README that says how to regenerate the bindings with the chosen options. A repeated paste may replace its exact cached module object only while no other module is independently importable under that name. Other cache entries, including `None`, and later importable modules remain collisions. |
 | [`site/worker.js`](site/worker.js) | A module worker that loads Pyodide, the wheel, and the glue, so that the page stays responsive. It also loads compiled Rust side modules and calls their entry points in the same interpreter. Cancelling generation or execution terminates this worker and starts a new one. |
-| `site/compiler.js`, `site/compiler-worker.js` | A lazy compiler client and dedicated worker. The browser streams and decompresses the verified Rust runtime archive before guest extraction, with a 512 MiB decompressed limit and 16 MiB staging parts. Official Rust 1.93.0 runs in a v86 Linux VM and emits an Emscripten static library; browser-hosted LLD links it for Pyodide. The prepared 1 GiB guest pauses between runs and is released after five idle minutes. The worker caches only the most recent successful compile, keyed by compiler manifest identity and the exact input file map, and only when the compiled WebAssembly is at most 16 MiB. Every execution loads a fresh module with fresh static state; the existing eight-load limit still applies. The cache is in memory for this page session and does not persist across reloads. Compiler cancellation terminates this worker and frees its VM without clearing Python's installed packages. |
+| `site/compiler.js`, `site/compiler-worker.js` | A lazy compiler client and dedicated worker. The browser streams and decompresses the verified Rust runtime archive before guest extraction, with a 512 MiB decompressed limit and 16 MiB staging parts. Official Rust 1.100.0 runs in a v86 Linux VM and emits an Emscripten static library; browser-hosted LLD links it for Pyodide. The prepared 1 GiB guest pauses between runs and is released after five idle minutes. The worker caches only the most recent successful compile, keyed by compiler manifest identity and the exact input file map, and only when the compiled WebAssembly is at most 16 MiB. Every execution loads a fresh module with fresh static state; the existing eight-load limit still applies. The cache is in memory for this page session and does not persist across reloads. Compiler cancellation terminates this worker and frees its VM without clearing Python's installed packages. |
 | [`site/app.js`](site/app.js), [`site/index.html`](site/index.html), [`site/style.css`](site/style.css), [`site/highlight.js`](site/highlight.js), [`site/overview.js`](site/overview.js), [`site/zip.js`](site/zip.js) | The page: plain HTML, CSS, and modules without a framework or bundler. `overview.js` reads the items of the generated `bindings.rs` and pairs them with the Python descriptions; `highlight.js` colours Rust, Python, TOML, and Markdown source; `zip.js` packs the displayed starter crate into a deterministic ZIP archive (stored entries in path order, with fixed timestamps and permissions) on the page, so Python that ran pasted or linked code never handles the download. All submitted, generated, and docstring text is rendered as text, never as HTML. |
 | [`site/theme.js`](site/theme.js), [`site/tokens.css`](site/tokens.css) | The versioned demo kit theme selector and shared light/dark design tokens. The kit files are copied byte for byte from `AndrejOrsula.github.io/static/demo-kit/v1/`; keep `theme.js` and `tokens.css` identical to that reviewed kit release. [`tests/test_build_output.py`](tests/test_build_output.py) pins the sizes and SHA-256 digests of both files and the font, and compares the pins with the kit's `MANIFEST.json` when a sibling `AndrejOrsula.github.io` checkout exists. |
 | [`site/fonts/`](site/fonts) | `Inter4.woff2`, copied byte for byte from `AndrejOrsula.github.io/themes/tabi/static/fonts/Inter4.woff2`, plus the Inter Project Authors' SIL Open Font License 1.1 copied from [`rsms/inter/LICENSE.txt`](https://github.com/rsms/inter/blob/3ac1bd32a473ea60d40d8f444820247e96dd7e70/LICENSE.txt) into [`site/fonts/OFL.txt`](site/fonts/OFL.txt). The font is served at `/fonts/Inter4.woff2`, as required by `tokens.css`. |
@@ -238,7 +238,7 @@ starting the build. A few familiar filenames do not establish ownership of an
 existing directory. Recognized generated files are disposable and may be
 replaced; keep user edits in source files.
 
-The browser compiler is assembled from hash-pinned Rust 1.93.0, standard
+The browser compiler is assembled from hash-pinned Rust 1.100.0, standard
 library, PyO3 0.30.1, v86, WASI shim, linker, and VM inputs. Its source pins
 and VM rebuild recipe are in [`compiler/assets.json`](compiler/assets.json)
 and [`compiler/VM_BUILD.md`](compiler/VM_BUILD.md). The generated VM receipt
@@ -246,7 +246,7 @@ is copied to `compiler/provenance/vm-build.json` in the built site.
 License notices are fetched from hash-pinned upstream URLs or extracted from
 verified source inputs. No preseeded cache is required; the cache only reuses
 inputs that pass their pinned size and checksum checks.
-`build.sh` prepares Pyodide 314.0.7 and its Emscripten 5.0.3 SDK, then builds
+`build.sh` prepares Pyodide 314.0.8 and its Emscripten 5.0.3 SDK, then builds
 the VM, compiler runtime, and linker assets. Downloads and source archives use
 a local cache at `${TMPDIR:-/tmp}/pyo3-bindgen-compiler-cache` by default;
 choose a dedicated cache with `PLAYGROUND_COMPILER_CACHE` to reuse verified
@@ -267,7 +267,7 @@ python3 examples/playground/compiler/prepare-vm.py --cache-dir /tmp/pyo3-playgro
   --output-dir /tmp/pyo3-playground-vm
 ```
 
-The standalone compiler command needs the Pyodide 314.0.7 build environment,
+The standalone compiler command needs the Pyodide 314.0.8 build environment,
 its Emscripten SDK activated, and the SDK's Node.js on `PATH`. The VM-only
 command needs the supported Linux host tools above. For a local browser preview,
 use the complete `build.sh` recipe. The pinned LLD payload carries the exact LLVM
@@ -275,8 +275,8 @@ core version recorded by the asset pin; its upstream wrapper revision is not
 attested, so the build does not claim a fully reproducible upstream LLD build.
 
 The script generates curated bindings and starter archives with the native CLI
-in a temporary directory, then pins Pyodide `314.0.7` (CPython 3.14.2) and
-`pyodide-build` `0.39.1`, installs the Rust toolchain and Emscripten SDK that
+in a temporary directory, then pins Pyodide `314.0.8` (CPython 3.14.2) and
+`pyodide-build` `0.39.4`, installs the Rust toolchain and Emscripten SDK that
 this Pyodide release requires, builds the wheel with `pyodide build`, and writes the site with a
 `playground.json` that records the Git revision (suffixed `-dirty` for
 uncommitted trees), the generator version, the Pyodide version, and, when the
@@ -285,7 +285,7 @@ commit that the starter crate's README pins. The site serves Pyodide's core
 runtime itself from `pyodide/`: `pyodide.mjs`, `pyodide.asm.mjs`,
 `pyodide.asm.wasm`, `python_stdlib.zip`, and `pyodide-lock.json`, copied from the
 cross-build environment and checked against the SHA-256 pins in
-`pyodide-314.0.7.sha256`; a mismatch or missing file stops the build. Pyodide
+`pyodide-314.0.8.sha256`; a mismatch or missing file stops the build. Pyodide
 packages, such as micropip, load from jsDelivr at that version
 (`pyodide_packages_url`), and Pyodide checks each against the SHA-256 that the
 self-hosted lock file names. A Pyodide version bump updates `PYODIDE_VERSION`
@@ -408,11 +408,10 @@ each starter with `--locked`, and compares both manifests and archive bytes.
   it reports zoom as unavailable otherwise.
 
 In CI, when `google-chrome` is absent, the pinned Playwright browser installer
-runs with `scripts/playwright-install-ipv4.cjs` preloaded for that Node process
-and its downloader subprocesses. The preload suppresses only IPv6 DNS lookup
-results, for every hostname, so installer endpoints must have working IPv4
-responses; IPv6-only endpoints are unavailable during installation. Browser
-runtime and application requests do not use this preload. Recheck the workaround
+runs with Node's `--dns-result-order=ipv4first` option for that command and its
+downloader subprocesses. Playwright 1.65.1 honors this order when selecting
+between IPv4 and IPv6 addresses, while retaining the other family as a fallback.
+Browser runtime and application requests do not use this option. Recheck it
 when updating Playwright.
 
 ## Embedding

@@ -37,7 +37,7 @@ clap = { version = ">=4.6, <4.7", features = ["derive"] }
 criterion = { version = "0.7" }
 indoc = { version = "2" }
 itertools = { version = "0.15" }
-jsonschema = { version = "=0.60.1", default-features = false }
+jsonschema = { version = "=0.63.1", default-features = false }
 libc = { version = "0.2" }
 predicates = { version = "3" }
 prettyplease = { version = "0.3" }
@@ -52,8 +52,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = { version = "0.10" }
 syn = { version = "3" }
 thiserror = { version = "2" }
-tracing = { version = "0.1", features = ["attributes"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }
 tree-sitter = { version = "=0.26.13" }
 tree-sitter-language = { version = "=0.1.7" }
 tree-sitter-python = { version = "=0.25.0" }

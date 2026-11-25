@@ -9,8 +9,8 @@
 # it), rustup, Node.js from Emscripten, and network access for pinned assets.
 set -euo pipefail
 
-PYODIDE_VERSION="314.0.7"
-PYODIDE_BUILD_VERSION="0.39.1"
+PYODIDE_VERSION="314.0.8"
+PYODIDE_BUILD_VERSION="0.39.4"
 PLAYGROUND_COMPILER_CACHE="${PLAYGROUND_COMPILER_CACHE:-${TMPDIR:-/tmp}/pyo3-bindgen-compiler-cache}"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -79,7 +79,7 @@ emsdk="$(pyodide config get emsdk_dir)"
 # shellcheck source=/dev/null
 source "${emsdk}/emsdk_env.sh" >/dev/null 2>&1
 
-# The compiler assets use a private Rust 1.93.0 toolchain and the same
+# The compiler assets use a private Rust 1.100.0 toolchain and the same
 # Emscripten environment. The builder verifies every cached/downloaded input.
 "${python}" "${here}/build-compiler.py" --output "${work}/compiler" --cache-dir "${PLAYGROUND_COMPILER_CACHE}"
 

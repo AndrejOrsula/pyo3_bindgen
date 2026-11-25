@@ -610,17 +610,9 @@ def verify_output(output: Path, manifest: dict[str, object]) -> tuple[int, int]:
     return total_bytes, maximum_file
 
 
-def deterministic_dependencies(target_dir: Path, destination: Path) -> str:
-    deps = target_dir / "wasm32-unknown-emscripten" / "debug" / "deps"
-    # This local anchor exists only to force Cargo to compile the locked PyO3
-    # graph. Its one tiny CGU object gets a per-invocation randomized member
-    # name in rustc's ar archive and is not consumed by user crates.
-    libraries = sorted(
-        (path for path in deps.glob("lib*.rlib") if not path.name.startswith("libpyo3_no_macros_rlib-")),
-        key=lambda path: path.name,
-    )
+def deterministic_dependencies(libraries: list[Path], destination: Path) -> str:
     if not libraries:
-        raise RuntimeError(f"Cargo emitted no Rust libraries in {deps}")
+        raise RuntimeError("Cargo emitted no dependency Rust libraries")
     pyo3 = [path for path in libraries if path.name.startswith("libpyo3-")]
     if len(pyo3) != 1:
         raise RuntimeError(f"expected one PyO3 rlib; found {[path.name for path in pyo3]}")
@@ -652,7 +644,7 @@ def make_notices(output: Path, assets: dict[str, object]) -> None:
         "This directory accompanies the browser compiler assets. It includes",
         "the exact source archives and license files listed in SHA256SUMS.",
         "",
-        "Rust 1.93.0 is distributed under MIT OR Apache-2.0. Its bundled",
+        "Rust 1.100.0 is distributed under MIT OR Apache-2.0. Its bundled",
         "COPYRIGHT and full component notices are preserved in this directory.",
         "PyO3 0.30.1 and every locked Rust dependency retain their license",
         "files. v86, SeaBIOS, the browser WASI shim, Linux, BusyBox, and LLD",
@@ -898,15 +890,14 @@ def copy_cargo_notices(
     output: Path,
     cargo_home: Path,
     notice_pins: list[dict[str, object]],
-    target_dir: Path,
+    libraries: list[Path],
 ) -> list[Path]:
     copied = []
     registries = list((cargo_home / "registry" / "src").glob("*"))
-    target_deps = target_dir / "wasm32-unknown-emscripten" / "debug" / "deps"
     for item in notice_pins:
         crate = str(item["crate"])
         library_prefix = f"lib{crate.rsplit('-', 1)[0].replace('-', '_')}-"
-        if not any(path.name.startswith(library_prefix) and path.suffix == ".rlib" for path in target_deps.glob("lib*.rlib")):
+        if not any(path.name.startswith(library_prefix) for path in libraries):
             continue
         relative = str(item["file"])
         matches = [root / crate / relative for root in registries if (root / crate / relative).is_file()]
@@ -951,63 +942,64 @@ def verify_debian_source_descriptors(
                 raise RuntimeError(f"Debian source descriptor does not match pinned source: {name}: {source_name}")
 
 
-def compile_pyo3(scratch: Path, cache: Path, rustc: str | None, cargo: str | None) -> Path:
+def cargo_rlibs(messages: str, target_root: Path) -> list[Path]:
+    libraries = set()
+    target_root = target_root.resolve()
+    for line in messages.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        message = json.loads(line)
+        if message.get("reason") != "compiler-artifact":
+            continue
+        artifact_target = message.get("target", {})
+        if artifact_target.get("name") == "pyo3_no_macros_rlib":
+            # This local anchor only forces Cargo to build PyO3. Its archive
+            # contains a randomized CGU and is not a runtime dependency.
+            continue
+        for filename in message.get("filenames", []):
+            path = Path(filename)
+            if path.suffix != ".rlib":
+                continue
+            path = path.resolve()
+            if path.is_relative_to(target_root):
+                libraries.add(path)
+    return sorted(libraries, key=lambda path: path.name)
+
+
+def pyo3_toolchain(cache: Path, rustc: str | None, cargo: str | None) -> tuple[str, str, Path | None]:
     rustup_home = None
     if not rustc or not cargo:
         rustup = shutil.which("rustup")
         if not rustup:
-            raise RuntimeError("rustup is required to provision the pinned private Rust 1.93.0 toolchain")
+            raise RuntimeError("rustup is required to provision the pinned private Rust 1.100.0 toolchain")
         rustup_home = cache / "rustup-home"
         cargo_home = cache / "cargo-home"
         tool_env = os.environ.copy()
         tool_env.update({"RUSTUP_HOME": str(rustup_home), "CARGO_HOME": str(cargo_home)})
         subprocess.run(
-            [rustup, "toolchain", "install", "1.93.0", "--profile", "minimal", "--target", "wasm32-unknown-emscripten", "--no-self-update"],
+            [rustup, "toolchain", "install", "1.100.0", "--profile", "minimal", "--target", "wasm32-unknown-emscripten", "--no-self-update"],
             env=tool_env,
             check=True,
         )
-        tool_bin = rustup_home / "toolchains" / "1.93.0-x86_64-unknown-linux-gnu" / "bin"
+        tool_bin = rustup_home / "toolchains" / "1.100.0-x86_64-unknown-linux-gnu" / "bin"
         rustc = rustc or str(tool_bin / "rustc")
         cargo = cargo or str(tool_bin / "cargo")
-    cargo_home = cache / "cargo-home"
     version = subprocess.run([rustc, "--version"], check=True, capture_output=True, text=True).stdout.strip()
-    if not version.startswith("rustc 1.93.0 "):
-        raise RuntimeError(f"PyO3 asset build requires rustc 1.93.0, found {version}")
-    emcc = shutil.which("emcc")
-    if not emcc:
-        raise RuntimeError("Emscripten 5.0.3 environment missing: emcc is not on PATH")
-    emcc_version = subprocess.run([emcc, "--version"], check=True, capture_output=True, text=True).stdout
-    if "5.0.3" not in emcc_version:
-        raise RuntimeError("PyO3 asset build requires Emscripten 5.0.3")
-    target = scratch / "cargo-target"
+    if not version.startswith("rustc 1.100.0 "):
+        raise RuntimeError(f"PyO3 asset build requires rustc 1.100.0, found {version}")
+    return rustc, cargo, rustup_home
+
+
+def pyo3_build_environment(
+    scratch: Path,
+    target: Path,
+    cargo_home: Path,
+    rustc: str,
+    rustup_home: Path | None,
+) -> dict[str, str]:
     env = os.environ.copy()
-    env.update(
-        {
-            "CARGO_HOME": str(cargo_home),
-            "CARGO_TARGET_DIR": str(target),
-            "RUSTC": rustc,
-            "RUSTUP_AUTO_INSTALL": "0",
-            "CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS": "-C link-arg=-sSIDE_MODULE=2 -C link-arg=-sWASM_BIGINT",
-            "CARGO_PROFILE_DEV_DEBUG": "0",
-            "PYO3_CROSS": "1",
-            "PYO3_CROSS_PYTHON_VERSION": "3.14",
-            "CARGO_BUILD_JOBS": "2",
-            "TMPDIR": str(scratch),
-        }
-    )
-    if rustup_home is not None:
-        env["RUSTUP_HOME"] = str(rustup_home)
-        env["RUSTUP_TOOLCHAIN"] = "1.93.0"
-    # Cargo translates both build.* and target.* environment variables into
-    # higher-precedence config. Remove caller overrides, then set only the
-    # flags and concurrency this browser artifact was qualified with.
     for key in tuple(env):
-        if key.startswith(("CARGO_BUILD_", "CARGO_TARGET_", "CARGO_PROFILE_")):
-            env.pop(key)
-        elif key.startswith("PYO3_") and key not in {
-            "PYO3_CROSS",
-            "PYO3_CROSS_PYTHON_VERSION",
-        }:
+        if key.startswith(("CARGO_BUILD_", "CARGO_TARGET_", "CARGO_PROFILE_", "PYO3_")):
             env.pop(key)
     for key in (
         "LD_PRELOAD",
@@ -1017,20 +1009,56 @@ def compile_pyo3(scratch: Path, cache: Path, rustc: str | None, cargo: str | Non
         "RUSTFLAGS",
     ):
         env.pop(key, None)
-    env["CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS"] = (
-        "-C link-arg=-sSIDE_MODULE=2 -C link-arg=-sWASM_BIGINT"
+    env.update(
+        {
+            "CARGO_HOME": str(cargo_home),
+            "CARGO_TARGET_DIR": str(target),
+            "CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS": (
+                "-C link-arg=-sSIDE_MODULE=2 -C link-arg=-sWASM_BIGINT"
+            ),
+            "CARGO_BUILD_JOBS": "2",
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_PROFILE_DEV_DEBUG": "0",
+            "RUSTC": rustc,
+            "RUSTUP_AUTO_INSTALL": "0",
+            "PYO3_CROSS": "1",
+            "PYO3_CROSS_PYTHON_VERSION": "3.14",
+            "TMPDIR": str(scratch),
+        }
     )
-    env["CARGO_BUILD_JOBS"] = "2"
-    env["CARGO_INCREMENTAL"] = "0"
-    env["CARGO_PROFILE_DEV_DEBUG"] = "0"
-    env["CARGO_TARGET_DIR"] = str(target)
-    subprocess.run(
-        [cargo, "build", "--manifest-path", str(ROOT / "compiler" / "Cargo.toml"), "--target", "wasm32-unknown-emscripten", "--locked"],
+    if rustup_home is not None:
+        env.update({"RUSTUP_HOME": str(rustup_home), "RUSTUP_TOOLCHAIN": "1.100.0"})
+    return env
+
+
+def compile_pyo3(scratch: Path, cache: Path, rustc: str | None, cargo: str | None) -> list[Path]:
+    rustc, cargo, rustup_home = pyo3_toolchain(cache, rustc, cargo)
+    emcc = shutil.which("emcc")
+    if not emcc:
+        raise RuntimeError("Emscripten 5.0.3 environment missing: emcc is not on PATH")
+    emcc_version = subprocess.run([emcc, "--version"], check=True, capture_output=True, text=True).stdout
+    if "5.0.3" not in emcc_version:
+        raise RuntimeError("PyO3 asset build requires Emscripten 5.0.3")
+    target = scratch / "cargo-target"
+    env = pyo3_build_environment(scratch, target, cache / "cargo-home", rustc, rustup_home)
+    result = subprocess.run(
+        [
+            cargo,
+            "build",
+            "--manifest-path",
+            str(ROOT / "compiler" / "Cargo.toml"),
+            "--target",
+            "wasm32-unknown-emscripten",
+            "--locked",
+            "--message-format=json-render-diagnostics",
+        ],
         cwd=ROOT,
         env=env,
+        stdout=subprocess.PIPE,
+        text=True,
         check=True,
     )
-    return target
+    return cargo_rlibs(result.stdout, target / "wasm32-unknown-emscripten")
 
 
 def build(args: argparse.Namespace) -> None:
@@ -1117,7 +1145,7 @@ def build(args: argparse.Namespace) -> None:
         for name in ("assets.json", "prepare-vm.py", "VM_BUILD.md"):
             shutil.copyfile(ROOT / "compiler" / name, output / name)
         for name in (
-            "linux-6.8.12.config",
+            "linux-7.3.6.config",
             "busybox-1.36.1.config",
             "seabios-default.config",
             "init",
@@ -1139,10 +1167,10 @@ def build(args: argparse.Namespace) -> None:
         }
 
         runtime_chunks = chunks(runtime, output, "runtime")
-        target_dir = compile_pyo3(scratch, cache, args.rustc, args.cargo)
-        copy_cargo_notices(output, cache / "cargo-home", pins.get("cargo_notices", []), target_dir)
+        libraries = compile_pyo3(scratch, cache, args.rustc, args.cargo)
+        copy_cargo_notices(output, cache / "cargo-home", pins.get("cargo_notices", []), libraries)
         dependencies_gz = scratch / "dependencies.tar.gz"
-        pyo3_rlib = deterministic_dependencies(target_dir, dependencies_gz)
+        pyo3_rlib = deterministic_dependencies(libraries, dependencies_gz)
         dependencies_chunks = chunks(dependencies_gz, output, "dependencies")
 
         linker_gz = scratch / "linker.wasm.gz"
@@ -1152,9 +1180,9 @@ def build(args: argparse.Namespace) -> None:
         linker_chunks = chunks(linker_gz, output, "linker")
 
         manifest = {
-            "rust_version": "1.93.0",
+            "rust_version": "1.100.0",
             "pyo3_version": "0.30.1",
-            "pyodide_version": "314.0.7",
+            "pyodide_version": "314.0.8",
             "target": "wasm32-unknown-emscripten",
             "memory_bytes": 1073741824,
             "v86": v86_manifest,

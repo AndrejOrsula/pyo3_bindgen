@@ -29,9 +29,8 @@ matrix, so the script and CI can never drift apart.
   --require-heavy  fail instead of skipping when a heavy package is not importable
   -h, --help       Show this help.
 
-The heavy tier needs:
-  python -m pip install numpy==2.2.4 pandas==2.3.3 scipy==1.15.3 \
-      PyYAML==6.0.2 requests==2.32.3 gymnasium==1.3.0
+The heavy tier needs the packages in scripts/compile-sweep-requirements.txt:
+  python -m pip install -r scripts/compile-sweep-requirements.txt
 
 Environment:
   CARGO_BIN                      cargo binary (default: cargo)

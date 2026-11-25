@@ -2882,8 +2882,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         normalized_embedded_python_action.contains("using: composite")
             && normalized_embedded_python_action
                 .contains("uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884",)
-            && normalized_embedded_python_action.contains("version: \"0.12.10\""),
-        "embedded Python composite action must use the pinned setup-uv 0.12.10 dependency"
+            && normalized_embedded_python_action.contains("version: \"0.13.10\""),
+        "embedded Python composite action must use the pinned setup-uv 0.13.10 dependency"
     );
     for required in [
         "mktemp -d \"${RUNNER_TEMP}/embedded-python.XXXXXX\"",
@@ -2986,7 +2986,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         workflow_job_steps(cargo_deny_job).iter().any(|step| {
             step["uses"].as_str()
                 == Some("taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91")
-                && step["with"]["tool"].as_str() == Some("cargo-deny@0.20.2")
+                && step["with"]["tool"].as_str() == Some("cargo-deny@0.22.1")
         }),
         "cargo-deny must use the existing pinned native installer and version"
     );
@@ -3316,7 +3316,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check --locked --features numpy,num-complex --lib -p pyo3_bindgen",
         "cargo check --locked --all-features --bin pyo3_bindgen -p pyo3_bindgen_cli",
         "pyo3/abi3-py310",
-        "cargo-hack@0.6.45",
+        "cargo-hack@0.6.46",
         "feature-powerset",
         "--locked",
     ] {
@@ -3823,7 +3823,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "Cargo.toml.fixture",
         "Cargo.lock.fixture",
         "taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31",
-        "tool: cargo-deny@0.20.2",
+        "tool: cargo-deny@0.22.1",
         "--all-features --config deny.toml",
         "check --allow license-exception-not-encountered advisories bans licenses sources",
     ] {

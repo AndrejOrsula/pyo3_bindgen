@@ -3,7 +3,7 @@ name = "pyo3_no_macros_rlib"
 version = "0.1.0"
 edition = "2024"
 publish = false
-rust-version = "1.93.0"
+rust-version = "1.100.0"
 
 [lib]
 crate-type = ["rlib"]

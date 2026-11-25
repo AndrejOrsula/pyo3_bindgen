@@ -15,7 +15,6 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +22,7 @@ COMPILER_DIR = Path(__file__).resolve().parent
 PINS_PATH = COMPILER_DIR / "assets.json"
 REPRO_EPOCH = 1_767_225_600  # 2026-01-01T00:00:00Z
 KBUILD_TIMESTAMP = "Thu Jan  1 00:00:00 UTC 2026"
-SEABIOS_VERSION = "rel-1.16.2-0-gea1b7a0"
+SEABIOS_VERSION = "rel-1.17.0-0-gb52ca86"
 SEABIOS_EXTRAVERSION = "-pyo3-browser-v1"
 BUILD_OVERRIDE_NAMES = frozenset({
     "ARCH", "AS", "ASFLAGS", "AR", "CC", "CFLAGS", "CLANG_TRIPLE", "CPP",
@@ -51,11 +50,11 @@ BUILD_OVERRIDE_PREFIXES = ("KBUILD_", "KCONFIG_", "CONFIG_")
 # copyright files remain available in the cache; none of these tools ship in VM.
 TOOL_PINS: dict[str, dict[str, str | int]] = {
     "acpica-tools": {
-        "file": "acpica-tools_20200925-6_amd64.deb",
-        "url": "https://archive.ubuntu.com/ubuntu/pool/universe/a/acpica-unix/acpica-tools_20200925-6_amd64.deb",
-        "sha256": "3a7ad820f8c35d392176f91a1e293e346f45df5cb516f2e551f87915bc3c7d08",
-        "bytes": 899738,
-        "version": "20200925-6",
+        "file": "acpica-tools_20230628-1_amd64.deb",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/universe/a/acpica-unix/acpica-tools_20230628-1_amd64.deb",
+        "sha256": "1282c3e0f5f3e53759350e98e68b96bf31d1f381aaf1e0abdbd750f7a131841c",
+        "bytes": 919728,
+        "version": "20230628-1",
     },
     "bison": {
         "file": "bison_3.8.2+dfsg-1ubuntu0.22.04.1_amd64.deb",
@@ -72,11 +71,11 @@ TOOL_PINS: dict[str, dict[str, str | int]] = {
         "version": "2.6.4-8build2",
     },
     "libsigsegv2": {
-        "file": "libsigsegv2_2.13-1ubuntu3_amd64.deb",
-        "url": "https://archive.ubuntu.com/ubuntu/pool/main/libs/libsigsegv/libsigsegv2_2.13-1ubuntu3_amd64.deb",
-        "sha256": "894fcb0804df54dca59edbd0860d6f3eeac25d1555aebd3fa99d80665969f891",
-        "bytes": 14612,
-        "version": "2.13-1ubuntu3",
+        "file": "libsigsegv2_2.14-1ubuntu2_amd64.deb",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/main/libs/libsigsegv/libsigsegv2_2.14-1ubuntu2_amd64.deb",
+        "sha256": "889f338bea4ebfd999939d946da4ac0a45668264a5aae78e023feeb0529505b8",
+        "bytes": 15042,
+        "version": "2.14-1ubuntu2",
     },
     "m4": {
         "file": "m4_1.4.18-5ubuntu2_amd64.deb",
@@ -402,24 +401,139 @@ def clean_build_env(tool_info: dict[str, Any], scratch: Path) -> dict[str, str]:
     return env
 
 
-def build(args: argparse.Namespace) -> dict[str, Any]:
-    pins = json.loads(PINS_PATH.read_text(encoding="utf-8"))
-    if not isinstance(pins, dict):
-        raise RuntimeError("compiler assets pins must be a JSON object")
-    cache = args.cache_dir.resolve()
-    output = args.output_dir.resolve()
+def build_seabios(
+    archive: Path, config: Path, scratch: Path, env: dict[str, str],
+    log_dir: Path, make: str, jobs: int,
+) -> Path:
+    source = unpack(archive, scratch / "seabios", "-xzf", env, log_dir, "extract-seabios")
+    shutil.copyfile(config, source / ".config")
+    (source / ".version").write_text(SEABIOS_VERSION + "\n", encoding="ascii")
+    python_link = scratch / "tool-bin" / "python"
+    python_link.unlink(missing_ok=True)
+    python_link.symlink_to(Path(sys.executable))
+    run_checked([make, "olddefconfig"], source, env, "seabios-config", log_dir)
+    run_checked(
+        [make, f"EXTRAVERSION={SEABIOS_EXTRAVERSION}", f"-j{jobs}"],
+        source, env, "seabios-build", log_dir,
+    )
+    bios = source / "out" / "bios.bin"
+    if not bios.is_file() or bios.stat().st_size != 262144:
+        raise RuntimeError("SeaBIOS output missing or not the expected 256 KiB image")
+    bios_bytes = bios.read_bytes()
+    if (SEABIOS_VERSION + SEABIOS_EXTRAVERSION).encode("ascii") not in bios_bytes:
+        raise RuntimeError("SeaBIOS output lacks the pinned deterministic build version")
+    if re.search(rb"\?-\d{8}_\d{6}-", bios_bytes):
+        raise RuntimeError("SeaBIOS output embeds a nondeterministic timestamp")
+    return bios
+
+
+def build_linux_kernel(
+    archive: Path, config: Path, source_dir: Path, env: dict[str, str],
+    log_dir: Path, make: str, jobs: int,
+) -> tuple[Path, str, str]:
+    source = unpack(archive, source_dir, "-xJf", env, log_dir, "extract-linux")
+    shutil.copyfile(config, source / ".config")
+    config_hash = sha256(source / ".config")
+    run_checked(
+        [make, "ARCH=i386", "RUSTC=false", "olddefconfig"],
+        source, env, "kernel-config", log_dir,
+    )
+    effective_config_hash = sha256(source / ".config")
+    run_checked(
+        [make, "-s", "ARCH=i386", "RUSTC=false", f"-j{jobs}", "bzImage"],
+        source, env, "kernel-build", log_dir,
+    )
+    kernel = source / "arch/x86/boot/bzImage"
+    if not kernel.is_file():
+        raise RuntimeError("Linux build did not produce arch/x86/boot/bzImage")
+    return kernel, config_hash, effective_config_hash
+
+
+def verify_static_i386_elf(
+    binary: Path, source: Path, env: dict[str, str], log_dir: Path,
+    label: str, error_message: str,
+) -> None:
+    elf = run_checked(
+        ["readelf", "-h", "-l", str(binary)], source, env, label, log_dir,
+    )
+    if "ELF32" not in elf or "Intel 80386" not in elf or "INTERP" in elf:
+        raise RuntimeError(error_message)
+
+
+def build_initramfs(rootfs: Path, init_source: Path, destination: Path, epoch: int) -> None:
+    for directory in ("dev", "proc", "sys", "tmp", "mnt"):
+        (rootfs / directory).mkdir(parents=True, exist_ok=True)
+    init = rootfs / "init"
+    shutil.copyfile(init_source, init)
+    init.chmod(0o755)
+    for applet in ("sh", "tar", "gzip", "cp", "chmod", "rm", "cat", "mount", "mkdir"):
+        candidate = rootfs / "bin" / applet
+        if not candidate.is_symlink() or os.readlink(candidate) != "busybox":
+            raise RuntimeError(f"required BusyBox applet is not installed: {applet}")
+    set_fixed_mtime(rootfs, epoch)
+    write_newc(rootfs, destination, epoch)
+
+
+def prepare_output_dirs(cache_dir: Path, output_dir: Path) -> tuple[Path, Path]:
+    cache = cache_dir.resolve()
+    output = output_dir.resolve()
     if output == cache or output in cache.parents or cache in output.parents:
         raise RuntimeError("--cache-dir and --output-dir must not overlap")
     cache.mkdir(parents=True, exist_ok=True)
     if output.exists() and any(output.iterdir()):
         raise RuntimeError(f"output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
+    return cache, output
+
+
+def build_busybox(
+    archive: Path, config: Path, source_dir: Path, rootfs: Path,
+    wrapper: Path, env: dict[str, str], log_dir: Path, make: str, jobs: int,
+) -> tuple[str, str]:
+    source = unpack(archive, source_dir, "-xjf", env, log_dir, "extract-busybox")
+    shutil.copyfile(config, source / ".config")
+    config_hash = sha256(source / ".config")
+    run_checked(
+        [make, "ARCH=i386", "oldconfig"], source, env,
+        "busybox-config", log_dir, stdin=b"\n" * 2048,
+    )
+    effective_config_hash = sha256(source / ".config")
+    run_checked(
+        [make, "ARCH=i386", f"CC={wrapper}", f"-j{jobs}"],
+        source, env, "busybox-build", log_dir,
+    )
+    busybox = source / "busybox"
+    if not busybox.is_file():
+        raise RuntimeError("BusyBox build did not produce busybox")
+    verify_static_i386_elf(
+        busybox, source, env, log_dir, "busybox-elf",
+        "BusyBox must be a static ELF32 i386 binary",
+    )
+    run_checked(
+        [make, "ARCH=i386", f"CC={wrapper}", f"CONFIG_PREFIX={rootfs}", "install"],
+        source, env, "busybox-install", log_dir,
+    )
+    installed_busybox = rootfs / "bin" / "busybox"
+    if not installed_busybox.is_file() or sha256(installed_busybox) != sha256(busybox):
+        raise RuntimeError("installed BusyBox differs from the verified build output")
+    verify_static_i386_elf(
+        installed_busybox, source, env, log_dir, "busybox-installed-elf",
+        "installed BusyBox must be a static ELF32 i386 binary",
+    )
+    return config_hash, effective_config_hash
+
+
+def build(args: argparse.Namespace) -> dict[str, Any]:
+    pins = json.loads(PINS_PATH.read_text(encoding="utf-8"))
+    if not isinstance(pins, dict):
+        raise RuntimeError("compiler assets pins must be a JSON object")
+    cache, output = prepare_output_dirs(args.cache_dir, args.output_dir)
 
     source_inputs: dict[str, tuple[Path, dict[str, Any]]] = {
         name: source_input(name, pins, cache) for name in ("linux", "busybox", "seabios")
     }
     local_names = {
-        "kernel_config": "linux-6.8.12.config",
+        "kernel_config": "linux-7.3.6.config",
         "busybox_config": "busybox-1.36.1.config",
         "init": "init",
         "seabios_config": "seabios-default.config",
@@ -440,83 +554,24 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         jobs = min(16, max(1, os.cpu_count() or 1))
         host_paths = host["paths"]
 
-        bios_dir = scratch / "seabios"
-        bios_source = unpack(source_inputs["seabios"][0], bios_dir, "-xzf", env, log_dir, "extract-seabios")
-        shutil.copyfile(local_inputs["seabios_config"][0], bios_source / ".config")
-        (bios_source / ".version").write_text(SEABIOS_VERSION + "\n", encoding="ascii")
-        (scratch / "tool-bin" / "python").unlink(missing_ok=True)
-        (scratch / "tool-bin" / "python").symlink_to(Path(sys.executable))
-        run_checked([host_paths["make"], "olddefconfig"], bios_source, env, "seabios-config", log_dir)
-        run_checked(
-            [host_paths["make"], f"EXTRAVERSION={SEABIOS_EXTRAVERSION}", f"-j{jobs}"],
-            bios_source, env, "seabios-build", log_dir,
+        bios = build_seabios(
+            source_inputs["seabios"][0], local_inputs["seabios_config"][0],
+            scratch, env, log_dir, host_paths["make"], jobs,
         )
-        bios = bios_source / "out" / "bios.bin"
-        if not bios.is_file() or bios.stat().st_size != 262144:
-            raise RuntimeError("SeaBIOS output missing or not the expected 256 KiB image")
-        bios_bytes = bios.read_bytes()
-        if (SEABIOS_VERSION + SEABIOS_EXTRAVERSION).encode("ascii") not in bios_bytes:
-            raise RuntimeError("SeaBIOS output lacks the pinned deterministic build version")
-        if re.search(rb"\?-\d{8}_\d{6}-", bios_bytes):
-            raise RuntimeError("SeaBIOS output embeds a nondeterministic timestamp")
-
-        kernel_dir = scratch / "linux"
-        kernel_source = unpack(source_inputs["linux"][0], kernel_dir, "-xJf", env, log_dir, "extract-linux")
-        shutil.copyfile(local_inputs["kernel_config"][0], kernel_source / ".config")
-        kernel_config_hash = sha256(kernel_source / ".config")
-        run_checked([host_paths["make"], "ARCH=i386", "olddefconfig"], kernel_source, env, "kernel-config", log_dir)
-        effective_kernel_config_hash = sha256(kernel_source / ".config")
-        run_checked([host_paths["make"], "-s", "ARCH=i386", f"-j{jobs}", "bzImage"], kernel_source, env, "kernel-build", log_dir)
-        kernel = kernel_source / "arch/x86/boot/bzImage"
-        if not kernel.is_file():
-            raise RuntimeError("Linux build did not produce arch/x86/boot/bzImage")
-
-        busybox_dir = scratch / "busybox"
-        busybox_source = unpack(source_inputs["busybox"][0], busybox_dir, "-xjf", env, log_dir, "extract-busybox")
-        shutil.copyfile(local_inputs["busybox_config"][0], busybox_source / ".config")
-        busybox_config_hash = sha256(busybox_source / ".config")
-        run_checked(
-            [host_paths["make"], "ARCH=i386", "oldconfig"], busybox_source, env,
-            "busybox-config", log_dir, stdin=b"\n" * 2048,
+        kernel, kernel_config_hash, effective_kernel_config_hash = build_linux_kernel(
+            source_inputs["linux"][0], local_inputs["kernel_config"][0],
+            scratch / "linux", env, log_dir, host_paths["make"], jobs,
         )
-        effective_busybox_config_hash = sha256(busybox_source / ".config")
+
         wrapper = COMPILER_DIR / "provenance" / "zig-cc"
-        run_checked(
-            [host_paths["make"], "ARCH=i386", f"CC={wrapper}", f"-j{jobs}"],
-            busybox_source, env, "busybox-build", log_dir,
-        )
-        busybox = busybox_source / "busybox"
-        if not busybox.is_file():
-            raise RuntimeError("BusyBox build did not produce busybox")
-        elf = run_checked(["readelf", "-h", "-l", str(busybox)], busybox_source, env, "busybox-elf", log_dir)
-        if "ELF32" not in elf or "Intel 80386" not in elf or "INTERP" in elf:
-            raise RuntimeError("BusyBox must be a static ELF32 i386 binary")
         rootfs = scratch / "rootfs"
-        run_checked(
-            [host_paths["make"], "ARCH=i386", f"CC={wrapper}", f"CONFIG_PREFIX={rootfs}", "install"],
-            busybox_source, env, "busybox-install", log_dir,
+        busybox_config_hash, effective_busybox_config_hash = build_busybox(
+            source_inputs["busybox"][0], local_inputs["busybox_config"][0],
+            scratch / "busybox", rootfs, wrapper, env, log_dir,
+            host_paths["make"], jobs,
         )
-        installed_busybox = rootfs / "bin" / "busybox"
-        if not installed_busybox.is_file() or sha256(installed_busybox) != sha256(busybox):
-            raise RuntimeError("installed BusyBox differs from the verified build output")
-        installed_elf = run_checked(
-            ["readelf", "-h", "-l", str(installed_busybox)], busybox_source, env,
-            "busybox-installed-elf", log_dir,
-        )
-        if "ELF32" not in installed_elf or "Intel 80386" not in installed_elf or "INTERP" in installed_elf:
-            raise RuntimeError("installed BusyBox must be a static ELF32 i386 binary")
-        for directory in ("dev", "proc", "sys", "tmp", "mnt"):
-            (rootfs / directory).mkdir(parents=True, exist_ok=True)
-        init = rootfs / "init"
-        shutil.copyfile(local_inputs["init"][0], init)
-        init.chmod(0o755)
-        for applet in ("sh", "tar", "gzip", "cp", "chmod", "rm", "cat", "mount", "mkdir"):
-            candidate = rootfs / "bin" / applet
-            if not candidate.is_symlink() or os.readlink(candidate) != "busybox":
-                raise RuntimeError(f"required BusyBox applet is not installed: {applet}")
-        set_fixed_mtime(rootfs, REPRO_EPOCH)
         initrd_path = scratch / "initramfs.cpio.gz"
-        write_newc(rootfs, initrd_path, REPRO_EPOCH)
+        build_initramfs(rootfs, local_inputs["init"][0], initrd_path, REPRO_EPOCH)
 
         result_paths = {
             "seabios-built.bin": bios,
@@ -559,8 +614,8 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
                 "busybox_config_before_oldconfig_sha256": busybox_config_hash,
             },
             "commands": [
-                "SeaBIOS: pin .version=rel-1.16.2-0-gea1b7a0 && make olddefconfig && make EXTRAVERSION=-pyo3-browser-v1 -jN",
-                "Linux: make ARCH=i386 olddefconfig && make -s ARCH=i386 -jN bzImage",
+                "SeaBIOS: pin .version=rel-1.17.0-0-gb52ca86 && make olddefconfig && make EXTRAVERSION=-pyo3-browser-v1 -jN",
+                "Linux: make ARCH=i386 RUSTC=false olddefconfig && make -s ARCH=i386 RUSTC=false -jN bzImage",
                 "BusyBox: make ARCH=i386 oldconfig && make ARCH=i386 CC=provenance/zig-cc -jN && make ARCH=i386 CC=provenance/zig-cc CONFIG_PREFIX=<rootfs> install",
                 "initramfs: sorted newc entries (uid/gid 0, fixed epoch) then gzip -n -9",
             ],
