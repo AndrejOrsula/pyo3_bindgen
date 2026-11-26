@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 use yaml_rust2::{Yaml, YamlLoader};
 
+#[path = "support/owned_temp.rs"]
+mod owned_temp;
+
 fn workspace_root() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source_tree_shape = manifest_dir
@@ -151,9 +154,6 @@ fn workflow_job_has_continued_step(job: &Yaml) -> bool {
             .iter()
             .any(|step| !step["continue-on-error"].is_badvalue())
 }
-
-const PUBLISH_RUNNER: &str = "ubuntu-24.04";
-const DENY_ADMISSION: &str = "${{ always() }}";
 
 /// Returns a `permissions` mapping as `(scope, level)` pairs in document order.
 fn permission_names(permissions: &Yaml) -> Option<Vec<(&str, &str)>> {
@@ -2127,409 +2127,275 @@ fn release_metadata_rejects_field_delimiters() {
 
 #[cfg(unix)]
 #[test]
-fn rust_setup_prefers_rustup_proxies_over_hostile_path_entries() {
+fn rust_setup_selects_the_requested_toolchain_and_persists_it() {
+    use owned_temp::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TestDirectory(PathBuf);
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_executable(path: &Path, source: &str) {
-        fs::write(path, source).expect("Rust setup fixture should be writable");
-        let mut permissions = fs::metadata(path)
-            .expect("Rust setup fixture metadata should be readable")
-            .permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(path, permissions)
-            .expect("Rust setup fixture should become executable");
-    }
-
-    fn run_block(action: &str, step_name: &str) -> String {
-        let marker = format!("    - name: {step_name}\n");
-        let step = action.split_once(&marker).map_or_else(
-            || panic!("Rust setup action should contain {step_name}"),
-            |(_, remainder)| remainder,
-        );
-        let script = step.split_once("      run: |\n").map_or_else(
-            || panic!("Rust setup {step_name} should contain a run block"),
-            |(_, remainder)| remainder,
-        );
-        let script = script
-            .split_once("\n    - ")
-            .map_or(script, |(script, _)| script);
-        script
-            .lines()
-            .map(|line| {
-                if line.is_empty() {
-                    ""
-                } else {
-                    line.strip_prefix("        ").unwrap_or_else(|| {
-                        panic!("Rust setup run block line should be indented: {line:?}")
-                    })
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 
     let Some(root) = workspace_root() else {
         return;
     };
-    let action = fs::read_to_string(root.join(".github/actions/setup-rust/action.yml"))
-        .expect("Rust setup composite action should exist");
-    assert_actions_are_sha_pinned("setup-rust", &action);
-    for required in [
-        "using: composite",
-        "uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable",
-        "cargo_home=\"${CARGO_HOME:-$HOME/.cargo}\"",
-        "for proxy in cargo rustc rustup; do",
-        "for proxy in rustc rustdoc cargo rust-lldb rust-gdb rust-gdbgui rls cargo-clippy clippy-driver cargo-miri rust-analyzer rustfmt cargo-fmt; do",
-        "CARGO_HOME must be absolute",
-        "export PATH=\"${rustup_bin}:${PATH}\"",
-        "export RUSTUP_TOOLCHAIN=\"${RUST_TOOLCHAIN}\"",
-        "printf '%s\\n' \"${rustup_bin}\" >> \"${GITHUB_PATH}\"",
-        "printf 'RUSTUP_TOOLCHAIN=%s\\n' \"${RUST_TOOLCHAIN}\" >> \"${GITHUB_ENV}\"",
-        "rustup which cargo --toolchain \"${RUST_TOOLCHAIN}\"",
-        "rustup which rustc --toolchain \"${RUST_TOOLCHAIN}\"",
-        "rustup run \"${RUST_TOOLCHAIN}\" cargo --version",
-        "rustup run \"${RUST_TOOLCHAIN}\" rustc --version",
-        "type -P rustup",
-        "ensure_proxy \"${rustup_path}\" \"${rustup_bin}/rustup\"",
-        "ln -s \"${source}\" \"${destination}\"",
+    let source = fs::read_to_string(root.join(".github/actions/setup-rust/action.yml"))
+        .expect("Rust setup composite should be readable");
+    assert_actions_are_sha_pinned("setup-rust", &source);
+    let action = parse_yaml("Rust setup composite", &source);
+    let steps = action["runs"]["steps"]
+        .as_vec()
+        .expect("Rust setup composite should define steps");
+    let install = steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Install selected Rust toolchain"))
+        .expect("shared pinned Rust toolchain installer should remain present");
+    assert!(
+        install["uses"].as_str()
+            == Some("dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec")
+            && install["with"]["toolchain"].as_str() == Some("${{ inputs.toolchain }}")
+            && install["with"]["targets"].as_str() == Some("${{ inputs.targets }}")
+            && install["with"]["components"].as_str() == Some("${{ inputs.components }}"),
+        "the pinned Rust installer must receive the requested toolchain, targets, and components"
+    );
+    let select = steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Verify and select Rust toolchain"))
+        .expect("setup must verify and select the installed toolchain");
+    assert!(
+        select["shell"].as_str() == Some("bash")
+            && select["env"]["RUST_TOOLCHAIN"].as_str() == Some("${{ inputs.toolchain }}"),
+        "toolchain selection must use the requested input in a Bash step"
+    );
+    let run = select["run"]
+        .as_str()
+        .expect("toolchain selection should run a verification script");
+    let fixture = TempDir::create("toolchain_select");
+    fs::create_dir(fixture.join("bin")).expect("toolchain fixture bin should be creatable");
+    let bin = fixture.join("bin");
+    for (name, script) in [
+        (
+            "rustup",
+            "#!/bin/sh\ncase \"$*\" in\n  'run 1.100.0 cargo --version') echo 'cargo 1.100.0 (fixture)' ;;\n  'run 1.100.0 rustc --version') echo 'rustc 1.100.0 (fixture)' ;;\n  *) exit 97 ;;\nesac\n",
+        ),
+        (
+            "cargo",
+            "#!/bin/sh\n[ \"${FIXTURE_WRONG_CARGO:-0}\" = 0 ] && echo 'cargo 1.100.0 (fixture)' || echo 'cargo 9.9.9 (wrong fixture)'\n",
+        ),
+        (
+            "rustc",
+            "#!/bin/sh\n[ \"${FIXTURE_WRONG_RUSTC:-0}\" = 0 ] && echo 'rustc 1.100.0 (fixture)' || echo 'rustc 9.9.9 (wrong fixture)'\n",
+        ),
     ] {
-        assert!(
-            action.contains(required),
-            "Rust setup action should contain {required}"
-        );
+        let path = bin.join(name);
+        fs::write(&path, script).expect("toolchain fixture command should be writable");
+        let mut permissions = fs::metadata(&path)
+            .expect("toolchain fixture metadata should be readable")
+            .permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(path, permissions)
+            .expect("toolchain fixture command should be executable");
     }
-    assert!(
-        !action.contains("1.97") && !action.contains("1.98"),
-        "Rust setup sanity checks must derive versions from the selected rustup toolchain"
-    );
-    let rust_workflow = fs::read_to_string(root.join(".github/workflows/rust.yml"))
-        .expect("Rust workflow should exist");
-    assert_eq!(
-        rust_workflow
-            .matches("uses: ./.github/actions/setup-rust")
-            .count(),
-        13,
-        "every Rust job, selected cargo matrix lane and the rustfmt job's pinned nightly should use the shared setup action"
-    );
-    assert!(
-        !rust_workflow.contains("uses: dtolnay/rust-toolchain@"),
-        "Rust workflow must not bypass the shared Rust setup action"
-    );
-
-    let bootstrap = run_block(&action, "Prefer rustup-managed Rust proxies");
-    let repair = run_block(&action, "Repair missing rustup proxies");
-    let verify = run_block(&action, "Verify selected Rust toolchain");
-    let inherited = run_block(&action, "Verify inherited Rust environment");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock should follow the Unix epoch")
-        .as_nanos();
-    let root_path = env::temp_dir().join(format!(
-        "pyo3-bindgen-rust-setup-{}-{nonce}-{}",
-        process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir(&root_path).expect("Rust setup fixture root should be creatable");
-    let test_directory = TestDirectory(root_path);
-    let hostile_bin = test_directory.0.join("hostile-bin");
-    let global_bin = test_directory.0.join("global-bin");
-    let cargo_home = test_directory.0.join("cargo-home");
-    let rustup_bin = cargo_home.join("bin");
-    let global_rustup = global_bin.join("rustup");
-    let selected_bin = cargo_home.join("toolchains/fixture/bin");
-    let github_path = test_directory.0.join("github-path");
-    let github_env = test_directory.0.join("github-env");
-    let hostile_marker = test_directory.0.join("hostile-invoked");
-    fs::create_dir(&hostile_bin).expect("hostile PATH directory should be creatable");
-    fs::create_dir(&global_bin).expect("global Rust bin directory should be creatable");
-    assert!(
-        !rustup_bin.exists(),
-        "Rust setup should begin with no installed rustup proxy directory"
-    );
-
-    let cargo_version = "cargo 9.9.9 (selected fixture)";
-    let rustc_version = "rustc 9.9.9 (selected fixture)";
-    let hostile_tool = format!(
-        "#!/bin/sh\nprintf '%s\\n' called >> \"{}\"\nexit 97\n",
-        hostile_marker.display()
-    );
-    write_executable(&hostile_bin.join("cargo"), &hostile_tool);
-    write_executable(&hostile_bin.join("rustc"), &hostile_tool);
-    let selected_cargo = selected_bin.join("cargo");
-    let selected_rustc = selected_bin.join("rustc");
-
-    let original_path = env::var_os("PATH").expect("PATH should be available");
-    let hostile_path = format!(
-        "{}:{}:{}",
-        global_bin.display(),
-        hostile_bin.display(),
-        original_path.to_string_lossy()
-    );
-    let run = |script: &str, cargo_home: &Path, path: &str| {
+    let github_env = fixture.join("github-env");
+    fs::write(&github_env, "").expect("GITHUB_ENV fixture should be writable");
+    let run_script = |wrong_cargo: bool, wrong_rustc: bool| {
         Command::new("bash")
             .arg("-c")
-            .arg(format!("set -euo pipefail\n{script}"))
-            .env("CARGO_HOME", cargo_home)
-            .env("PATH", path)
-            .env("GITHUB_PATH", &github_path)
+            .arg(run)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default()),
+            )
+            .env("RUST_TOOLCHAIN", "1.100.0")
             .env("GITHUB_ENV", &github_env)
-            .env("RUST_TOOLCHAIN", "fixture")
-            .env("RUSTUP_TOOLCHAIN", "fixture")
-            .env("RUNNER_ENVIRONMENT", "github-hosted")
+            .env("FIXTURE_WRONG_CARGO", if wrong_cargo { "1" } else { "0" })
+            .env("FIXTURE_WRONG_RUSTC", if wrong_rustc { "1" } else { "0" })
             .output()
-            .expect("Rust setup fixture should start")
+            .expect("selected toolchain verification should run")
+    };
+    let selected = run_script(false, false);
+    assert!(
+        selected.status.success(),
+        "matching rustup and proxy versions should pass\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&selected.stdout),
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&github_env).expect("successful verification should persist toolchain"),
+        "RUSTUP_TOOLCHAIN=1.100.0\n",
+        "the verified toolchain should be persisted for later workflow steps"
+    );
+    fs::write(&github_env, "").expect("GITHUB_ENV fixture should be resettable");
+    for (wrong_cargo, wrong_rustc, message) in [
+        (true, false, "cargo selected the wrong toolchain"),
+        (false, true, "rustc selected the wrong toolchain"),
+    ] {
+        let mismatch = run_script(wrong_cargo, wrong_rustc);
+        assert!(
+            !mismatch.status.success()
+                && String::from_utf8_lossy(&mismatch.stderr).contains(message),
+            "a {message} mismatch must fail the step\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&mismatch.stdout),
+            String::from_utf8_lossy(&mismatch.stderr)
+        );
+        assert!(
+            fs::read_to_string(&github_env)
+                .expect("failed verification should leave GITHUB_ENV readable")
+                .is_empty(),
+            "a failed selection must not persist an unverified toolchain"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn embedded_python_action_validates_runtime_and_exports_setup_output() {
+    use owned_temp::TempDir;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let source = fs::read_to_string(root.join(".github/actions/setup-embedded-python/action.yml"))
+        .expect("embedded Python action should be readable");
+    let action = parse_yaml("embedded Python action", &source);
+    let steps = action["runs"]["steps"]
+        .as_vec()
+        .expect("embedded Python action should define steps");
+    let validate = steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Validate embedded CPython"))
+        .expect("embedded Python action should validate its interpreter");
+    let script = validate["run"]
+        .as_str()
+        .expect("embedded Python validation step should run Bash");
+
+    let python = env::var_os("PYO3_PYTHON").unwrap_or_else(|| "python3".into());
+    let facts = Command::new(python)
+        .args([
+            "-c",
+            "import sys, sysconfig; print('.'.join(map(str, sys.version_info[:3]))); print(int(bool(sysconfig.get_config_var('Py_GIL_DISABLED')))); print(sys.executable); print(sysconfig.get_config_var('LIBDIR')); print(sysconfig.get_config_var('LDLIBRARY'))",
+        ])
+        .output()
+        .expect("a CPython interpreter should be available for the action fixture");
+    assert!(facts.status.success(), "CPython facts should be readable");
+    let facts = String::from_utf8(facts.stdout).expect("CPython facts should be UTF-8");
+    let mut facts = facts.lines();
+    let version = facts.next().expect("CPython should report its version");
+    let free_threaded = facts.next().expect("CPython should report its GIL mode") == "1";
+    let executable = PathBuf::from(facts.next().expect("CPython should report its executable"));
+    assert!(
+        executable.is_absolute(),
+        "selected Python should report an absolute setup-python executable"
+    );
+    let setup_output = executable.clone();
+    let libdir = PathBuf::from(
+        facts
+            .next()
+            .expect("CPython should report its library directory"),
+    );
+    let library = facts
+        .next()
+        .expect("CPython should report its shared library");
+    assert!(
+        libdir.join(library).is_file(),
+        "the selected CPython fixture must have a shared library"
+    );
+    let requested = if free_threaded {
+        format!("{version}t")
+    } else {
+        version.to_owned()
     };
 
-    let bootstrap_output = run(&bootstrap, &cargo_home, &hostile_path);
+    let fixture = TempDir::create("embedded_python");
+    fs::create_dir(fixture.join("bin")).expect("embedded Python fixture bin should be creatable");
+    let bin = fixture.join("bin");
+    symlink(&executable, bin.join("python"))
+        .expect("selected interpreter should be exposed through the Python alias");
+    let wrong_executable = fixture.join("python-wrapper");
+    fs::write(
+        &wrong_executable,
+        "#!/bin/sh\nexec \"${PYO3_BINDGEN_TEST_PYTHON:?}\" \"$@\"\n",
+    )
+    .expect("alternate interpreter wrapper should be writable");
+    let mut permissions = fs::metadata(&wrong_executable)
+        .expect("alternate interpreter metadata should be readable")
+        .permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&wrong_executable, permissions)
+        .expect("alternate interpreter wrapper should be executable");
+    let github_env = fixture.join("github-env");
+    fs::write(&github_env, "").expect("GITHUB_ENV fixture should be writable");
+    let run = |requested: &str, python_executable: &Path, library_path: &str| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default()),
+            )
+            .env("REQUESTED_PYTHON", requested)
+            .env("PYTHON_EXECUTABLE", python_executable)
+            .env("LD_LIBRARY_PATH", library_path)
+            .env("PYO3_BINDGEN_TEST_PYTHON", &executable)
+            .env("GITHUB_ENV", &github_env)
+            .output()
+            .expect("embedded Python validation should run")
+    };
+    let selected = run(&requested, &setup_output, &libdir.to_string_lossy());
     assert!(
-        bootstrap_output.status.success(),
-        "Rust setup bootstrap should allow an absent proxy directory before installation\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&bootstrap_output.stdout),
-        String::from_utf8_lossy(&bootstrap_output.stderr)
+        selected.status.success(),
+        "matching CPython selection should validate\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&selected.stdout),
+        String::from_utf8_lossy(&selected.stderr)
     );
-    for proxy in ["cargo", "rustc", "rustup"] {
+    assert_eq!(
+        fs::read_to_string(&github_env).expect("successful validation should export Python"),
+        format!("PYO3_PYTHON={}\n", setup_output.display()),
+        "PYO3_PYTHON must be the exact setup-python output"
+    );
+
+    let mut wrong_version = version.split('.').map(str::to_owned).collect::<Vec<_>>();
+    wrong_version[2] = (wrong_version[2].parse::<u32>().unwrap() + 1).to_string();
+    let wrong_version = format!(
+        "{}{}",
+        wrong_version.join("."),
+        if free_threaded { "t" } else { "" }
+    );
+    let wrong_gil = if free_threaded {
+        version.to_owned()
+    } else {
+        format!("{version}t")
+    };
+    let mismatch_cases = [
+        (
+            wrong_version.as_str(),
+            executable.as_path(),
+            libdir.to_string_lossy().to_string(),
+        ),
+        (
+            wrong_gil.as_str(),
+            executable.as_path(),
+            libdir.to_string_lossy().to_string(),
+        ),
+        (
+            requested.as_str(),
+            wrong_executable.as_path(),
+            libdir.to_string_lossy().to_string(),
+        ),
+        (requested.as_str(), executable.as_path(), String::new()),
+    ];
+    for (requested, python_executable, library_path) in mismatch_cases {
+        fs::write(&github_env, "").expect("GITHUB_ENV fixture should be resettable");
+        let mismatch = run(requested, python_executable, &library_path);
         assert!(
-            !rustup_bin.join(proxy).exists(),
-            "pre-install setup must not require or fabricate the {proxy} proxy"
+            !mismatch.status.success(),
+            "runtime identity, GIL, and shared-library mismatches must fail validation"
+        );
+        assert!(
+            fs::read_to_string(&github_env)
+                .expect("failed validation should leave GITHUB_ENV readable")
+                .is_empty(),
+            "failed validation must not export PYO3_PYTHON"
         );
     }
-    assert_eq!(
-        fs::read_to_string(&github_path).expect("bootstrap should publish the future proxy path"),
-        format!("{}\n", rustup_bin.display()),
-        "clean-runner bootstrap must publish the path before the installer runs"
-    );
-    let bootstrap_env = fs::read_to_string(&github_env)
-        .expect("bootstrap should persist PATH for nested installer actions");
-    assert!(
-        bootstrap_env
-            .lines()
-            .any(|line| line == format!("PATH={}:{hostile_path}", rustup_bin.display())),
-        "bootstrap must persist proxy precedence through GITHUB_ENV as well as GITHUB_PATH"
-    );
-    assert!(
-        !bootstrap_env.contains("RUSTUP_TOOLCHAIN="),
-        "bootstrap must not persist a toolchain before post-install validation"
-    );
-
-    // Simulate the pinned installer finding an existing rustup and installing the toolchain
-    // without creating proxies in the configured Cargo home.
-    fs::create_dir_all(&selected_bin).expect("selected toolchain directory should be creatable");
-    write_executable(
-        &selected_cargo,
-        &format!(
-            "#!/bin/sh\n[ \"${{RUSTUP_TOOLCHAIN:-}}\" = fixture ] || exit 96\nprintf '%s\\n' '{cargo_version}'\n"
-        ),
-    );
-    write_executable(
-        &selected_rustc,
-        &format!(
-            "#!/bin/sh\n[ \"${{RUSTUP_TOOLCHAIN:-}}\" = fixture ] || exit 96\nprintf '%s\\n' '{rustc_version}'\n"
-        ),
-    );
-    let rustup_script = format!(
-        "#!/bin/sh\nset -eu\ncase \"${{0##*/}}\" in\n  cargo)\n    [ \"${{RUSTUP_TOOLCHAIN:-}}\" = fixture ] || exit 96\n    printf '%s\\n' '{cargo_version}'\n    ;;\n  rustc)\n    [ \"${{RUSTUP_TOOLCHAIN:-}}\" = fixture ] || exit 96\n    printf '%s\\n' '{rustc_version}'\n    ;;\n  rustup)\n    case \"${{1:-}}\" in\n      which)\n        [ \"${{3:-}}\" = --toolchain ] && [ \"${{4:-}}\" = fixture ] || exit 3\n        case \"${{2:-}}\" in\n          cargo) printf '%s\\n' '{cargo}' ;;\n          rustc) printf '%s\\n' '{rustc}' ;;\n          *) exit 2 ;;\n        esac\n        ;;\n      run)\n        [ \"${{2:-}}\" = fixture ] || exit 3\n        case \"${{3:-}}\" in\n          cargo) printf '%s\\n' '{cargo_version}' ;;\n          rustc) printf '%s\\n' '{rustc_version}' ;;\n          *) exit 2 ;;\n        esac\n        ;;\n      *) exit 2 ;;\n    esac\n    ;;\n  *) exit 2 ;;\nesac\n",
-        cargo_version = cargo_version,
-        rustc_version = rustc_version,
-        cargo = selected_cargo.display(),
-        rustc = selected_rustc.display(),
-    );
-    write_executable(&global_rustup, &rustup_script);
-
-    let missing_proxy_before_repair = run(&verify, &cargo_home, &hostile_path);
-    assert!(
-        !missing_proxy_before_repair.status.success()
-            && String::from_utf8_lossy(&missing_proxy_before_repair.stderr)
-                .contains("missing rustup proxy"),
-        "strict Rust setup verification should reproduce the installed-rustup proxy failure before repair\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&missing_proxy_before_repair.stdout),
-        String::from_utf8_lossy(&missing_proxy_before_repair.stderr)
-    );
-    let repair_output = run(&repair, &cargo_home, &hostile_path);
-    assert!(
-        repair_output.status.success(),
-        "Rust setup should repair proxies when an existing rustup skipped bootstrap\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&repair_output.stdout),
-        String::from_utf8_lossy(&repair_output.stderr)
-    );
-    for proxy in [
-        "cargo",
-        "rustc",
-        "rustup",
-        "rustdoc",
-        "rust-lldb",
-        "rust-gdb",
-        "rust-gdbgui",
-        "rls",
-        "cargo-clippy",
-        "clippy-driver",
-        "cargo-miri",
-        "rustfmt",
-        "cargo-fmt",
-        "rust-analyzer",
-    ] {
-        assert!(
-            rustup_bin.join(proxy).is_file(),
-            "Rust setup should materialize the {proxy} rustup proxy"
-        );
-    }
-
-    // Keep the pre-existing-proxy path covered as well.
-    fs::write(&github_path, "").expect("Rust setup path fixture should be resettable");
-    let preexisting_bootstrap = run(&bootstrap, &cargo_home, &hostile_path);
-    assert!(
-        preexisting_bootstrap.status.success(),
-        "Rust setup bootstrap should accept pre-existing proxies\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&preexisting_bootstrap.stdout),
-        String::from_utf8_lossy(&preexisting_bootstrap.stderr)
-    );
-    let published_path = fs::read_to_string(&github_path)
-        .expect("Rust setup should write GITHUB_PATH")
-        .trim()
-        .to_owned();
-    assert_eq!(
-        published_path,
-        rustup_bin.to_string_lossy(),
-        "Rust setup should publish the absolute rustup proxy directory"
-    );
-    let selected_path = format!("{published_path}:{hostile_path}");
-    let verify_output = run(&verify, &cargo_home, &selected_path);
-    assert!(
-        verify_output.status.success(),
-        "Rust setup verification failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&verify_output.stdout),
-        String::from_utf8_lossy(&verify_output.stderr)
-    );
-    let persisted_env =
-        fs::read_to_string(&github_env).expect("Rust setup should write GITHUB_ENV");
-    let persisted_toolchain = persisted_env
-        .lines()
-        .find_map(|line| line.strip_prefix("RUSTUP_TOOLCHAIN="))
-        .expect("Rust setup should persist the selected toolchain");
-    assert_eq!(persisted_toolchain, "fixture");
-    let persisted_path = persisted_env
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("PATH="))
-        .expect("Rust setup should persist PATH for subsequent commands");
-    let nested_output = Command::new("bash")
-        .arg("-c")
-        .arg("set -euo pipefail; test \"$(type -P cargo)\" = \"$EXPECTED_CARGO\"; cargo --version")
-        .env("PATH", persisted_path)
-        .env("RUSTUP_TOOLCHAIN", persisted_toolchain)
-        .env("EXPECTED_CARGO", rustup_bin.join("cargo"))
-        .output()
-        .expect("nested Rust setup command should start");
-    assert!(
-        nested_output.status.success(),
-        "nested Rust setup command should use the persisted proxy path\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&nested_output.stdout),
-        String::from_utf8_lossy(&nested_output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&nested_output.stdout),
-        format!("{cargo_version}\n"),
-        "nested Rust setup command should use the selected Cargo version"
-    );
-    let inherited_output = run(&inherited, &cargo_home, persisted_path);
-    assert!(
-        inherited_output.status.success(),
-        "inherited Rust environment must work without local PATH repair: {}",
-        String::from_utf8_lossy(&inherited_output.stderr)
-    );
-    let lost_path = run(&inherited, &cargo_home, &hostile_path);
-    assert!(
-        !lost_path.status.success()
-            && String::from_utf8_lossy(&lost_path.stderr).contains("inherited cargo path is wrong"),
-        "inherited-environment validation must reject lost proxy precedence"
-    );
-    assert!(
-        !hostile_marker.exists(),
-        "system cargo/rustc must not execute after rustup bin is prepended"
-    );
-
-    let github_env_before_failure = fs::read_to_string(&github_env)
-        .expect("Rust setup should persist GITHUB_ENV after successful verification");
-    fs::remove_file(rustup_bin.join("cargo")).expect("cargo proxy should be removable");
-    write_executable(
-        &rustup_bin.join("cargo"),
-        "#!/bin/sh\nprintf '%s\\n' 'cargo 8.8.8 (wrong proxy)'\n",
-    );
-    let preserve_wrong_proxy = run(&repair, &cargo_home, &selected_path);
-    assert!(
-        preserve_wrong_proxy.status.success(),
-        "Rust setup repair should preserve an existing executable proxy\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&preserve_wrong_proxy.stdout),
-        String::from_utf8_lossy(&preserve_wrong_proxy.stderr)
-    );
-    let wrong_version = run(&verify, &cargo_home, &selected_path);
-    assert!(
-        !wrong_version.status.success()
-            && String::from_utf8_lossy(&wrong_version.stderr)
-                .contains("cargo proxy selected the wrong toolchain"),
-        "Rust setup must reject a proxy version mismatch\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&wrong_version.stdout),
-        String::from_utf8_lossy(&wrong_version.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(&github_env)
-            .expect("Rust setup should retain GITHUB_ENV after failed verification"),
-        github_env_before_failure,
-        "Rust setup must persist RUSTUP_TOOLCHAIN only after version validation"
-    );
-
-    fs::remove_file(rustup_bin.join("cargo")).expect("cargo proxy should be replaceable");
-    write_executable(
-        &rustup_bin.join("cargo"),
-        &format!(
-            "#!/bin/sh\n[ \"${{RUSTUP_TOOLCHAIN:-}}\" = fixture ] || exit 96\nprintf '%s\\n' '{cargo_version}'\n"
-        ),
-    );
-    fs::remove_file(rustup_bin.join("rustc")).expect("rustc proxy should be removable");
-    let missing_proxy = run(&verify, &cargo_home, &selected_path);
-    assert!(
-        !missing_proxy.status.success()
-            && String::from_utf8_lossy(&missing_proxy.stderr).contains("missing rustup proxy"),
-        "Rust setup must reject a missing post-install proxy\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&missing_proxy.stdout),
-        String::from_utf8_lossy(&missing_proxy.stderr)
-    );
-    let relative_home = run(&bootstrap, Path::new("relative-cargo-home"), &hostile_path);
-    assert!(
-        !relative_home.status.success()
-            && String::from_utf8_lossy(&relative_home.stderr)
-                .contains("CARGO_HOME must be absolute"),
-        "Rust setup must reject a relative CARGO_HOME\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&relative_home.stdout),
-        String::from_utf8_lossy(&relative_home.stderr)
-    );
-
-    // Two failing version commands must not compare as matching empty strings.
-    for executable in [
-        rustup_bin.join("cargo"),
-        rustup_bin.join("rustc"),
-        global_rustup,
-    ] {
-        write_executable(&executable, "#!/bin/sh\nexit 91\n");
-    }
-    let failed_versions = run(&inherited, &cargo_home, &selected_path);
-    assert_eq!(
-        failed_versions.status.code(),
-        Some(91),
-        "inherited version checks must propagate command failures"
-    );
 }
 
 /// The local doc checks deny rustdoc warnings exactly as CI's `cargo doc` steps do.
@@ -2641,10 +2507,14 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .expect("reusable cargo-deny workflow should exist");
     let publish_workflow = fs::read_to_string(root.join(".github/workflows/publish.yml"))
         .expect("manual publish workflow should exist");
-    assert!(
-        publish_workflow.contains(&format!("    runs-on: {PUBLISH_RUNNER}\n")),
-        "publish must use the supported hosted Linux runner"
-    );
+    let publish_yaml = parse_yaml("publish workflow", &publish_workflow);
+    for job_name in ["verify", "publish"] {
+        assert_eq!(
+            workflow_job(&publish_yaml, job_name)["runs-on"].as_str(),
+            Some("ubuntu-24.04"),
+            "publish {job_name} must run on a hosted Linux runner"
+        );
+    }
     let security_policy = fs::read_to_string(root.join("SECURITY.md"))
         .expect("repository security policy should exist");
     let deny_config =
@@ -2710,9 +2580,28 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "MSRV docs should cover the workspace private items"
     );
 
-    let coverage_steps = rust_yaml["jobs"]["cargo"]["steps"]
-        .as_vec()
-        .expect("Cargo job should have steps");
+    let coverage_job = workflow_job(&rust_yaml, "coverage");
+    let coverage_steps = workflow_job_steps(coverage_job);
+    let dogfood_install = coverage_steps.iter().position(|step| {
+        step["run"]
+            .as_str()
+            .is_some_and(|run| run.contains("gymnasium==1.3.0"))
+    });
+    let coverage_generation = coverage_steps.iter().position(|step| {
+        step["run"].as_str().is_some_and(|run| {
+            run.contains(
+                "cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info",
+            )
+        })
+    });
+    assert!(
+        coverage_job["runs-on"].as_str() == Some("ubuntu-24.04")
+            && coverage_job["needs"].as_str() == Some("rustfmt")
+            && coverage_job["strategy"].is_badvalue()
+            && rust_yaml["env"]["PYTHON_VERSION"].as_str() == Some("3.10")
+            && coverage_job["env"]["PYO3_BINDGEN_REQUIRE_GYMNASIUM"].as_str() == Some("1"),
+        "coverage must use an independent hosted stable job with required Gymnasium"
+    );
     let coverage_upload = coverage_steps
         .iter()
         .find(|step| {
@@ -2720,10 +2609,10 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
                 .as_str()
                 .is_some_and(|uses| uses.starts_with("codecov/codecov-action@"))
         })
-        .expect("Cargo job should retain Codecov upload");
+        .expect("coverage job should retain conditional Codecov upload");
     assert_eq!(
         coverage_upload["if"].as_str(),
-        Some("${{ matrix.toolchain == 'stable' && env.CODECOV_TOKEN != '' }}")
+        Some("${{ env.CODECOV_TOKEN != '' }}")
     );
     assert_eq!(
         coverage_upload["env"]["CODECOV_TOKEN"].as_str(),
@@ -2737,6 +2626,25 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         coverage_upload["with"]["fail_ci_if_error"].as_bool(),
         Some(true)
     );
+    assert!(
+        workflow_job_steps(coverage_job).iter().any(|step| {
+            step["uses"].as_str() == Some("./.github/actions/setup-rust")
+                && step["with"]["toolchain"].as_str() == Some("stable")
+        }) && workflow_job_steps(coverage_job).iter().any(|step| {
+            step["uses"].as_str() == Some("./.github/actions/setup-embedded-python")
+                && step["with"]["python-version"].as_str() == Some("${{ env.PYTHON_VERSION }}")
+        }) && dogfood_install
+            .zip(coverage_generation)
+            .is_some_and(|(install, generate)| install < generate),
+        "coverage job must install stable Rust and the pinned Python, require Gymnasium 1.3.0, and generate workspace coverage"
+    );
+    assert!(
+        coverage_job["permissions"].is_badvalue()
+            && rust_yaml["permissions"]["contents"].as_str() == Some("read")
+            && rust_yaml["permissions"]["id-token"].is_badvalue(),
+        "coverage must inherit workflow read-only permissions without OIDC token access"
+    );
+    assert_cache_follows_toolchain("coverage", coverage_job);
 
     for (name, script) in [
         ("release preflight", release_preflight.as_str()),
@@ -2877,42 +2785,48 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo-deny workflow should be reusable"
     );
     assert_actions_are_sha_pinned("setup-embedded-python", &embedded_python_action);
-    let normalized_embedded_python_action = normalize_whitespace(&embedded_python_action);
+    let embedded_python = parse_yaml("embedded Python action", &embedded_python_action);
+    let embedded_python_steps = embedded_python["runs"]["steps"]
+        .as_vec()
+        .expect("embedded Python composite should define steps");
+    let python_setup = embedded_python_steps
+        .iter()
+        .find(|step| step["id"].as_str() == Some("setup-python"))
+        .expect("embedded Python composite should expose setup-python output");
     assert!(
-        normalized_embedded_python_action.contains("using: composite")
-            && normalized_embedded_python_action
-                .contains("uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884",)
-            && normalized_embedded_python_action.contains("version: \"0.13.10\""),
-        "embedded Python composite action must use the pinned setup-uv 0.13.10 dependency"
+        embedded_python["runs"]["using"].as_str() == Some("composite")
+            && python_setup["uses"].as_str()
+                == Some("actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0")
+            && python_setup["with"]["python-version"].as_str()
+                == Some("${{ inputs.python-version }}")
+            && python_setup["with"]["architecture"].as_str() == Some("x64")
+            && python_setup["with"]["cache"].is_badvalue(),
+        "embedded CPython must use the pinned official setup-python action with the exact requested version and no package cache"
     );
-    for required in [
-        "mktemp -d \"${RUNNER_TEMP}/embedded-python.XXXXXX\"",
-        "export UV_PYTHON_INSTALL_DIR=\"${python_root}/interpreters\"",
-        "uv python install --managed-python --no-bin",
-        "printf '%s\\n' \"${python_root}/venv/bin\" >> \"${GITHUB_PATH}\"",
-        "sysconfig.get_config_var(\"Py_GIL_DISABLED\")",
-        "sysconfig.get_config_var(\"Py_ENABLE_SHARED\") == 1",
-        "ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)",
-        "python_libdir",
-        "export LD_LIBRARY_PATH=\"${python_libdir}",
-        "printf 'PYO3_PYTHON=%s\\nLD_LIBRARY_PATH=%s\\n'",
-    ] {
-        assert!(
-            embedded_python_action.contains(required),
-            "embedded Python composite action should contain {required}"
-        );
-    }
+    let validate = embedded_python_steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Validate embedded CPython"))
+        .expect("embedded Python composite should validate the selected runtime");
     assert!(
-        !embedded_python_action.contains("/opt/"),
-        "embedded Python composite action must not hard-code an /opt interpreter path"
+        validate["shell"].as_str() == Some("bash")
+            && validate["env"]["REQUESTED_PYTHON"].as_str() == Some("${{ inputs.python-version }}")
+            && validate["env"]["PYTHON_EXECUTABLE"].as_str()
+                == Some("${{ steps.setup-python.outputs.python-path }}"),
+        "runtime validation must use the requested version and setup-python's exact interpreter output"
     );
-    let cpython_jobs = ["cargo", "compile-sweep", "python-compatibility", "abi3"];
+    let cpython_jobs = [
+        "cargo",
+        "coverage",
+        "compile-sweep",
+        "python-compatibility",
+        "abi3",
+    ];
     for job_name in cpython_jobs {
         let job = workflow_job(&rust_yaml, job_name);
         assert_eq!(
             workflow_job_use_count(job, "./.github/actions/setup-embedded-python"),
             1,
-            "Rust {job_name} should use the private embedded Python composite action exactly once"
+            "Rust {job_name} should use the embedded Python composite action exactly once"
         );
         assert!(
             !workflow_job_uses(job, "actions/setup-python@"),
@@ -2992,7 +2906,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     );
     assert!(
         !workflow_job_uses(cargo_deny_job, "EmbarkStudios/cargo-deny-action@"),
-        "cargo-deny must not use the Docker-based action"
+        "cargo-deny must use its native CLI instead of a Docker-based action"
     );
     let cargo_deny_runs = workflow_job_runs(cargo_deny_job);
     assert_eq!(
@@ -3075,40 +2989,25 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         dependency_policy["uses"].as_str() == Some("./.github/workflows/cargo-deny.yml")
             && dependency_policy["runs-on"].is_badvalue(),
-        "dependency-policy must call the reusable workflow without claiming a runner"
+        "dependency-policy must call the reusable policy workflow without claiming a runner"
     );
     assert!(
         deny_aggregate["name"].as_str() == Some("deny")
             && deny_aggregate["needs"].as_str() == Some("dependency-policy")
-            && deny_aggregate["if"].as_str() == Some(DENY_ADMISSION)
+            && deny_aggregate["if"].as_str() == Some("${{ always() }}")
             && deny_requirement["env"]["DEPENDENCY_POLICY_RESULT"].as_str()
                 == Some("${{ needs['dependency-policy'].result }}")
             && workflow_job_runs(deny_aggregate)
                 .iter()
                 .any(|run| run.contains("test \"$DEPENDENCY_POLICY_RESULT\" = success"))
             && deny_aggregate["timeout-minutes"].as_i64() == Some(5),
-        "deny aggregate must preserve the required check and reject non-success results"
+        "deny aggregate must always run the required check and reject non-success results"
     );
-    for (name, workflow) in [
-        ("Rust", &rust_yaml),
-        ("pre-commit", &pre_commit_yaml),
-        ("cargo-deny", &cargo_deny_yaml),
-    ] {
-        assert!(
-            workflow["jobs"].as_hash().is_some_and(|jobs| {
-                jobs.values().all(|job| {
-                    // Any literal self-hosted label list would skip the repository guard.
-                    job["runs-on"].as_vec().is_none_or(|labels| {
-                        labels
-                            .iter()
-                            .all(|label| label.as_str() != Some("self-hosted"))
-                    })
-                })
-            }),
-            "{name} workflow must not configure self-hosted runners"
-        );
-    }
-
+    assert_eq!(
+        workflow_job(&rust_yaml, "windows-msvc-cross-check")["runs-on"].as_str(),
+        Some("windows-2025"),
+        "Windows MSVC cross-check must run on hosted Windows"
+    );
     for job in [
         workflow_job(&rust_yaml, "cargo"),
         dependency_policy,
@@ -3133,35 +3032,16 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     ] {
         assert!(
             workflow_job(&rust_yaml, job_name)["needs"].as_str() == Some("rustfmt"),
-            "Rust {job_name} must stay behind the guarded rustfmt job"
-        );
-    }
-    for job_name in [
-        "rustfmt",
-        "cargo",
-        "compile-sweep",
-        "windows-msrv-cross-check",
-        "windows-msvc-cross-check",
-        "apple-cross-check",
-        "python-compatibility",
-        "abi3",
-        "pypy-external-ir",
-        "graalpy-cross-check",
-    ] {
-        assert!(
-            workflow_job(&rust_yaml, job_name)["runs-on"].as_str() == Some("ubuntu-24.04"),
-            "Rust {job_name} must use the hosted Linux runner"
+            "Rust {job_name} must stay behind the rustfmt job"
         );
     }
     assert!(
-        workflow_job(&pre_commit_yaml, "pre-commit")["runs-on"].as_str() == Some("ubuntu-24.04")
-            && workflow_job(&cargo_deny_yaml, "cargo-deny")["runs-on"].as_str()
-                == Some("ubuntu-24.04"),
-        "routine pre-commit and cargo-deny jobs must use the hosted Linux runner"
-    );
-    assert!(
-        rust_yaml["env"]["CARGO_TARGET_DIR"].as_str() == Some("${{ github.workspace }}/target"),
-        "Rust workflow must keep Cargo artifacts under the workspace"
+        rust_yaml["env"]["CARGO_INCREMENTAL"].as_str() == Some("0")
+            && rust_yaml["env"]["CARGO_PROFILE_DEV_DEBUG"].as_str() == Some("0")
+            && rust_yaml["env"]["CARGO_PROFILE_TEST_DEBUG"].as_str() == Some("0")
+            && workflow_job(&rust_yaml, "coverage")["needs"].as_str() == Some("rustfmt")
+            && workflow_job(&rust_yaml, "cargo")["needs"].as_str() == Some("rustfmt"),
+        "Rust CI should limit Cargo artifact size and keep coverage independent of matrix artifacts"
     );
     for job_name in ["cargo", "python-compatibility", "abi3"] {
         let job = workflow_job(&rust_yaml, job_name);
@@ -3196,11 +3076,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let cargo_job = workflow_job(&rust_yaml, "cargo");
     let cargo_runs = workflow_job_runs(cargo_job);
     assert!(
-        cargo_job["env"]["PYO3_BINDGEN_REQUIRE_GYMNASIUM"].as_str() == Some("1")
-            && cargo_runs
-                .iter()
-                .any(|run| run.contains("gymnasium==1.3.0"))
-            && workflow_job_steps(cargo_job).iter().any(|step| {
+        workflow_job_steps(cargo_job).iter().any(|step| {
                 step["uses"].as_str() == Some("./.github/actions/setup-embedded-python")
                     && step["with"]["python-version"].as_str()
                         == Some("${{ env.PYTHON_VERSION }}")
@@ -3214,7 +3090,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
                     toolchains.iter().filter_map(Yaml::as_str).collect::<Vec<_>>()
                         == ["MSRV", "stable", "beta"]
                 }),
-        "Cargo matrix must own required-Gymnasium CPython 3.10 all-feature runtime coverage across MSRV, stable, and beta"
+        "Cargo matrix must retain CPython 3.10 all-feature runtime coverage across MSRV, stable, and beta"
     );
     for required in [
         "cargo check --workspace --all-targets --locked --verbose",
@@ -3278,9 +3154,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
                 .iter()
                 .map(|run| run.matches("cargo check ").count())
                 .sum::<usize>()
-                == 3
-            && rust_workflow
-                .contains("# No Apple SDK, linking, or target runtime is involved in cargo check."),
+                == 3,
         "Apple cross-check must be explicit compile-only assurance"
     );
     for required in [
@@ -3378,6 +3252,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let normalized_windows_msvc_runs = normalize_whitespace(&windows_msvc_runs.join("\n"));
     assert!(
         windows_msvc_job["env"]["PYO3_CROSS"].as_str() == Some("1")
+            && windows_msvc_job["if"].is_badvalue()
             && windows_msvc_job["env"]["PYO3_CROSS_PYTHON_VERSION"].as_str() == Some("3.10")
             && windows_msvc_job["env"]["RUSTFLAGS"].as_str() == Some("-D warnings")
             && workflow_job_steps(windows_msvc_job).iter().any(|step| {

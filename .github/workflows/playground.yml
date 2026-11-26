@@ -1,9 +1,5 @@
 name: Playground
 
-# Builds and tests the browser playground in examples/playground. A manual run
-# with `deploy` checked on main of the public repository publishes it to GitHub
-# Pages at https://andrejorsula.github.io/pyo3_bindgen/playground/.
-
 on:
   push:
     branches:
@@ -42,8 +38,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ inputs.deploy && 'deploy' || github.ref }}"
+  cancel-in-progress: ${{ !inputs.deploy }}
 
 env:
   PYTHON_VERSION: "3.14.2"
@@ -52,12 +48,11 @@ env:
 
 jobs:
   build:
-    # X64 is required by examples/playground/compiler/prepare-vm.py: it executes pinned
-    # amd64 host tools and builds i386 SeaBIOS/Linux with native GCC/binutils.
-    # build-compiler.py also hardcodes the x86_64 Rust 1.100.0 host toolchain.
-    # Port both recipes and qualify the full build on ARM64 before widening.
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Enforce public main Pages source
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy }}
@@ -103,13 +98,16 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
         run: cargo build --locked --package pyo3_bindgen_cli
+      - name: Install bc for the guest kernel build
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bc
       - name: Build the playground
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/playground-target
           PLAYGROUND_NATIVE_CLI: ${{ runner.temp }}/native-target/debug/pyo3_bindgen
         run: |
           set -euo pipefail
-          # Use a fresh directory for each job.
           work="$(mktemp -d "${RUNNER_TEMP:?}/playground.XXXXXX")"
           echo "PLAYGROUND_WORK=${work}" >> "${GITHUB_ENV}"
           PYTHON="${PYO3_PYTHON}" examples/playground/build.sh "${work}/pages/playground"
@@ -129,8 +127,7 @@ jobs:
           fi
       - name: Audit test dependencies
         working-directory: examples/playground
-        # Every package here is a devDependency that runs on the runner, so audit
-        # all of them; signature verification also fails on an empty tree.
+        # Audit runner-executed dev dependencies; require signatures for a nonempty tree.
         run: |
           set -euo pipefail
           npm audit --include=dev
@@ -170,7 +167,7 @@ jobs:
         run: npm run test:curated
       - name: Verify and reproduce curated starters
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/curated-target
+          PYO3_BINDGEN_CURATED_CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
           PLAYGROUND_NATIVE_CLI: ${{ runner.temp }}/native-target/debug/pyo3_bindgen
         working-directory: examples/playground
         run: |
@@ -227,8 +224,6 @@ jobs:
   deploy:
     needs: build
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
-    # Keep the build selector by contract; deployment itself has no X64 need.
-    # The public-main guard below rejects private runs before any action.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

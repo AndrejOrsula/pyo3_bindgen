@@ -2,7 +2,7 @@
 set -euo pipefail
 
 readonly zig_version="0.17.1"
-# One pinned Zig release per supported Linux architecture.
+# Pinned Zig archives by supported host architecture.
 case "$(uname -m)" in
     x86_64)
         zig_host="x86_64-linux"

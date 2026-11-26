@@ -1,9 +1,9 @@
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs};
 
 use serde_json::Value;
-use std::env;
 use yaml_rust2::{Yaml, YamlLoader};
 
 #[cfg(unix)]
@@ -479,36 +479,16 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
             .and_then(Yaml::as_str)
             == Some("Add the site root")
     }));
-    let runner = yaml_string(yaml_get(build, "runs-on"), "playground runner");
-    // The VM recipe executes amd64 host tools and builds i386 with native
-    // GCC/binutils. Keep X64 until that recipe has an ARM64 cross-build port.
     assert_eq!(
-        runner,
-        HOSTED_LINUX_RUNNER.replace(
-            "[\"GitHub-hosted runner\", \"Linux\"]",
-            "[\"GitHub-hosted runner\", \"Linux\", \"X64\"]"
-        ),
-        "the VM build needs X64 while preserving the repository guards"
+        yaml_string(yaml_get(build, "runs-on"), "Playground build runner"),
+        "ubuntu-24.04"
     );
-
-    let workflow_source = fs::read_to_string(root.join(".github/workflows/playground.yml"))
-        .expect("playground workflow should be readable");
-    for rationale in [
-        "X64 is required by examples/playground/compiler/prepare-vm.py",
-        "amd64 host tools and builds i386 SeaBIOS/Linux with native GCC/binutils",
-    ] {
-        assert!(
-            workflow_source.contains(rationale),
-            "the runner selector must explain its architecture requirement: {rationale}"
-        );
-    }
     assert_eq!(
         yaml_string(
             yaml_get(workflow_job(&workflow, "deploy"), "runs-on"),
             "Pages deployment runner"
         ),
-        runner,
-        "Pages deployment must share the build job's guarded hosted runner behavior"
+        "ubuntu-24.04"
     );
     assert_eq!(
         yaml_string(
@@ -1060,102 +1040,93 @@ fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     );
 }
 
-const HOSTED_LINUX_RUNNER: &str = "ubuntu-24.04";
 const DENY_ADMISSION: &str = "${{ always() }}";
 
+fn discover_workflows(directory: &Path) -> BTreeMap<String, Yaml> {
+    fs::read_dir(directory)
+        .expect("workflow directory should be readable")
+        .map(|entry| {
+            entry
+                .expect("workflow directory entry should be readable")
+                .path()
+        })
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| matches!(extension, "yml" | "yaml"))
+        })
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("workflow filename should be valid UTF-8")
+                .to_owned();
+            (name, parse_workflow(&path))
+        })
+        .collect()
+}
+
 #[test]
-fn all_linux_ci_jobs_use_supported_hosted_runners() {
+fn every_discoverable_workflow_uses_supported_hosted_runners() {
     let root = workspace_root();
-    let rust_workflow = parse_workflow(&root.join(".github/workflows/rust.yml"));
-    let pre_commit_workflow = parse_workflow(&root.join(".github/workflows/pre-commit.yml"));
-    let cargo_deny_workflow = parse_workflow(&root.join(".github/workflows/cargo-deny.yml"));
-    let rust_jobs = [
-        "rustfmt",
-        "cargo",
-        "compile-sweep",
-        "windows-msrv-cross-check",
-        "windows-msvc-cross-check",
-        "apple-cross-check",
-        "python-compatibility",
-        "abi3",
-        "pypy-external-ir",
-        "graalpy-cross-check",
-        "deny",
-    ];
-    for job_name in rust_jobs {
-        let job = workflow_job(&rust_workflow, job_name);
-        if job_name == "deny" {
-            assert!(
-                yaml_get_opt(job, "runs-on").is_some(),
-                "deny aggregate should execute its success assertion"
-            );
-        }
-        assert!(
-            yaml_string(yaml_get(job, "runs-on"), "Rust job runner") == HOSTED_LINUX_RUNNER,
-            "Rust {job_name} must use the GitHub-hosted Linux runner"
-        );
-    }
-    let dependency_policy = workflow_job(&rust_workflow, "dependency-policy");
+    let workflows = discover_workflows(&root.join(".github/workflows"));
     assert!(
-        yaml_string(
-            yaml_get(dependency_policy, "uses"),
-            "dependency-policy workflow"
-        ) == "./.github/workflows/cargo-deny.yml",
-        "dependency-policy must remain the reusable cargo-deny caller"
+        workflows.len() >= 7,
+        "expected all current workflow files to be discovered"
     );
-    assert!(
-        yaml_get_opt(dependency_policy, "runs-on").is_none(),
-        "reusable dependency-policy caller must not claim a runner"
-    );
-
-    let pre_commit_job = workflow_job(&pre_commit_workflow, "pre-commit");
-    assert!(
-        yaml_string(yaml_get(pre_commit_job, "runs-on"), "pre-commit runner")
-            == HOSTED_LINUX_RUNNER,
-        "pre-commit must use the GitHub-hosted Linux runner"
-    );
-    let cargo_deny_job = workflow_job(&cargo_deny_workflow, "cargo-deny");
-    assert!(
-        yaml_string(yaml_get(cargo_deny_job, "runs-on"), "cargo-deny runner")
-            == HOSTED_LINUX_RUNNER,
-        "reusable cargo-deny must use the GitHub-hosted Linux runner"
-    );
-
-    let aggregate = workflow_job(&rust_workflow, "deny");
-    assert!(
-        yaml_string(yaml_get(aggregate, "if"), "deny aggregate admission") == DENY_ADMISSION
-            && yaml_get(aggregate, "timeout-minutes").as_i64() == Some(5),
-        "deny aggregate must retain the workflow condition and bounded timeout"
-    );
-    for job in [
-        workflow_job(&rust_workflow, "cargo"),
-        dependency_policy,
-        aggregate,
-        cargo_deny_job,
-    ] {
-        assert!(
-            !yaml_contains_key_recursive(job, "continue-on-error"),
-            "CI matrix, reusable caller, and deny aggregate must not mask failures"
-        );
-    }
-    for workflow in [&rust_workflow, &pre_commit_workflow, &cargo_deny_workflow] {
+    for (filename, workflow) in &workflows {
         let jobs = yaml_get(workflow, "jobs")
             .as_hash()
             .expect("workflow jobs should be a mapping");
-        assert!(
-            jobs.values().all(|job| {
-                // Any literal GitHub-hosted runner label list would skip the repository guard.
-                yaml_get_opt(job, "runs-on")
-                    .and_then(Yaml::as_vec)
-                    .is_none_or(|labels| {
-                        labels
-                            .iter()
-                            .all(|label| label.as_str() != Some("GitHub-hosted runner"))
-                    })
-            }),
-            "persistent runner labels must not bypass the workflow conditions"
-        );
+        assert!(!jobs.is_empty(), "{filename} should define jobs");
+        for (job_name, job) in jobs {
+            let job_name = job_name
+                .as_str()
+                .expect("workflow job names should be strings");
+            if let Some(reference) = yaml_get_opt(job, "uses").and_then(Yaml::as_str) {
+                assert!(
+                    yaml_get_opt(job, "runs-on").is_none(),
+                    "reusable workflow caller {job_name} in {filename} must not select a runner"
+                );
+                let target = reference
+                    .strip_prefix("./.github/workflows/")
+                    .unwrap_or_else(|| {
+                        panic!("unsupported reusable workflow reference `{reference}`")
+                    });
+                let reusable = workflows
+                    .get(target)
+                    .unwrap_or_else(|| panic!("reusable workflow {reference} must be checked in"));
+                assert!(
+                    yaml_get_opt(reusable, "on")
+                        .and_then(|triggers| yaml_get_opt(triggers, "workflow_call"))
+                        .is_some(),
+                    "reusable workflow {reference} must declare workflow_call"
+                );
+            } else {
+                let runner = yaml_string(
+                    yaml_get(job, "runs-on"),
+                    &format!("runner for {job_name} in {filename}"),
+                );
+                assert!(
+                    matches!(runner, "ubuntu-24.04" | "windows-2025"),
+                    "job {job_name} in {filename} must use ubuntu-24.04 or windows-2025, got {runner:?}"
+                );
+            }
+        }
     }
+
+    let rust = workflows
+        .get("rust.yml")
+        .expect("Rust workflow should be part of the discovered inventory");
+    assert_eq!(
+        yaml_string(
+            yaml_get(workflow_job(rust, "windows-msvc-cross-check"), "runs-on"),
+            "Windows MSVC runner"
+        ),
+        "windows-2025"
+    );
 }
 
 #[test]
@@ -1477,12 +1448,10 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
     ] {
         let cross_check = workflow_job(&workflow, job_name);
         assert!(
-            yaml_string(yaml_get(cross_check, "runs-on"), "cross-check runner")
-                == HOSTED_LINUX_RUNNER
-                && yaml_string(
-                    yaml_get(yaml_get(cross_check, "env"), "PYO3_CROSS"),
-                    "cross compilation flag",
-                ) == "1"
+            yaml_string(
+                yaml_get(yaml_get(cross_check, "env"), "PYO3_CROSS"),
+                "cross compilation flag",
+            ) == "1"
                 && workflow_job_steps(cross_check).iter().any(|step| {
                     yaml_get_opt(step, "run")
                         .and_then(Yaml::as_str)

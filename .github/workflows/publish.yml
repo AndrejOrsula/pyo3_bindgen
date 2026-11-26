@@ -26,13 +26,7 @@ env:
 
 jobs:
   verify:
-    # Package verification compiles every packaged crate, which runs dependency
-    # build scripts and proc macros. This job therefore has no environment, no
-    # `id-token` permission and no registry credential, and its runner is
-    # discarded before the publish job starts. The publish job never builds: it
-    # repackages the same commit without compiling and uploads only archives
-    # whose checksums equal the ones recorded here.
-    #
+    # Dependency build scripts run here. Only the separate upload job receives a token.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -55,8 +49,6 @@ jobs:
           EVENT_SHA: ${{ github.sha }}
         run: |
           set -Eeuo pipefail
-          # The publish job repeats these checks in full before it requests a
-          # credential; this copy only keeps verification on the candidate.
           [[ "$EVENT_REPOSITORY" == 'AndrejOrsula/pyo3_bindgen' && "$EVENT_REPOSITORY_ID" == '745882942' ]] || {
             printf 'release verification: unexpected repository: %s\n' "$EVENT_REPOSITORY" >&2
             exit 1
