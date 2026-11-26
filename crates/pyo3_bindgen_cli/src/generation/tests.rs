@@ -792,72 +792,55 @@ fn ir_open_rejects_atomic_replacement_after_path_revalidation_and_writes_report(
 
 #[test]
 fn test_parser_all() {
-    // Arrange
     let input = ["", "-m", "os", "--output", "bindings.rs"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert_eq!(args.module_names, ["os"]);
     assert_eq!(args.output, Some("bindings.rs".into()));
 }
 
 #[test]
 fn test_parser_short() {
-    // Arrange
     let input = ["", "-m", "sys"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert_eq!(args.module_names, ["sys"]);
 }
 
 #[test]
 fn test_parser_long() {
-    // Arrange
     let input = ["", "--module-name", "io"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert_eq!(args.module_names, ["io"]);
 }
 
 #[test]
 fn test_parser_multiple() {
-    // Arrange
     let input = ["", "-m", "os", "sys", "--module-name", "io"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert_eq!(args.module_names, ["os", "sys", "io"]);
 }
 
 #[test]
 fn test_parser_ir_only() {
-    // Arrange
     let input = ["", "--ir", "schema.json", "--output", "bindings.rs"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert_eq!(args.ir, Some("schema.json".into()));
     assert_eq!((args.module_names).len(), 0);
 }
 
 #[test]
 fn test_parser_ir_and_module_conflict() {
-    // Arrange
     let input = ["", "--ir", "schema.json", "-m", "os"];
 
-    // Act
     let result = Args::try_parse_from(input);
 
     // Assert (`--ir` and `-m` are mutually exclusive)
@@ -866,10 +849,8 @@ fn test_parser_ir_and_module_conflict() {
 
 #[test]
 fn test_parser_neither_ir_nor_module_errors() {
-    // Arrange
     let input = ["", "--output", "bindings.rs"];
 
-    // Act
     let result = Args::try_parse_from(input);
 
     // Assert (one of `--ir` / `-m` is required)
@@ -878,7 +859,6 @@ fn test_parser_neither_ir_nor_module_errors() {
 
 #[test]
 fn test_parser_no_inherent_forwarders_and_lenient_ir() {
-    // Arrange
     let input = [
         "",
         "--ir",
@@ -887,10 +867,8 @@ fn test_parser_no_inherent_forwarders_and_lenient_ir() {
         "--lenient-ir",
     ];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert!(args.no_inherent_forwarders);
     assert!(args.lenient_ir);
 }
@@ -901,22 +879,17 @@ fn test_parser_lenient_ir_conflicts_with_live_modules() {
     // (and without `-m` the `--ir`-less form is rejected by `required_unless_present`).
     let input = ["", "-m", "os", "--lenient-ir"];
 
-    // Act
     let result = Args::try_parse_from(input);
 
-    // Assert
     assert!(result.is_err());
 }
 
 #[test]
 fn test_parser_enum_class_fallback() {
-    // Arrange
     let input = ["", "--ir", "schema.json", "--enum-class-fallback"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert!(args.enum_class_fallback);
 }
 
@@ -926,22 +899,17 @@ fn test_parser_enum_class_fallback_conflicts_with_live_modules() {
     // modules (the live path already falls back rather than aborting).
     let input = ["", "-m", "os", "--enum-class-fallback"];
 
-    // Act
     let result = Args::try_parse_from(input);
 
-    // Assert
     assert!(result.is_err());
 }
 
 #[test]
 fn test_parser_enum_string_backed() {
-    // Arrange
     let input = ["", "--ir", "schema.json", "--enum-string-backed"];
 
-    // Act
     let args = Args::parse_from(input);
 
-    // Assert
     assert!(args.enum_string_backed);
 }
 
@@ -952,10 +920,8 @@ fn test_parser_enum_string_backed_conflicts_with_live_modules() {
     // live `-m` modules.
     let input = ["", "-m", "os", "--enum-string-backed"];
 
-    // Act
     let result = Args::try_parse_from(input);
 
-    // Assert
     assert!(result.is_err());
 }
 

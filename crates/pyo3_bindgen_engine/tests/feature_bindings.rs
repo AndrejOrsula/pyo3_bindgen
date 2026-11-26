@@ -6,6 +6,10 @@ use pyo3_bindgen_engine::{
     ImportIr, MethodKindIr, ModuleIr, ParameterIr, ParameterKindIr, PropertyIr, SchemaIr,
 };
 
+#[path = "../test_support/ir.rs"]
+mod ir;
+use ir::empty_module;
+
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 #[path = "../test_support/generated_text.rs"]
@@ -23,11 +27,6 @@ struct DisabledImportOriginCase {
 
 fn generated_function(annotation: &str, builders: bool) -> String {
     let module = ModuleIr {
-        name: "feature_types".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "feature_types.echo".to_owned(),
             kind: FunctionKindIr::Function,
@@ -40,11 +39,7 @@ fn generated_function(annotation: &str, builders: bool) -> String {
             return_type: annotation.to_owned(),
             docstring: None,
         }],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("feature_types", false)
     };
     let tokens = Codegen::default()
         .with_generation_options(
@@ -62,9 +57,6 @@ fn generated_function(annotation: &str, builders: bool) -> String {
 #[test]
 fn exact_import_alias_type_references_compile_for_consumers() {
     let child = ModuleIr {
-        name: "alias_types.sub".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "alias_types.sub.Widget".to_owned(),
             base_classes: vec![],
@@ -72,20 +64,9 @@ fn exact_import_alias_type_references_compile_for_consumers() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("alias_types.sub", false)
     };
     let module = ModuleIr {
-        name: "alias_types".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
         functions: vec![
             FunctionIr {
                 name: "alias_types.make".to_owned(),
@@ -102,14 +83,12 @@ fn exact_import_alias_type_references_compile_for_consumers() {
                 docstring: None,
             },
         ],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "alias_types.sub.Widget".to_owned(),
             target: "alias_types.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("alias_types", true)
     };
 
     let tokens = Codegen::default()
@@ -140,9 +119,6 @@ fn exact_import_alias_type_references_compile_for_consumers() {
 #[test]
 fn exact_import_alias_uses_sanitized_origin_path() {
     let child = ModuleIr {
-        name: "sanitized_alias.sub".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "sanitized_alias.sub.Self".to_owned(),
             base_classes: vec![],
@@ -150,20 +126,9 @@ fn exact_import_alias_uses_sanitized_origin_path() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("sanitized_alias.sub", false)
     };
     let module = ModuleIr {
-        name: "sanitized_alias".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "sanitized_alias.make".to_owned(),
             kind: FunctionKindIr::Function,
@@ -171,14 +136,12 @@ fn exact_import_alias_uses_sanitized_origin_path() {
             return_type: "Alias".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "sanitized_alias.sub.Self".to_owned(),
             target: "sanitized_alias.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("sanitized_alias", true)
     };
 
     let tokens = Codegen::default()
@@ -204,9 +167,6 @@ fn exact_import_alias_uses_sanitized_origin_path() {
 #[test]
 fn non_traversed_import_origin_is_not_reexported_or_mapped() {
     let child = ModuleIr {
-        name: "hidden_import.child".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "hidden_import.child.Widget".to_owned(),
             base_classes: vec![],
@@ -214,20 +174,9 @@ fn non_traversed_import_origin_is_not_reexported_or_mapped() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("hidden_import.child", false)
     };
     let module = ModuleIr {
-        name: "hidden_import".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "hidden_import.make".to_owned(),
             kind: FunctionKindIr::Function,
@@ -235,14 +184,12 @@ fn non_traversed_import_origin_is_not_reexported_or_mapped() {
             return_type: "Alias".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "hidden_import.child.Widget".to_owned(),
             target: "hidden_import.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("hidden_import", true)
     };
 
     let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
@@ -266,9 +213,6 @@ fn non_traversed_import_origin_is_not_reexported_or_mapped() {
 #[test]
 fn disabled_class_import_origin_is_not_reexported_or_mapped() {
     let module = ModuleIr {
-        name: "disabled_class_import".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "disabled_class_import.Widget".to_owned(),
             base_classes: vec![],
@@ -276,7 +220,6 @@ fn disabled_class_import_origin_is_not_reexported_or_mapped() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "disabled_class_import.make".to_owned(),
             kind: FunctionKindIr::Function,
@@ -284,14 +227,11 @@ fn disabled_class_import_origin_is_not_reexported_or_mapped() {
             return_type: "Alias".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "disabled_class_import.Widget".to_owned(),
             target: "disabled_class_import.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("disabled_class_import", false)
     };
 
     let tokens = Codegen::new(Config::builder().generate_classes(false).build())
@@ -315,10 +255,6 @@ fn disabled_class_import_origin_is_not_reexported_or_mapped() {
 #[test]
 fn disabled_enum_import_origin_is_not_reexported_or_mapped() {
     let module = ModuleIr {
-        name: "disabled_enum_import".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
         enums: vec![EnumIr {
             name: "disabled_enum_import.Mode".to_owned(),
             kind: EnumKindIr::Enum,
@@ -340,14 +276,11 @@ fn disabled_enum_import_origin_is_not_reexported_or_mapped() {
             return_type: "Alias".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "disabled_enum_import.Mode".to_owned(),
             target: "disabled_enum_import.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("disabled_enum_import", false)
     };
 
     let tokens = Codegen::new(Config::builder().generate_enums(false).build())
@@ -371,9 +304,6 @@ fn disabled_enum_import_origin_is_not_reexported_or_mapped() {
 #[test]
 fn disabled_enum_does_not_collide_with_enabled_class_import() {
     let child = ModuleIr {
-        name: "disabled_enum_collision.child".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "disabled_enum_collision.child.Widget".to_owned(),
             base_classes: vec![],
@@ -381,19 +311,9 @@ fn disabled_enum_does_not_collide_with_enabled_class_import() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("disabled_enum_collision.child", false)
     };
     let module = ModuleIr {
-        name: "disabled_enum_collision".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
         enums: vec![EnumIr {
             name: "disabled_enum_collision.Alias".to_owned(),
             kind: EnumKindIr::Enum,
@@ -408,15 +328,12 @@ fn disabled_enum_does_not_collide_with_enabled_class_import() {
             string_backed: false,
             plain_mirror: false,
         }],
-        functions: vec![],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "disabled_enum_collision.child.Widget".to_owned(),
             target: "disabled_enum_collision.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("disabled_enum_collision", true)
     };
 
     let tokens = Codegen::new(Config::builder().generate_enums(false).build())
@@ -443,9 +360,6 @@ fn disabled_enum_does_not_collide_with_enabled_class_import() {
 #[test]
 fn disabled_import_alias_is_not_mapped_as_a_local_type() {
     let child = ModuleIr {
-        name: "disabled_import_alias.child".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "disabled_import_alias.child.Widget".to_owned(),
             base_classes: vec![],
@@ -453,20 +367,9 @@ fn disabled_import_alias_is_not_mapped_as_a_local_type() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("disabled_import_alias.child", false)
     };
     let module = ModuleIr {
-        name: "disabled_import_alias".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "disabled_import_alias.make".to_owned(),
             kind: FunctionKindIr::Function,
@@ -474,14 +377,12 @@ fn disabled_import_alias_is_not_mapped_as_a_local_type() {
             return_type: "Alias".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "disabled_import_alias.child.Widget".to_owned(),
             target: "disabled_import_alias.Alias".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("disabled_import_alias", true)
     };
 
     let tokens = Codegen::new(Config::builder().generate_imports(false).build())
@@ -566,33 +467,20 @@ fn disabled_value_and_type_var_import_origins_are_not_emitted() {
         },
     ] {
         let child = ModuleIr {
-            name: "disabled_origins.child".to_owned(),
-            docstring: None,
-            is_package: false,
-            classes: vec![],
-            enums: vec![],
             functions: case.child_functions,
             properties: case.child_properties,
-            submodules: vec![],
-            prelude: vec![],
-            imports: vec![],
             type_vars: case.child_type_vars,
+            ..empty_module("disabled_origins.child", false)
         };
         let module = ModuleIr {
-            name: "disabled_origins".to_owned(),
-            docstring: None,
-            is_package: true,
-            classes: vec![],
-            enums: vec![],
             functions: case.parent_functions,
             properties: case.parent_properties,
             submodules: vec![child],
-            prelude: vec![],
             imports: vec![ImportIr {
                 origin: "disabled_origins.child.C".to_owned(),
                 target: "disabled_origins.Alias".to_owned(),
             }],
-            type_vars: vec![],
+            ..empty_module("disabled_origins", true)
         };
 
         let tokens = Codegen::new(case.config)
@@ -642,17 +530,8 @@ fn disabled_class_members_do_not_affect_enabled_name_plans() {
         }],
     };
     let module = ModuleIr {
-        name: "member_flags".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![class],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("member_flags", false)
     };
 
     let methods_disabled = Codegen::new(Config::builder().generate_functions(false).build())
@@ -707,11 +586,6 @@ fn disabled_class_members_do_not_affect_enabled_name_plans() {
 #[test]
 fn disabled_module_function_does_not_reserve_property_name() {
     let module = ModuleIr {
-        name: "module_member_flags".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "module_member_flags.not-valid".to_owned(),
             kind: FunctionKindIr::Function,
@@ -727,10 +601,7 @@ fn disabled_module_function_does_not_reserve_property_name() {
             docstring: None,
             setter_docstring: None,
         }],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("module_member_flags", false)
     };
 
     let tokens = Codegen::new(Config::builder().generate_functions(false).build())
@@ -761,11 +632,6 @@ fn disabled_module_function_does_not_reserve_property_name() {
 #[test]
 fn property_import_uses_name_plan_without_disabled_functions() {
     let child = ModuleIr {
-        name: "property_import.child".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "property_import.child.not-valid".to_owned(),
             kind: FunctionKindIr::Function,
@@ -781,26 +647,15 @@ fn property_import_uses_name_plan_without_disabled_functions() {
             docstring: None,
             setter_docstring: None,
         }],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("property_import.child", false)
     };
     let module = ModuleIr {
-        name: "property_import".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "property_import.child.f_not_valid".to_owned(),
             target: "property_import.AliasProperty".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("property_import", true)
     };
 
     let tokens = Codegen::new(Config::builder().generate_functions(false).build())
@@ -855,17 +710,9 @@ fn prelude_name_reservations_only_include_emitted_items() {
 
     for (case, cfg) in disabled_cases {
         let mut module = ModuleIr {
-            name: "prelude_flags".to_owned(),
-            docstring: None,
-            is_package: true,
-            classes: vec![],
-            enums: vec![],
-            functions: vec![],
-            properties: vec![],
-            submodules: vec![],
             prelude: vec!["Exported".to_owned()],
-            imports: vec![],
             type_vars: vec!["prelude_flags.Exported".to_owned()],
+            ..empty_module("prelude_flags", true)
         };
         match case {
             "function" => module.functions.push(FunctionIr {
@@ -905,23 +752,10 @@ fn prelude_name_reservations_only_include_emitted_items() {
                 plain_mirror: false,
             }),
             "submodule" => module.submodules.push(ModuleIr {
-                name: "prelude_flags.prelude".to_owned(),
-                docstring: None,
-                is_package: false,
-                classes: vec![],
-                enums: vec![],
-                functions: vec![],
-                properties: vec![],
-                submodules: vec![],
-                prelude: vec![],
-                imports: vec![],
-                type_vars: vec![],
+                ..empty_module("prelude_flags.prelude", false)
             }),
             "import" => {
                 module.submodules.push(ModuleIr {
-                    name: "prelude_flags.child".to_owned(),
-                    docstring: None,
-                    is_package: false,
                     classes: vec![ClassIr {
                         name: "prelude_flags.child.C".to_owned(),
                         base_classes: vec![],
@@ -929,13 +763,7 @@ fn prelude_name_reservations_only_include_emitted_items() {
                         methods: vec![],
                         properties: vec![],
                     }],
-                    enums: vec![],
-                    functions: vec![],
-                    properties: vec![],
-                    submodules: vec![],
-                    prelude: vec![],
-                    imports: vec![],
-                    type_vars: vec![],
+                    ..empty_module("prelude_flags.child", false)
                 });
                 module.imports.push(ImportIr {
                     origin: "prelude_flags.child.C".to_owned(),
@@ -974,9 +802,6 @@ fn prelude_name_reservations_only_include_emitted_items() {
     }
 
     let child = ModuleIr {
-        name: "prelude_flags.child".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "prelude_flags.child.C".to_owned(),
             base_classes: vec![],
@@ -984,22 +809,9 @@ fn prelude_name_reservations_only_include_emitted_items() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("prelude_flags.child", false)
     };
     let module = ModuleIr {
-        name: "prelude_flags".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
         submodules: vec![child],
         prelude: vec!["Exported".to_owned()],
         imports: vec![ImportIr {
@@ -1007,6 +819,7 @@ fn prelude_name_reservations_only_include_emitted_items() {
             target: "prelude_flags.prelude".to_owned(),
         }],
         type_vars: vec!["prelude_flags.Exported".to_owned()],
+        ..empty_module("prelude_flags", true)
     };
     let tokens = Codegen::default()
         .modules_from_ir(SchemaIr {
@@ -1022,11 +835,6 @@ fn prelude_name_reservations_only_include_emitted_items() {
 #[test]
 fn callable_imports_use_their_final_allocated_names() {
     let child = ModuleIr {
-        name: "callable_imports.child".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "callable_imports.child.PYO3_BINDGEN_MODULE_NAME".to_owned(),
             kind: FunctionKindIr::Function,
@@ -1042,21 +850,10 @@ fn callable_imports_use_their_final_allocated_names() {
             docstring: None,
             setter_docstring: None,
         }],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("callable_imports.child", false)
     };
     let module = ModuleIr {
-        name: "callable_imports".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![
             ImportIr {
                 origin: "callable_imports.child.PYO3_BINDGEN_MODULE_NAME".to_owned(),
@@ -1067,7 +864,7 @@ fn callable_imports_use_their_final_allocated_names() {
                 target: "callable_imports.AliasProperty".to_owned(),
             },
         ],
-        type_vars: vec![],
+        ..empty_module("callable_imports", true)
     };
 
     let tokens = Codegen::default()
@@ -1097,11 +894,6 @@ fn callable_imports_use_their_final_allocated_names() {
 #[test]
 fn same_name_callable_imports_reuse_target_module_allocations() {
     let child = ModuleIr {
-        name: "same_callable_imports.child".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "same_callable_imports.child.PYO3_BINDGEN_MODULE_NAME".to_owned(),
             kind: FunctionKindIr::Function,
@@ -1117,21 +909,10 @@ fn same_name_callable_imports_reuse_target_module_allocations() {
             docstring: None,
             setter_docstring: None,
         }],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("same_callable_imports.child", false)
     };
     let module = ModuleIr {
-        name: "same_callable_imports".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![
             ImportIr {
                 origin: "same_callable_imports.child.PYO3_BINDGEN_MODULE_NAME".to_owned(),
@@ -1142,7 +923,7 @@ fn same_name_callable_imports_reuse_target_module_allocations() {
                 target: "same_callable_imports.PYO3_BINDGEN_INPUT_HASH".to_owned(),
             },
         ],
-        type_vars: vec![],
+        ..empty_module("same_callable_imports", true)
     };
 
     let tokens = Codegen::default()
@@ -1174,9 +955,6 @@ fn same_name_callable_imports_reuse_target_module_allocations() {
 #[test]
 fn module_import_alias_preserves_sanitized_descendant_paths() {
     let child = ModuleIr {
-        name: "alias_descendants.sub".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "alias_descendants.sub.Self".to_owned(),
             base_classes: vec![],
@@ -1184,20 +962,9 @@ fn module_import_alias_preserves_sanitized_descendant_paths() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("alias_descendants.sub", false)
     };
     let module = ModuleIr {
-        name: "alias_descendants".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "alias_descendants.make".to_owned(),
             kind: FunctionKindIr::Function,
@@ -1205,14 +972,12 @@ fn module_import_alias_preserves_sanitized_descendant_paths() {
             return_type: "renamed.Self".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
         imports: vec![ImportIr {
             origin: "alias_descendants.sub".to_owned(),
             target: "alias_descendants.renamed".to_owned(),
         }],
-        type_vars: vec![],
+        ..empty_module("alias_descendants", true)
     };
 
     let tokens = Codegen::default()
@@ -1251,9 +1016,6 @@ fn sanitized_local_type_references_compile_for_consumers() {
         docstring: None,
     };
     let module = ModuleIr {
-        name: "sanitized_types".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "sanitized_types.Self".to_owned(),
             base_classes: vec![],
@@ -1280,11 +1042,8 @@ fn sanitized_local_type_references_compile_for_consumers() {
             echo("echo_enum", "sanitized_types.super"),
             echo("echo_type_var", "sanitized_types.crate"),
         ],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
         type_vars: vec!["sanitized_types.crate".to_owned()],
+        ..empty_module("sanitized_types", false)
     };
 
     let tokens = Codegen::default()
@@ -1309,9 +1068,6 @@ fn sanitized_local_type_references_compile_for_consumers() {
 #[test]
 fn disabled_class_references_fall_back_dynamic_for_consumers() {
     let module = ModuleIr {
-        name: "PyObjectBase".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "PyObjectBase.Widget".to_owned(),
             base_classes: vec![],
@@ -1319,7 +1075,6 @@ fn disabled_class_references_fall_back_dynamic_for_consumers() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "PyObjectBase.echo".to_owned(),
             kind: FunctionKindIr::Function,
@@ -1332,11 +1087,7 @@ fn disabled_class_references_fall_back_dynamic_for_consumers() {
             return_type: "PyObjectBase.Widget".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("PyObjectBase", false)
     };
     let tokens = Codegen::new(Config::builder().generate_classes(false).build())
         .modules_from_ir(SchemaIr {
@@ -1359,10 +1110,6 @@ fn disabled_class_references_fall_back_dynamic_for_consumers() {
 #[test]
 fn disabled_enum_references_fall_back_dynamic_for_consumers() {
     let module = ModuleIr {
-        name: "disabled_enum".to_owned(),
-        docstring: None,
-        is_package: false,
-        classes: vec![],
         enums: vec![EnumIr {
             name: "disabled_enum.Mode".to_owned(),
             kind: EnumKindIr::Enum,
@@ -1389,11 +1136,7 @@ fn disabled_enum_references_fall_back_dynamic_for_consumers() {
             return_type: "disabled_enum.Mode".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("disabled_enum", false)
     };
     let tokens = Codegen::new(Config::builder().generate_enums(false).build())
         .modules_from_ir(SchemaIr {
@@ -1415,9 +1158,6 @@ fn disabled_enum_references_fall_back_dynamic_for_consumers() {
 #[test]
 fn non_traversed_type_references_fall_back_dynamic_for_consumers() {
     let child = ModuleIr {
-        name: "not_traversed.child".to_owned(),
-        docstring: None,
-        is_package: false,
         classes: vec![ClassIr {
             name: "not_traversed.child.Hidden".to_owned(),
             base_classes: vec![],
@@ -1425,20 +1165,9 @@ fn non_traversed_type_references_fall_back_dynamic_for_consumers() {
             methods: vec![],
             properties: vec![],
         }],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("not_traversed.child", false)
     };
     let module = ModuleIr {
-        name: "not_traversed".to_owned(),
-        docstring: None,
-        is_package: true,
-        classes: vec![],
-        enums: vec![],
         functions: vec![FunctionIr {
             name: "not_traversed.echo".to_owned(),
             kind: FunctionKindIr::Function,
@@ -1451,11 +1180,8 @@ fn non_traversed_type_references_fall_back_dynamic_for_consumers() {
             return_type: "not_traversed.child.Hidden".to_owned(),
             docstring: None,
         }],
-        properties: vec![],
         submodules: vec![child],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
+        ..empty_module("not_traversed", true)
     };
     let tokens = Codegen::new(Config::builder().traverse_submodules(false).build())
         .modules_from_ir(SchemaIr {
@@ -1484,49 +1210,52 @@ fn assert_generated_crate_checks(name: &str, fixture: &str, generated: &str) {
     );
 }
 
+#[cfg(any(feature = "numpy", feature = "num-complex"))]
+fn assert_optional_type_modes_compile(
+    feature: &str,
+    annotation: &str,
+    mapped_type: &str,
+    fixture: &str,
+) {
+    let direct = generated_function(annotation, false);
+    assert!(
+        direct.contains(mapped_type) && !direct.contains("pub fn with_value"),
+        "{feature}/direct output has the mapping without a call builder:\n{direct}"
+    );
+
+    let builder = generated_function(annotation, true);
+    assert!(
+        builder.contains(mapped_type) && builder.contains("pub fn with_value"),
+        "{feature}/call-builder output has both the mapping and builder:\n{builder}"
+    );
+    bounded_consumer::assert_consumer_libraries_compile(
+        &direct,
+        Some(&builder),
+        &format!("pyo3_bindgen_{feature}_modes"),
+        bounded_consumer::ConsumerManifest::Fixture(fixture),
+        &["--quiet", "--locked", "--lib", "--example", "second"],
+    );
+}
+
 #[cfg(feature = "num-complex")]
 #[test]
-fn generated_num_complex_binding_compiles_for_consumers() {
-    let generated = generated_function("complex", false);
-    assert!(generated.contains("::num_complex::Complex64"));
-    assert_generated_crate_checks(
-        "pyo3_bindgen_num_complex_fixture",
+fn generated_num_complex_bindings_compile_for_consumers() {
+    assert_optional_type_modes_compile(
+        "num-complex",
+        "complex",
+        "::num_complex::Complex64",
         "num_complex_consumer",
-        &generated,
     );
 }
 
 #[cfg(feature = "numpy")]
 #[test]
-fn generated_numpy_binding_compiles_for_consumers() {
-    let generated = generated_function("numpy.ndarray", false);
-    assert!(generated.contains("::numpy::PyUntypedArray"));
-    assert_generated_crate_checks("pyo3_bindgen_numpy_fixture", "numpy_consumer", &generated);
-}
-
-#[cfg(feature = "num-complex")]
-#[test]
-fn generated_num_complex_builder_compiles_for_consumers() {
-    let generated = generated_function("complex", true);
-    assert!(generated.contains("pub fn with_value"));
-    assert!(generated.contains("::num_complex::Complex64"));
-    assert_generated_crate_checks(
-        "pyo3_bindgen_complex_builder_fixture",
-        "num_complex_consumer",
-        &generated,
-    );
-}
-
-#[cfg(feature = "numpy")]
-#[test]
-fn generated_numpy_builder_compiles_for_consumers() {
-    let generated = generated_function("numpy.ndarray", true);
-    assert!(generated.contains("pub fn with_value"));
-    assert!(generated.contains("::numpy::PyUntypedArray"));
-    assert_generated_crate_checks(
-        "pyo3_bindgen_numpy_builder_fixture",
+fn generated_numpy_bindings_compile_for_consumers() {
+    assert_optional_type_modes_compile(
+        "numpy",
+        "numpy.ndarray",
+        "::numpy::PyUntypedArray",
         "numpy_consumer",
-        &generated,
     );
 }
 

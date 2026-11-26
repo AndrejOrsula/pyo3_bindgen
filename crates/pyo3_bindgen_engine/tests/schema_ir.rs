@@ -9,29 +9,16 @@ use pyo3_bindgen_engine::{
 };
 use std::process::Command;
 
+#[path = "../test_support/ir.rs"]
+mod ir;
+use ir::empty_module;
+
 #[path = "../test_support/bounded_consumer.rs"]
 mod bounded_consumer;
 use bounded_consumer::{OwnedTempDir, cargo_command_timeout};
 use pyo3::types::PyModule;
 use std::ffi::CString;
 use std::{env, fs, thread};
-
-/// A `ModuleIr` with every collection empty; individual tests fill in what they need.
-fn empty_module(name: &str, is_package: bool) -> ModuleIr {
-    ModuleIr {
-        name: name.to_owned(),
-        docstring: None,
-        is_package,
-        classes: vec![],
-        enums: vec![],
-        functions: vec![],
-        properties: vec![],
-        submodules: vec![],
-        prelude: vec![],
-        imports: vec![],
-        type_vars: vec![],
-    }
-}
 
 /// A base-less `ClassIr` with no members.
 fn class(name: &str, base_classes: Vec<String>) -> ClassIr {
@@ -148,7 +135,7 @@ fn bounded_external_source_context_cannot_claim_incremental_inputs() {
 }
 
 #[test]
-fn external_ir_semantic_errors_are_terminal_but_source_errors_are_immediate() {
+fn external_ir_semantic_errors_are_terminal() {
     let invalid = SchemaIr {
         modules: vec![
             empty_module("duplicate", false),
@@ -166,28 +153,6 @@ fn external_ir_semantic_errors_are_terminal_but_source_errors_are_immediate() {
             .to_string()
             .contains("duplicate module path 'duplicate'")
     );
-
-    let context = ExternalIrSourceContext::bounded(
-        format!("sha256:{}", "c".repeat(64)),
-        64,
-        128,
-        "test:complete_snapshot",
-    )
-    .expect("valid bounded-source identity must be accepted");
-    let codegen = Codegen::default()
-        .modules_from_ir_with_source_context(
-            SchemaIr {
-                modules: vec![empty_module("complete", false)],
-            },
-            context,
-        )
-        .expect("bounded external IR schema must be registered");
-    let error = codegen
-        .modules_from_ir(SchemaIr {
-            modules: vec![empty_module("incremental", false)],
-        })
-        .expect_err("bounded-context mixing must remain an immediate registration error");
-    assert!(error.to_string().contains("one complete schema snapshot"));
 }
 
 #[test]
@@ -1159,11 +1124,7 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
     // Equivalent hand-built IR (no live introspection).
     let ir = SchemaIr {
         modules: vec![ModuleIr {
-            name: "tinymod".to_owned(),
             docstring: Some("Tiny module.".to_owned()),
-            is_package: false,
-            classes: vec![],
-            enums: vec![],
             functions: vec![FunctionIr {
                 name: "tinymod.foo".to_owned(),
                 kind: FunctionKindIr::Function,
@@ -1176,11 +1137,7 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
                 return_type: "int".to_owned(),
                 docstring: None,
             }],
-            properties: vec![],
-            submodules: vec![],
-            prelude: vec![],
-            imports: vec![],
-            type_vars: vec![],
+            ..empty_module("tinymod", false)
         }],
     };
     let ir_tokens = Codegen::new(cfg)
@@ -1201,17 +1158,8 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
 fn sample_schema() -> SchemaIr {
     SchemaIr {
         modules: vec![ModuleIr {
-            name: "pkg".to_owned(),
             docstring: Some("Package.".to_owned()),
-            is_package: true,
-            classes: vec![],
-            enums: vec![],
-            functions: vec![],
-            properties: vec![],
             submodules: vec![ModuleIr {
-                name: "pkg.types".to_owned(),
-                docstring: None,
-                is_package: true,
                 enums: vec![EnumIr {
                     name: "pkg.types.Color".to_owned(),
                     kind: EnumKindIr::Enum,
@@ -1265,16 +1213,9 @@ fn sample_schema() -> SchemaIr {
                         ],
                     },
                 ],
-                functions: vec![],
-                properties: vec![],
-                submodules: vec![],
-                prelude: vec![],
-                imports: vec![],
-                type_vars: vec![],
+                ..empty_module("pkg.types", true)
             }],
-            prelude: vec![],
-            imports: vec![],
-            type_vars: vec![],
+            ..empty_module("pkg", true)
         }],
     }
 }

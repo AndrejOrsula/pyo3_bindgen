@@ -66,38 +66,32 @@ def ready():
     }
 
     #[test]
-    fn test_cli_help() {
-        // Arrange
-        let mut cmd = cli_command();
-
-        // Act
-        let assert = cmd.arg("-h").assert();
-
-        // Assert
-        assert.success().stdout(
-            predicate::str::contains(format!("Usage: {BIN_NAME}"))
-                .and(predicate::str::contains("Options:"))
-                .and(predicate::str::contains("--module-name <MODULE_NAMES>"))
-                .and(predicate::str::contains("--output <OUTPUT>"))
-                .and(predicate::str::contains("--output-dir <OUTPUT_DIR>"))
-                .and(predicate::str::contains("--report <REPORT>"))
-                .and(predicate::str::contains("--check"))
-                .and(predicate::str::contains("--write-if-changed"))
-                .and(predicate::str::contains("--include-private"))
-                .and(predicate::str::contains("--no-traverse-submodules"))
-                .and(predicate::str::contains("--strict-completeness"))
-                .and(predicate::str::contains(
-                    "--blocklist-name <BLOCKLIST_NAMES>",
-                )),
-        );
-    }
-
-    #[test]
-    fn root_help_lists_every_subcommand_including_stub() {
+    fn root_help_documents_subcommands_examples_and_options() {
         for flag in ["-h", "--help"] {
             let output = cli_command().arg(flag).output().unwrap();
             assert_eq!(output.status.code(), Some(0), "{flag}: {output:?}");
             let help = String::from_utf8(output.stdout).unwrap();
+
+            assert!(
+                help.contains(&format!("Usage: {BIN_NAME}")),
+                "{flag}: {help}"
+            );
+            assert!(help.contains("Options:"), "{flag}: {help}");
+            for option in [
+                "--module-name <MODULE_NAMES>",
+                "--output <OUTPUT>",
+                "--output-dir <OUTPUT_DIR>",
+                "--report <REPORT>",
+                "--check",
+                "--write-if-changed",
+                "--include-private",
+                "--no-traverse-submodules",
+                "--strict-completeness",
+                "--blocklist-name <BLOCKLIST_NAMES>",
+            ] {
+                assert!(help.contains(option), "{flag} must list {option}: {help}");
+            }
+
             assert!(help.contains("\nCommands:\n"), "{flag}: {help}");
             for subcommand in ["capture", "compare", "doctor", "name-plan", "stub"] {
                 assert!(
@@ -115,15 +109,7 @@ def ready():
                 cfg!(not(feature = "stubs")),
                 "{flag}: {stub_line}"
             );
-        }
-    }
 
-    #[test]
-    fn root_help_shows_a_live_example_and_task_grouped_options() {
-        for flag in ["-h", "--help"] {
-            let output = cli_command().arg(flag).output().unwrap();
-            assert_eq!(output.status.code(), Some(0), "{flag}: {output:?}");
-            let help = String::from_utf8(output.stdout).unwrap();
             assert!(
                 help.contains("pyo3_bindgen -m math --root math.sqrt -o bindings.rs"),
                 "{flag}: {help}"
@@ -149,6 +135,24 @@ def ready():
                     "{flag} should list {option} under {heading}"
                 );
             }
+
+            if flag == "--help" {
+                for subcommand in ["compare", "capture", "doctor"]
+                    .into_iter()
+                    .chain(cfg!(feature = "stubs").then_some("stub"))
+                {
+                    let own = cli_command().args([subcommand, "--help"]).output().unwrap();
+                    assert_eq!(own.status.code(), Some(0), "{subcommand}: {own:?}");
+                    let own = String::from_utf8(own.stdout).unwrap();
+                    let summary = own.lines().next().unwrap();
+                    let listed = help
+                        .lines()
+                        .find_map(|line| line.trim_start().strip_prefix(subcommand))
+                        .map(str::trim)
+                        .unwrap();
+                    assert_eq!(listed, summary, "{subcommand}");
+                }
+            }
         }
     }
 
@@ -171,28 +175,6 @@ def ready():
                  `--features stubs`\n",
                 "{args:?}"
             );
-        }
-    }
-
-    #[test]
-    fn root_help_summaries_match_each_subcommand_help() {
-        let mut subcommands = vec!["compare", "capture", "doctor"];
-        if cfg!(feature = "stubs") {
-            subcommands.push("stub");
-        }
-        let root = cli_command().arg("--help").output().unwrap();
-        let root = String::from_utf8(root.stdout).unwrap();
-        for subcommand in subcommands {
-            let own = cli_command().args([subcommand, "--help"]).output().unwrap();
-            assert_eq!(own.status.code(), Some(0), "{subcommand}: {own:?}");
-            let own = String::from_utf8(own.stdout).unwrap();
-            let summary = own.lines().next().unwrap();
-            let listed = root
-                .lines()
-                .find_map(|line| line.trim_start().strip_prefix(subcommand))
-                .map(str::trim)
-                .unwrap();
-            assert_eq!(listed, summary, "{subcommand}");
         }
     }
 
@@ -266,13 +248,10 @@ def ready():
 
     #[test]
     fn test_cli_default() {
-        // Arrange
         let mut cmd = cli_command();
 
-        // Act
         let assert = cmd.assert();
 
-        // Assert
         assert.code(2).stderr(
             predicate::str::contains("ERROR[invalid_arguments]")
                 .and(predicate::str::contains(
@@ -405,10 +384,8 @@ def ready():
 
     #[test]
     fn test_cli_bindgen_os() {
-        // Arrange
         let mut cmd = cli_command();
 
-        // Act
         let assert = cmd.arg("-m").arg("os").assert();
 
         // Assert: success and stdout contains expected generated item
@@ -419,10 +396,8 @@ def ready():
 
     #[test]
     fn test_cli_bindgen_sys() {
-        // Arrange
         let mut cmd = cli_command();
 
-        // Act
         let assert = cmd.arg("-m").arg("sys").assert();
 
         // Assert: success and stdout contains expected generated item
@@ -563,14 +538,12 @@ def ready():
 
     #[test]
     fn test_cli_file_report_and_check_mode() {
-        // Arrange
         let temp_dir = temp_dir("file_report_and_check_mode");
         let output = temp_dir.join("bindings.rs");
         let report = temp_dir.join("report.json");
         fs::write(&output, "old bindings\n").unwrap();
         fs::write(&report, "old report\n").unwrap();
 
-        // Act
         let mut generate_cmd = cli_command();
         let generate_assert = generate_cmd
             .args(["-m", "sys", "--output"])
@@ -579,7 +552,6 @@ def ready():
             .arg(&report)
             .assert();
 
-        // Assert
         generate_assert.code(expected_file_publication_exit_code());
         let output_bytes = fs::read(&output).unwrap();
         assert!(String::from_utf8_lossy(&output_bytes).contains("pub mod sys"));
@@ -897,7 +869,6 @@ class Choice(Enum):
 
     #[test]
     fn test_cli_rejects_concurrent_writer_for_same_artifact_set() {
-        // Arrange
         let temp_dir = temp_dir("rejects_concurrent_writer_for_same_artifact_set");
         let python_dir = temp_dir.join("python");
         let marker = temp_dir.join("import-started");
@@ -942,7 +913,6 @@ class Choice(Enum):
             .arg(&report)
             .assert();
 
-        // Assert
         second_assert
             .failure()
             .stderr(predicate::str::contains("locked by active process"));
@@ -1310,7 +1280,6 @@ def ready():
         abandoned.kill().unwrap();
         abandoned.wait().unwrap();
 
-        // Act
         let mut replacement = cli_command();
         let replacement_assert = replacement
             .env("PYTHONPATH", &python_dir)
@@ -1325,7 +1294,6 @@ def ready():
             .arg(&report)
             .assert();
 
-        // Assert
         replacement_assert.code(expected_file_publication_exit_code());
         assert!(fs::read_to_string(output).unwrap().contains("pub fn ready"));
         let _report_json: serde_json::Value =
@@ -1342,7 +1310,6 @@ def ready():
         fs::write(&output, original).unwrap();
         fs::create_dir(&report_directory).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "sys", "--output"])
@@ -1365,7 +1332,6 @@ def ready():
         let report = temp_dir.join("report.json");
         fs::create_dir(&output_directory).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "sys", "--output"])
@@ -1383,7 +1349,6 @@ def ready():
 
     #[test]
     fn test_cli_rejects_output_report_alias_before_writing() {
-        // Arrange
         let temp_dir = temp_dir("rejects_output_report_alias_before_writing");
         let output = temp_dir.join("bindings.rs");
         let original = "existing bindings\n";
@@ -1412,7 +1377,6 @@ def ready():
 
     #[test]
     fn test_cli_check_rejects_output_dir_report_alias_before_writing() {
-        // Arrange
         let temp_dir = temp_dir("check_rejects_output_dir_report_alias_before_writing");
         let output_dir = temp_dir.join("generated");
         fs::create_dir_all(&output_dir).unwrap();
@@ -1449,7 +1413,6 @@ def ready():
         // even when the host OS normally uses case-sensitive volumes.
         let temp_dir = temp_dir("rejects_case_insensitive_output_report_alias");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .current_dir(&temp_dir)
@@ -1463,7 +1426,6 @@ def ready():
             ])
             .assert();
 
-        // Assert
         assert.failure().stderr(predicate::str::contains(
             "--output/--output-dir and --report must refer to different files",
         ));
@@ -1547,7 +1509,6 @@ def ready():
         let original = "existing bindings\n";
         fs::write(&output, original).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .current_dir(&temp_dir)
@@ -1575,7 +1536,6 @@ def ready():
         // that Win32 aliases `generated.` to `generated`.
         let temp_dir = temp_dir("rejects_missing_parent_win32_alias");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .current_dir(&temp_dir)
@@ -1589,7 +1549,6 @@ def ready():
             ])
             .assert();
 
-        // Assert
         assert
             .failure()
             .stderr(predicate::str::contains("not valid on Windows"));
@@ -1648,7 +1607,6 @@ def ready():
     fn test_cli_rejects_symlinked_output_report_alias_before_writing() {
         use std::os::unix::fs::symlink;
 
-        // Arrange
         let temp_dir = temp_dir("rejects_symlinked_output_report_alias_before_writing");
         let real_dir = temp_dir.join("real");
         fs::create_dir_all(&real_dir).unwrap();
@@ -1669,7 +1627,6 @@ def ready():
             ])
             .assert();
 
-        // Assert
         assert.failure().stderr(predicate::str::contains(
             "--output/--output-dir and --report must refer to different files",
         ));
@@ -1693,7 +1650,6 @@ def ready():
         symlink(&deep_dir, temp_dir.join("link")).unwrap();
         let output = temp_dir.join("sub").join("bindings.rs");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .current_dir(&temp_dir)
@@ -1707,7 +1663,6 @@ def ready():
             ])
             .assert();
 
-        // Assert
         assert.failure().stderr(predicate::str::contains(
             "--output/--output-dir and --report must refer to different files",
         ));
@@ -1847,17 +1802,14 @@ class Child(Base):
     fn test_cli_rejects_dangling_output_symlink_before_writing() {
         use std::os::unix::fs::symlink;
 
-        // Arrange
         let temp_dir = temp_dir("rejects_dangling_output_symlink_before_writing");
         let target = temp_dir.join("missing-target.rs");
         let output = temp_dir.join("bindings.rs");
         symlink(&target, &output).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd.args(["-m", "sys", "--output"]).arg(&output).assert();
 
-        // Assert
         assert
             .failure()
             .stderr(predicate::str::contains("symbolic link destination"));
@@ -1872,17 +1824,14 @@ class Child(Base):
 
     #[test]
     fn test_cli_output_dir() {
-        // Arrange
         let temp_dir = temp_dir("output_dir");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "sys", "--output-dir"])
             .arg(&temp_dir)
             .assert();
 
-        // Assert
         assert.code(expected_file_publication_exit_code());
         assert!(temp_dir.join("bindings.rs").exists());
     }
@@ -1892,20 +1841,17 @@ class Child(Base):
     fn test_cli_atomic_replacement_preserves_destination_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        // Arrange
         let temp_dir = temp_dir("atomic_replacement_preserves_destination_permissions");
         let output = temp_dir.join("bindings.rs");
         fs::write(&output, "old bindings\n").unwrap();
         fs::set_permissions(&output, fs::Permissions::from_mode(0o640)).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         cmd.args(["-m", "sys", "--output"])
             .arg(&output)
             .assert()
             .success();
 
-        // Assert
         assert!(fs::read_to_string(&output).unwrap().contains("pub mod sys"));
         assert_eq!(
             fs::metadata(output).unwrap().permissions().mode() & 0o777,
@@ -1918,7 +1864,6 @@ class Child(Base):
     fn test_cli_rejects_existing_output_symlink_without_touching_target() {
         use std::os::unix::fs::symlink;
 
-        // Arrange
         let temp_dir = temp_dir("rejects_existing_output_symlink");
         let target = temp_dir.join("real-bindings.rs");
         let output = temp_dir.join("bindings.rs");
@@ -1926,11 +1871,9 @@ class Child(Base):
         fs::write(&target, original).unwrap();
         symlink(&target, &output).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd.args(["-m", "sys", "--output"]).arg(&output).assert();
 
-        // Assert
         assert
             .failure()
             .stderr(predicate::str::contains("symbolic link destination"));
@@ -1948,7 +1891,6 @@ class Child(Base):
     fn test_cli_rejects_existing_report_symlink_without_touching_target() {
         use std::os::unix::fs::symlink;
 
-        // Arrange
         let temp_dir = temp_dir("rejects_existing_report_symlink");
         let target = temp_dir.join("real-report.json");
         let report = temp_dir.join("report.json");
@@ -1956,11 +1898,9 @@ class Child(Base):
         fs::write(&target, original).unwrap();
         symlink(&target, &report).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd.args(["-m", "sys", "--report"]).arg(&report).assert();
 
-        // Assert
         assert
             .failure()
             .stderr(predicate::str::contains("symbolic link destination"));
@@ -1975,7 +1915,6 @@ class Child(Base):
 
     #[test]
     fn test_cli_warning_policy_report() {
-        // Arrange
         let temp_dir = temp_dir("warning_policy_report");
         let python_dir = temp_dir.join("python");
         fs::create_dir_all(&python_dir).unwrap();
@@ -1993,7 +1932,6 @@ class Permission(Flag):
         .unwrap();
         let report = temp_dir.join("warning_report.json");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .env("PYTHONPATH", &python_dir)
@@ -2001,7 +1939,6 @@ class Permission(Flag):
             .arg(&report)
             .assert();
 
-        // Assert
         assert
             .failure()
             .stderr(predicate::str::contains("--deny-warnings is set"));
@@ -2026,7 +1963,6 @@ class Permission(Flag):
 
     #[test]
     fn test_cli_filters_private_blocklist_and_submodule_traversal() {
-        // Arrange
         let temp_dir = temp_dir("filters_private_blocklist_and_submodule_traversal");
         let python_dir = temp_dir.join("python");
         let package_dir = python_dir.join("filterpkg");
@@ -2353,13 +2289,11 @@ class Permission(Flag):
 
     #[test]
     fn test_cli_ir_writes_output_file() {
-        // Arrange
         let temp_dir = temp_dir("ir_writes_output_file");
         let ir_path = temp_dir.join("schema.json");
         let output_path = temp_dir.join("bindings.rs");
         fs::write(&ir_path, minimal_ir_json()).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         cmd.arg("--ir")
             .arg(&ir_path)
@@ -2811,7 +2745,6 @@ class Permission(Flag):
         let temp_dir = temp_dir("ir_missing_file");
         let ir_path = temp_dir.join("nonexistent.json");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd.arg("--ir").arg(&ir_path).assert();
 
@@ -2829,7 +2762,6 @@ class Permission(Flag):
         let ir_path = temp_dir.join("bad.json");
         fs::write(&ir_path, "{ not valid json }").unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd.arg("--ir").arg(&ir_path).assert();
 
@@ -2882,13 +2814,11 @@ class Permission(Flag):
 
     #[test]
     fn test_cli_ir_with_report() {
-        // Arrange
         let temp_dir = temp_dir("ir_with_report");
         let ir_path = temp_dir.join("schema.json");
         let report_path = temp_dir.join("report.json");
         fs::write(&ir_path, minimal_ir_json()).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .arg("--ir")
@@ -2913,18 +2843,15 @@ class Permission(Flag):
 
     #[test]
     fn test_cli_parse_failure_writes_report() {
-        // Arrange
         let temp_dir = temp_dir("parse_failure_writes_report");
         let report = temp_dir.join("failure_report.json");
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "definitely_missing_bindgen_module", "--report"])
             .arg(&report)
             .assert();
 
-        // Assert
         assert
             .failure()
             .stderr(predicate::str::contains("Failed to parse the content"));
@@ -2946,7 +2873,6 @@ class Permission(Flag):
         let report_directory = temp_dir.join("report-directory");
         fs::create_dir(&report_directory).unwrap();
 
-        // Act
         let mut cmd = cli_command();
         let assert = cmd
             .args(["-m", "definitely_missing_bindgen_module", "--report"])

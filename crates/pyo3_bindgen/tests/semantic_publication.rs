@@ -13,6 +13,9 @@ use std::path::Path;
 #[allow(dead_code)]
 mod bounded_consumer;
 
+#[path = "test_support/paired_ir.rs"]
+mod paired_ir;
+
 fn generated(analysis: bool) -> SelectionOutput {
     let mut options = SelectionOutputOptions::default();
     if analysis {
@@ -21,21 +24,7 @@ fn generated(analysis: bool) -> SelectionOutput {
     Codegen::default()
         .with_selection(SelectionOptions::new(["paired"]))
         .unwrap()
-        .modules_from_ir(pyo3_bindgen::SchemaIr {
-            modules: vec![pyo3_bindgen::ModuleIr {
-                name: "paired".into(),
-                docstring: None,
-                is_package: false,
-                classes: Vec::new(),
-                enums: Vec::new(),
-                functions: Vec::new(),
-                properties: Vec::new(),
-                submodules: Vec::new(),
-                prelude: Vec::new(),
-                imports: Vec::new(),
-                type_vars: Vec::new(),
-            }],
-        })
+        .modules_from_ir(paired_ir::schema_ir())
         .unwrap()
         .generate_artifact_with_selection_output(options)
         .unwrap()

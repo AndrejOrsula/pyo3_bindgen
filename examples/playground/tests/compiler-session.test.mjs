@@ -192,12 +192,12 @@ test('exact complete crate maps reuse one successful result independent of key o
 });
 
 test('invalid crate inputs fail before cache lookup, guest setup, or compilation', async () => {
+  const harness = createHarness();
   for (const [id, files, expected] of [
     [1, { 'src/main.rs': '', '../escape.rs': 'bad' }, /Invalid crate file/],
     [2, { 'Cargo.toml': '' }, /has no src\/main.rs/],
     [3, { 'src/main.rs': 'x'.repeat(16 * 1024 * 1024 + 1) }, /exceeds .* UTF-8 bytes/],
   ]) {
-    const harness = createHarness();
     const messages = await harness.run(id, files);
     assert.match(errorOf(messages)?.message ?? '', expected);
     assert.deepEqual(harness.counts, { setup: 0, compile: 0, link: 0 });

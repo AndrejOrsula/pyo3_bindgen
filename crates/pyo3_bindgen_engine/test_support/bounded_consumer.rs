@@ -601,6 +601,17 @@ pub fn assert_consumer_compiles(
     manifest: ConsumerManifest<'_>,
     cargo_args: &[&str],
 ) {
+    assert_consumer_libraries_compile(source, None, tag, manifest, cargo_args);
+}
+
+/// Write the library sources and check the targets selected by `cargo_args`.
+pub fn assert_consumer_libraries_compile(
+    source: &str,
+    second_source: Option<&str>,
+    tag: &str,
+    manifest: ConsumerManifest<'_>,
+    cargo_args: &[&str],
+) {
     let mut working_directory = OwnedTempDir::allocate(tag).unwrap_or_else(|error| {
         panic!("failed to allocate consumer directory for `{tag}`: {error}")
     });
@@ -631,21 +642,45 @@ pub fn assert_consumer_compiles(
         .current_dir(&crate_dir)
         .env("CARGO_TARGET_DIR", crate_dir.join("target"));
 
+    if let Some(second) = second_source {
+        use std::io::Write as _;
+        fs::write(crate_dir.join("src/second.rs"), second).expect("write second library");
+        let mut manifest = OpenOptions::new()
+            .append(true)
+            .open(crate_dir.join("Cargo.toml"))
+            .expect("open consumer manifest");
+        writeln!(
+            manifest,
+            "\n[[example]]\nname = \"second\"\npath = \"src/second.rs\"\ncrate-type = [\"rlib\"]"
+        )
+        .expect("declare second library");
+    }
+    let source_report = || {
+        let mut report = format!("--- generated lib.rs ---\n{source}");
+        if let Some(second) = second_source {
+            report.push_str("\n--- generated second.rs ---\n");
+            report.push_str(second);
+        }
+        report
+    };
+
     match working_directory.run(&mut command, cargo_command_timeout()) {
         Ok(output) => assert!(
             output.status.success(),
-            "generated consumer failed to compile\nstatus: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",
+            "generated consumer failed to compile\nstatus: {}\nstdout log: {}\nstderr log: {}\nstdout:\n{}\nstderr:\n{}\n\n{}",
             output.status,
             output.stdout_path.display(),
             output.stderr_path.display(),
             output.stdout,
             output.stderr,
+            source_report(),
         ),
         Err(error) => panic!(
-            "bounded generated consumer check failed: {error}\nworking directory: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{source}",
+            "bounded generated consumer check failed: {error}\nworking directory: {}\nstdout:\n{}\nstderr:\n{}\n\n{}",
             error.working_directory().display(),
             error.stdout(),
             error.stderr(),
+            source_report(),
         ),
     }
 }
