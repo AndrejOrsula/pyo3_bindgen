@@ -426,7 +426,7 @@ jobs:
     timeout-minutes: 30
     env:
       PYO3_CROSS: "1"
-      PYO3_CROSS_PYTHON_VERSION: "3.11"
+      PYO3_CROSS_PYTHON_VERSION: "3.13"
       PYO3_CROSS_PYTHON_IMPLEMENTATION: "GraalVM"
       RUSTFLAGS: "-D warnings"
     steps:

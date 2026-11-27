@@ -74,6 +74,10 @@ impl DocumentationFixture {
         .unwrap();
         fixture.write("public-fixture.md", "# Plan\n");
         fixture.write("public-fixture.md", "# Fixture guide\n");
+        fixture.write(
+            "Cargo.toml",
+            "[workspace.package]\nversion = \"0.6.0\"\nrepository = \"https://github.com/AndrejOrsula/pyo3_bindgen\"\n",
+        );
         fixture.write("README.md", "# Overview\n");
         fixture.write("docs/nested/contract.md", "# Contract\n");
         fixture.write(
@@ -95,6 +99,26 @@ impl DocumentationFixture {
             .output()
             .unwrap()
     }
+}
+
+fn assert_readme_link_fails_with(
+    fixture: &DocumentationFixture,
+    markdown: &str,
+    expected_diagnostic: &str,
+    case: &str,
+) {
+    fixture.write("README.md", markdown);
+    let output = fixture.check();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "{case} should fail documentation validation\nstdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains(expected_diagnostic),
+        "{case} should report {expected_diagnostic:?}\nstderr:\n{stderr}"
+    );
 }
 
 impl Drop for DocumentationFixture {
@@ -178,6 +202,221 @@ fn documentation_contract_covers_nested_new_files_and_root_links() {
         String::from_utf8_lossy(&escaped.stderr).contains("local link escapes repository"),
         "documentation error should report a repository escape\nstderr:\n{}",
         String::from_utf8_lossy(&escaped.stderr)
+    );
+}
+
+#[test]
+fn workspace_source_links_use_the_current_release_tag_and_existing_paths() {
+    let fixture = DocumentationFixture::new();
+    fixture.write(
+        "README.md",
+        "[Contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/nested/contract.md#contract)\n",
+    );
+    let valid = fixture.check();
+    assert!(
+        valid.status.success(),
+        "a tagged source link to an existing file and heading should pass\nstderr:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    fixture.write(
+        "docs/nested/contract.md",
+        "# Contract\n\n### Option 1: Build script\n",
+    );
+    fixture.write(
+        "README.md",
+        "[Build script](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/nested/contract.md#option-1-build-script)\n",
+    );
+    let section = fixture.check();
+    assert!(
+        section.status.success(),
+        "a tagged source link to a numbered legacy heading anchor should pass\nstderr:\n{}",
+        String::from_utf8_lossy(&section.stderr)
+    );
+
+    let invalid_links = [
+        (
+            "wrong release ref",
+            "[Contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/main/docs/nested/contract.md#contract)\n",
+            "workspace source link uses ref 'main'; expected v0.6.0",
+        ),
+        (
+            "missing tagged path",
+            "[Missing](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/missing.md)\n",
+            "missing tagged workspace source path",
+        ),
+        (
+            "blob URL to a directory",
+            "[Directory](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/nested)\n",
+            "workspace source link has the wrong path type",
+        ),
+        (
+            "tree URL to a file",
+            "[File](https://github.com/AndrejOrsula/pyo3_bindgen/tree/v0.6.0/docs/nested/contract.md)\n",
+            "workspace source link has the wrong path type",
+        ),
+        (
+            "missing heading anchor",
+            "[Contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/nested/contract.md#missing)\n",
+            "missing Markdown heading anchor",
+        ),
+        (
+            "incomplete blob URL",
+            "[Malformed](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0)\n",
+            "incomplete workspace source URL",
+        ),
+        (
+            "published relative workspace path",
+            "[Contract](docs/nested/contract.md#contract)\n",
+            "published README workspace paths must use a versioned repository URL",
+        ),
+    ];
+    for (case, markdown, diagnostic) in invalid_links {
+        assert_readme_link_fails_with(&fixture, markdown, diagnostic, case);
+    }
+}
+
+#[test]
+fn explicit_html_anchors_work_but_code_examples_do_not_define_anchors_or_links() {
+    let fixture = DocumentationFixture::new();
+    let usage_url = "https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/USAGE.md";
+    fixture.write(
+        "docs/USAGE.md",
+        "<a id=\"run-a-bundled-rust-consumer\"></a>\n\n# Contract\n\nInline <a id=\"inline-bookmark\"></a> text.\n",
+    );
+    fixture.write(
+        "docs/README.md",
+        "[Plan](../public-fixture.md)\n[Guide](../public-fixture.md)\n[Overview](../README.md)\n[Contract](nested/contract.md)\n[Usage](USAGE.md)\n",
+    );
+    fixture.write(
+        "README.md",
+        &format!(
+            "<a id=\"-option-3-cli-tool\"></a>[CLI](#-option-3-cli-tool)\n\n[Standalone]({usage_url}#run-a-bundled-rust-consumer)\n[Inline]({usage_url}#inline-bookmark)\n[Rendered inline]({usage_url}#user-content-inline-bookmark)\n"
+        ),
+    );
+    let anchors = fixture.check();
+    assert!(
+        anchors.status.success(),
+        "standalone, inline, and README-local HTML anchors should pass\nstderr:\n{}",
+        String::from_utf8_lossy(&anchors.stderr)
+    );
+
+    fixture.write(
+        "docs/USAGE.md",
+        "# Duplicate heading\n\n# Duplicate heading\n",
+    );
+    fixture.write(
+        "README.md",
+        "[Second](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/USAGE.md#duplicate-heading-1)\n",
+    );
+    let duplicate = fixture.check();
+    assert!(
+        duplicate.status.success(),
+        "generated duplicate heading slugs should keep their numbered suffix\nstderr:\n{}",
+        String::from_utf8_lossy(&duplicate.stderr)
+    );
+
+    let source_url =
+        "https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/nested/contract.md";
+    fixture.write(
+        "docs/nested/contract.md",
+        "# Contract\n\n```html\n<a id=\"example-bookmark\"></a>\n# Example heading\n[Broken](missing.md)\n```\n\n`<a id=\"inline-code-bookmark\"></a>`\n\\<a id=\"escaped-bookmark\"></a>\n<!-- <a id=\"comment-bookmark\"></a> -->\n<a data-id=\"data-bookmark\"></a>\n`[Inline broken](missing-inline.md)`\n",
+    );
+    fixture.write("README.md", &format!("[Contract]({source_url}#contract)\n"));
+    let valid = fixture.check();
+    assert!(
+        valid.status.success(),
+        "links and anchors inside Markdown examples should be ignored\nstderr:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    let missing_fragments = [
+        "example-bookmark",
+        "example-heading",
+        "inline-code-bookmark",
+        "escaped-bookmark",
+        "comment-bookmark",
+        "data-bookmark",
+    ];
+    fixture.write(
+        "README.md",
+        &missing_fragments
+            .iter()
+            .map(|fragment| format!("[{fragment}]({source_url}#{fragment})"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let missing = fixture.check();
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        !missing.status.success(),
+        "bookmarks defined only by code, escaped, commented, or data-id markup should fail\nstderr:\n{stderr}"
+    );
+    for fragment in missing_fragments {
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains("missing Markdown heading anchor")
+                    && line.contains(&format!("#{fragment}"))
+            }),
+            "expected missing-anchor diagnostic for #{fragment}\nstderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("missing local Markdown target"),
+        "Markdown example links should not be checked\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn inline_code_spans_do_not_hide_links_across_blank_paragraphs() {
+    let fixture = DocumentationFixture::new();
+    fixture.write(
+        "docs/nested/contract.md",
+        "Literal tick: `\n\n[Broken](missing.md)\n\nThis paragraph ends with a literal backtick: `\n",
+    );
+    let output = fixture.check();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("missing local Markdown target: missing.md"),
+        "a real link after a blank paragraph must remain visible to the checker\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn historical_repository_links_in_nested_documents_remain_external() {
+    let fixture = DocumentationFixture::new();
+    fixture.write(
+        "docs/nested/contract.md",
+        "# Contract\n[Historical](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.5.0/docs/old.md)\n",
+    );
+    let output = fixture.check();
+    assert!(
+        output.status.success(),
+        "historical repository links outside the shared README should remain external\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_symlinks_outside_repository_still_fail() {
+    use std::os::unix::fs as unix_fs;
+
+    let fixture = DocumentationFixture::new();
+    let outside = DocumentationFixture::empty();
+    let outside_file = outside.0.join("outside.txt");
+    fs::write(&outside_file, "outside\n").unwrap();
+    unix_fs::symlink(&outside_file, fixture.0.join("escape.txt")).unwrap();
+    fixture.write("README.md", "[Escape](escape.txt)\n");
+    let output = fixture.check();
+    assert!(
+        !output.status.success(),
+        "a symlink escaping the repository should fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("local link escapes repository"),
+        "the checker should report a repository escape\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

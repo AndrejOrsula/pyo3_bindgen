@@ -409,31 +409,53 @@ print("\t".join(value for _, value in fields))
 ' "$package_order" "${RELEASE_PACKAGES[@]}"
 }
 
-# Writes `sha256sum`-style lines for the packaged archives, in the given package
-# order, to an absolute path. This is the record of what package verification
-# built; the publisher uploads nothing whose checksum differs from it.
+# Checks archive parity between default and all-feature package builds, then
+# optionally writes `sha256sum`-style lines for the verified archives.
 release_common_write_archive_checksums() {
     local +x python_bin="$1"
     local +x output_file="$2"
-    local +x package_directory="$3"
-    local +x version="$4"
-    shift 4
+    local +x default_package_directory="$3"
+    local +x all_features_package_directory="$4"
+    local +x version="$5"
+    shift 5
 
     "$python_bin" -c '
 import hashlib
 import os
+import stat
 import sys
 
-output_file, package_directory, version = sys.argv[1:4]
+output_file, default_directory, all_features_directory, version = sys.argv[1:5]
 lines = []
-for package in sys.argv[4:]:
+def digest(directory, name, mode):
+    path = os.path.join(directory, name)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise SystemExit("release archive parity: missing {} archive {}".format(mode, name))
+    except OSError as error:
+        raise SystemExit("release archive parity: cannot open {} archive {}: {}".format(mode, name, error))
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise SystemExit("release archive parity: {} is not a regular file".format(name))
+    with os.fdopen(descriptor, "rb") as archive:
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+            hasher.update(chunk)
+        return hasher.hexdigest()
+
+for package in sys.argv[5:]:
     name = "{}-{}.crate".format(package, version)
-    with open(os.path.join(package_directory, name), "rb") as archive:
-        lines.append("{}  {}\n".format(hashlib.sha256(archive.read()).hexdigest(), name))
-descriptor = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as output:
-    output.write("".join(lines))
-' "$output_file" "$package_directory" "$version" "$@"
+    default_hash = digest(default_directory, name, "default")
+    all_features_hash = digest(all_features_directory, name, "all-feature")
+    if default_hash != all_features_hash:
+        raise SystemExit("release archive parity: {} differs between default and all-feature builds (default {}, all-feature {})".format(name, default_hash, all_features_hash))
+    lines.append("{}  {}\n".format(default_hash, name))
+if output_file:
+    descriptor = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as output:
+        output.write("".join(lines))
+' "$output_file" "$default_package_directory" "$all_features_package_directory" "$version" "$@"
 }
 
 # Prints the checksums recorded by release_common_write_archive_checksums, one

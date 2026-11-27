@@ -1769,19 +1769,22 @@ impl ReleaseCheckFixture {
                 r#"#!/usr/bin/env bash
 set -Eeuo pipefail
 [[ "$*" == 'toolchain list --verbose' ]] || exit 97
-printf '%s\n' "1.2.3-x86_64-unknown-linux-gnu ${RELEASE_TEST_TOOLCHAIN_ROOT:?}"
+printf '%s\n' "${RELEASE_RUST_TOOLCHAIN:?}-x86_64-unknown-linux-gnu ${RELEASE_TEST_TOOLCHAIN_ROOT:?}"
 "#,
             ),
             (
                 "bin/rustc",
-                "#!/usr/bin/env bash\n[[ \"${1:-}\" == --version ]] || exit 97\nprintf '%s\\n' 'rustc 1.2.3 (release check fixture)'\n",
+                "#!/usr/bin/env bash\n[[ \"${1:-}\" == --version ]] || exit 97\nprintf 'rustc %s (release check fixture)\\n' \"${RELEASE_RUST_TOOLCHAIN:?}\"\n",
             ),
             (
                 "bin/cargo",
                 r#"#!/usr/bin/env bash
 set -Eeuo pipefail
-[[ "$*" == '+1.2.3 metadata --format-version 1 --no-deps --locked --offline' ]] || exit 97
-exec "${RELEASE_TEST_REAL_PYTHON:?}" -c '
+[[ "${1:-}" == "+${RELEASE_RUST_TOOLCHAIN:?}" ]] || exit 97
+shift
+if [[ "${1:-}" == metadata ]]; then
+    [[ "$*" == 'metadata --format-version 1 --no-deps --locked --offline' ]] || exit 97
+    exec "${RELEASE_TEST_REAL_PYTHON:?}" -c '
 import json
 import os
 
@@ -1799,6 +1802,21 @@ print(json.dumps({
     ],
 }))
 '
+fi
+: "${RELEASE_TEST_COMMIT:?}"
+[[ "${1:-}" == package && "${2:-}" == --workspace ]] || exit 97
+mode=default
+for argument in "$@"; do
+    [[ "$argument" != --all-features ]] || mode=all-features
+done
+package_dir="${CARGO_TARGET_DIR:?}/package"
+mkdir -p "$package_dir"
+for name in pyo3_bindgen_engine pyo3_bindgen_macros pyo3_bindgen pyo3_bindgen_cli; do
+    [[ "$name:$mode:${RELEASE_TEST_ARCHIVE_BEHAVIOR:-}" != pyo3_bindgen_cli:all-features:missing ]] || continue
+    contents=same
+    [[ "$name:$mode:${RELEASE_TEST_ARCHIVE_BEHAVIOR:-}" != pyo3_bindgen_cli:all-features:different ]] || contents=different
+    printf '%s' "$contents" > "$package_dir/$name-${RELEASE_TEST_METADATA_VERSION:?}.crate"
+done
 "#,
             ),
             (
@@ -1814,13 +1832,26 @@ done < <(/usr/bin/env -0)
 [[ "$1" == -c ]] || exit 97
 case "$2" in
     *sys.implementation.name*) printf '%s\n' cpython ;;
-    *sys.version_info*) printf '%s\n' 3.99.0 ;;
+    *sys.version_info*) printf '%s\n' "${RELEASE_PYTHON_VERSION:?}" ;;
     *Py_ENABLE_SHARED*) printf '%s\n' 1 ;;
     *) exec "${RELEASE_TEST_REAL_PYTHON:?}" "$@" ;;
 esac
 "#,
             ),
-            ("git", "#!/usr/bin/env bash\nexit 97\n"),
+            (
+                "git",
+                r#"#!/usr/bin/env bash
+: "${RELEASE_TEST_COMMIT:?}"
+case "$1 $2" in
+    'status --porcelain=v1') exit 0 ;;
+    'rev-parse --verify') printf '%s\n' "${RELEASE_TEST_COMMIT:?}" ;;
+    'show-ref --verify') exit 0 ;;
+    'ls-remote --get-url') printf '%s\n' "$3" ;;
+    'ls-remote --exit-code') printf '%s\t%s\n' "${RELEASE_TEST_COMMIT:?}" "$4" ;;
+    *) exit 97 ;;
+esac
+"#,
+            ),
         ] {
             let path = fixture.0.join(name);
             fs::write(&path, source).expect("check fixture tool should be writable");
@@ -1835,17 +1866,43 @@ esac
     }
 
     fn preflight(&self, root: &Path) -> process::Command {
-        let mut command = process::Command::new(root.join("scripts/release-preflight.sh"));
+        let mut command = self.command(root);
         command
             .arg("--check")
+            .env("RELEASE_RUST_TOOLCHAIN", "1.2.3")
+            .env("RELEASE_PYTHON_VERSION", "3.99.0");
+        command
+    }
+
+    fn normal_preflight(&self, root: &Path) -> process::Command {
+        let common = fs::read_to_string(root.join("scripts/release-common.sh"))
+            .expect("release common script should be readable");
+        let pinned = |key| {
+            common
+                .lines()
+                .find_map(|line| quoted_value_after(line, key))
+                .unwrap_or_else(|| panic!("missing {key} release pin"))
+        };
+        let mut command = self.command(root);
+        command
+            .env("RELEASE_RUST_TOOLCHAIN", pinned("PINNED_RUST_TOOLCHAIN=\""))
+            .env("RELEASE_PYTHON_VERSION", pinned("PINNED_PYTHON_VERSION=\""))
+            .env(
+                "RELEASE_TEST_COMMIT",
+                "0123456789abcdef0123456789abcdef01234567",
+            );
+        command
+    }
+
+    fn command(&self, root: &Path) -> process::Command {
+        let mut command = process::Command::new(root.join("scripts/release-preflight.sh"));
+        command
             .env_clear()
             .env("PATH", env::var_os("PATH").unwrap_or_default())
             .env("CARGO_BIN", self.0.join("bin/cargo"))
             .env("PYTHON_BIN", self.0.join("python"))
             .env("GIT_BIN", self.0.join("git"))
             .env("RUSTUP_BIN", self.0.join("rustup"))
-            .env("RELEASE_RUST_TOOLCHAIN", "1.2.3")
-            .env("RELEASE_PYTHON_VERSION", "3.99.0")
             .env("RELEASE_TEST_TOOLCHAIN_ROOT", &self.0)
             .env(
                 "RELEASE_TEST_REAL_PYTHON",
@@ -1977,6 +2034,84 @@ fn release_entrypoints_separate_verification_from_the_registry_token() {
 
 #[cfg(unix)]
 #[test]
+fn release_preflight_requires_archive_parity_in_normal_mode() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let fixture = ReleaseCheckFixture::new();
+    let version = workspace_package_version(&root);
+    let target = fixture.0.join("target");
+    let run = |checksums: Option<&Path>, behavior: Option<&str>| {
+        let mut command = fixture.normal_preflight(&root);
+        command
+            .env("CARGO_TARGET_DIR", &target)
+            .env("RELEASE_TEST_METADATA_VERSION", &version);
+        if let Some(behavior) = behavior {
+            command.env("RELEASE_TEST_ARCHIVE_BEHAVIOR", behavior);
+        }
+        if let Some(checksums) = checksums {
+            command.arg("--checksums").arg(checksums);
+        }
+        command
+            .output()
+            .expect("normal preflight fixture should run")
+    };
+
+    let checksums = fixture.0.join("verified.sha256");
+    let output = run(Some(&checksums), None);
+    assert!(
+        output.status.success(),
+        "matching archives should pass normal preflight\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let digest = "0967115f2813a3541eaef77de9d9d5773f1c0c04314b0bbfe4ff3b3b1c55b5d5";
+    let expected = format!(
+        "{digest}  pyo3_bindgen_engine-{version}.crate\n\
+         {digest}  pyo3_bindgen_macros-{version}.crate\n\
+         {digest}  pyo3_bindgen-{version}.crate\n\
+         {digest}  pyo3_bindgen_cli-{version}.crate\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&checksums).expect("successful preflight should write record"),
+        expected,
+        "record must contain exact package names, digests, and release order"
+    );
+
+    let late_archive = format!("pyo3_bindgen_cli-{version}.crate");
+    for checksums in [Some(fixture.0.join("mismatch.sha256")), None] {
+        let output = run(checksums.as_deref(), Some("different"));
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains(&late_archive),
+            "late archive mismatch must fail with or without --checksums\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(checksums) = checksums {
+            assert!(
+                !checksums.exists(),
+                "failed preflight must not write a record"
+            );
+        }
+    }
+
+    let missing = fixture.0.join("missing.sha256");
+    let output = run(Some(&missing), Some("missing"));
+    assert!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(&late_archive),
+        "missing all-features archive must fail even when the default archive exists\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !missing.exists(),
+        "missing archive must not produce a record"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn release_verified_checksums_bind_the_exact_package_list() {
     let Some(root) = workspace_root() else {
         return;
@@ -1991,14 +2126,22 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 mkdir package
 printf 'first archive' > package/alpha-1.2.3.crate
 printf 'second archive' > package/beta-1.2.3.crate
-release_common_write_archive_checksums python3 "$PWD/verified.sha256" "$PWD/package" 1.2.3 alpha beta
+cp -R package all-features
+release_common_write_archive_checksums python3 "$PWD/verified.sha256" "$PWD/package" "$PWD/all-features" 1.2.3 alpha beta
 expected="$(cd package && sha256sum alpha-1.2.3.crate beta-1.2.3.crate)"
 [[ "$(<verified.sha256)" == "$expected" ]] || die 'writer must emit sha256sum lines in package order'
 read_back="$(release_common_read_verified_checksums "$PWD/verified.sha256" 1.2.3 alpha beta)"
 [[ "$read_back" == "$(cut -d' ' -f1 <<<"$expected")" ]] || die 'reader must return the written checksums'
-if release_common_write_archive_checksums python3 "$PWD/verified.sha256" "$PWD/package" 1.2.3 alpha missing 2>/dev/null; then
+if release_common_write_archive_checksums python3 "$PWD/verified.sha256" "$PWD/package" "$PWD/all-features" 1.2.3 alpha missing 2>/dev/null; then
     die 'writer must fail when an archive is missing'
 fi
+mkdir package/gamma-1.2.3.crate all-features/gamma-1.2.3.crate
+if release_common_write_archive_checksums python3 "$PWD/directory-record.sha256" "$PWD/package" "$PWD/all-features" 1.2.3 alpha beta gamma >directory.stdout 2>directory.stderr; then
+    die 'writer must fail when an archive path is a directory'
+fi
+[[ "$(<directory.stderr)" == 'release archive parity: gamma-1.2.3.crate is not a regular file' ]] ||
+    die "directory archive must report only the regular-file diagnostic: $(<directory.stderr)"
+[[ ! -e directory-record.sha256 ]] || die 'directory archive must not produce a checksum record'
 alpha="$(sed -n 1p <<<"$expected")"
 beta="$(sed -n 2p <<<"$expected")"
 reject() {
@@ -2285,7 +2428,6 @@ fn embedded_python_action_validates_runtime_and_exports_setup_output() {
         executable.is_absolute(),
         "selected Python should report an absolute setup-python executable"
     );
-    let setup_output = executable.clone();
     let libdir = PathBuf::from(
         facts
             .next()
@@ -2339,7 +2481,7 @@ fn embedded_python_action_validates_runtime_and_exports_setup_output() {
             .output()
             .expect("embedded Python validation should run")
     };
-    let selected = run(&requested, &setup_output, &libdir.to_string_lossy());
+    let selected = run(&requested, &executable, &libdir.to_string_lossy());
     assert!(
         selected.status.success(),
         "matching CPython selection should validate\nstdout:\n{}\nstderr:\n{}",
@@ -2348,7 +2490,7 @@ fn embedded_python_action_validates_runtime_and_exports_setup_output() {
     );
     assert_eq!(
         fs::read_to_string(&github_env).expect("successful validation should export Python"),
-        format!("PYO3_PYTHON={}\n", setup_output.display()),
+        format!("PYO3_PYTHON={}\n", executable.display()),
         "PYO3_PYTHON must be the exact setup-python output"
     );
 
@@ -3185,7 +3327,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "pypy3.11",
         "graalpy-cross-check:",
         "PYO3_CROSS_PYTHON_IMPLEMENTATION: \"GraalVM\"",
-        "PYO3_CROSS_PYTHON_VERSION: \"3.11\"",
+        "PYO3_CROSS_PYTHON_VERSION: \"3.13\"",
         "cargo check --locked --all-features --lib -p pyo3_bindgen_engine",
         "cargo check --locked --features numpy,num-complex --lib -p pyo3_bindgen",
         "cargo check --locked --all-features --bin pyo3_bindgen -p pyo3_bindgen_cli",
@@ -3305,7 +3447,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     let normalized_graalpy_runs = normalize_whitespace(&graalpy_runs.join("\n"));
     assert!(
         graalpy_job["env"]["PYO3_CROSS"].as_str() == Some("1")
-            && graalpy_job["env"]["PYO3_CROSS_PYTHON_VERSION"].as_str() == Some("3.11")
+            && graalpy_job["env"]["PYO3_CROSS_PYTHON_VERSION"].as_str() == Some("3.13")
             && graalpy_job["env"]["PYO3_CROSS_PYTHON_IMPLEMENTATION"].as_str() == Some("GraalVM")
             && graalpy_job["env"]["RUSTFLAGS"].as_str() == Some("-D warnings"),
         "GraalPy job should configure the expected cross environment"

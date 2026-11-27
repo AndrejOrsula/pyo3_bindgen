@@ -12,8 +12,8 @@ path retains the generator's ordinary PyO3 build/link requirements.
 - Generated bindings target the PyO3 `0.30` API and the workspace pins
   `pyo3 = 0.30.1`. A crate that depends on `pyo3_bindgen` (the facade or the
   macro) shares one PyO3 with it, because PyO3 links Python once per build graph.
-- All workspace crates use Rust edition 2024. The Rust MSRV is 1.85 (raised from
-  1.83); CI also checks stable and beta.
+- All workspace crates use Rust edition 2024 and require Rust 1.85; version 0.5.0
+  required Rust 1.74. CI also checks stable and beta.
 - The live-introspection surface targets CPython 3.9 through 3.14; Linux CI
   configures 3.9, 3.10, 3.14, and free-threaded 3.14. Python 3.8 support is dropped,
   because PyO3 0.30 requires Python 3.9. Windows and macOS are checked by

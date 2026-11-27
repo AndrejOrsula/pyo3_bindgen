@@ -168,10 +168,19 @@ remote_commit="$(release_common_resolve_remote_tag_commit "$GIT_BIN" "$public_re
 [[ "$remote_commit" == "$head_commit" ]] || die "public tag ${expected_tag} resolves to ${remote_commit}, expected ${head_commit}"
 
 note "public tag parity OK: ${expected_tag} -> ${head_commit}"
+mkdir -p -- "$target_directory" || die "could not prepare Cargo target directory ${target_directory}"
+PACKAGE_TARGET_ROOT="$(mktemp -d "${target_directory}/pyo3-bindgen-release-packages.XXXXXX")" || die "could not create private package target directory"
+readonly PACKAGE_TARGET_ROOT
+trap 'rm -rf -- "$PACKAGE_TARGET_ROOT"' EXIT
+DEFAULT_TARGET_DIR="${PACKAGE_TARGET_ROOT}/default"
+ALL_FEATURES_TARGET_DIR="${PACKAGE_TARGET_ROOT}/all-features"
+readonly DEFAULT_TARGET_DIR ALL_FEATURES_TARGET_DIR
 note "running locked Rust ${RUST_TOOLCHAIN} package gate (default features)"
-"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude pyo3_bindgen_examples --locked
+CARGO_TARGET_DIR="$DEFAULT_TARGET_DIR" "$CARGO_BIN" "+${RUST_TOOLCHAIN}" \
+    package --workspace --exclude pyo3_bindgen_examples --locked
 note "running locked Rust ${RUST_TOOLCHAIN} package gate (all features)"
-"$CARGO_BIN" "+${RUST_TOOLCHAIN}" package --workspace --exclude pyo3_bindgen_examples --all-features --locked
+CARGO_TARGET_DIR="$ALL_FEATURES_TARGET_DIR" "$CARGO_BIN" "+${RUST_TOOLCHAIN}" \
+    package --workspace --exclude pyo3_bindgen_examples --all-features --locked
 final_head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not re-resolve HEAD"
 [[ "$final_head_commit" == "$head_commit" ]] || die "HEAD changed during preflight: started at ${head_commit}, ended at ${final_head_commit}"
 final_tree_status="$("$GIT_BIN" status --porcelain=v1 --untracked-files=all)" || die "could not re-inspect working tree"
@@ -181,10 +190,10 @@ final_tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expecte
 final_remote_commit="$(release_common_resolve_remote_tag_commit \
     "$GIT_BIN" "$public_remote" "$expected_tag" "public tag")"
 [[ "$final_remote_commit" == "$head_commit" ]] || die "public tag ${expected_tag} changed during package verification: now ${final_remote_commit}, expected ${head_commit}"
+release_common_write_archive_checksums "$PYTHON_BIN" "$CHECKSUMS_FILE" \
+    "${DEFAULT_TARGET_DIR}/package" "${ALL_FEATURES_TARGET_DIR}/package" \
+    "$workspace_version" "${RELEASE_PACKAGES[@]}" || die "could not verify default and all-feature archive parity"
 if [[ -n "$CHECKSUMS_FILE" ]]; then
-    release_common_write_archive_checksums "$PYTHON_BIN" "$CHECKSUMS_FILE" \
-        "${target_directory}/package" "$workspace_version" "${RELEASE_PACKAGES[@]}" \
-        || die "could not record verified archive checksums in ${CHECKSUMS_FILE}"
     note "recorded verified archive checksums in ${CHECKSUMS_FILE}"
 fi
 note "all release preflight gates passed"

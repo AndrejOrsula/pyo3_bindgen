@@ -1040,8 +1040,6 @@ fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     );
 }
 
-const DENY_ADMISSION: &str = "${{ always() }}";
-
 fn discover_workflows(directory: &Path) -> BTreeMap<String, Yaml> {
     fs::read_dir(directory)
         .expect("workflow directory should be readable")
@@ -1167,7 +1165,8 @@ fn deny_aggregate_preserves_required_context_and_rejects_non_success_results() {
             && yaml_string(yaml_get(&workflow, "name"), "workflow name") == "Rust"
             && yaml_string(yaml_get(aggregate, "needs"), "deny prerequisite")
                 == "dependency-policy"
-            && yaml_string(yaml_get(aggregate, "if"), "deny aggregate condition") == DENY_ADMISSION,
+            && yaml_string(yaml_get(aggregate, "if"), "deny aggregate condition")
+                == "${{ always() }}",
         "deny must remain a public aggregate over the reusable dependency-policy job"
     );
     assert!(
