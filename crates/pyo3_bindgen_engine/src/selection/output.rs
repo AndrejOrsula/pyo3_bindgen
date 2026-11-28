@@ -1,4 +1,4 @@
-//! One checked semantic/analysis bundle from the selected emission.
+//! Semantic and analysis output for one selected emission.
 
 use super::SelectedArtifact;
 use crate::analysis::{
@@ -9,10 +9,10 @@ use crate::{GenerationReport, PyBindgenError, PyBindgenResult, TextArtifact};
 use std::fmt::{Display, Formatter};
 use std::{error, fmt};
 
-/// Advisory producer facts, separate from generation of the supplied graph.
+/// Producer claims do not control generation of the supplied schema.
 ///
-/// A recognized assessment means that the caller checked the capture metadata's
-/// shape and schema association. It is not authentication of the producer's claims.
+/// The caller must check capture shape and schema association. These checks do not authenticate
+/// the producer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProducerAssessment {
     status: &'static str,
@@ -143,7 +143,7 @@ impl SelectionOutputOptions {
     }
 }
 
-/// Immutable Rust, a semantic manifest and optional analysis from one generation.
+/// Immutable Rust, a semantic manifest, and optional analysis from one generation.
 #[derive(Debug, Clone)]
 pub struct SelectionOutput {
     pub(crate) selected: SelectedArtifact,
@@ -192,7 +192,7 @@ impl SelectionOutput {
     }
 }
 
-/// Correlated generation, precision or analysis-byte rejection with no publishable bundle.
+/// Generation, precision, or analysis-byte failures yield no publishable output bundle.
 #[derive(Debug)]
 pub struct SelectionOutputFailure(pub(crate) AnalysisOutputFailure);
 

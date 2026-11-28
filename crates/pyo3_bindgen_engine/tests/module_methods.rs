@@ -239,7 +239,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "generated module-method runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                "generated module-method consumer command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
                 error.stdout(),
                 error.stderr(),
                 generated_code,
@@ -248,7 +248,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated module-method runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        "generated module-method consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         output.stdout,
         output.stderr
@@ -367,7 +367,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "generated partial-annotation runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                "generated partial-annotation consumer command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
                 error.stdout(),
                 error.stderr(),
                 generated_code,
@@ -376,7 +376,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated partial-annotation runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\
+        "generated partial-annotation consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\
          generated:\n{generated_code}",
         output.status,
         output.stdout,
@@ -1005,7 +1005,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "generated async/signature-less runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                "generated async/signature-less consumer command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
                 error.stdout(),
                 error.stderr(),
                 generated_code,
@@ -1014,7 +1014,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated async/signature-less runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+        "generated async/signature-less consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
         output.status,
         output.stdout,
         output.stderr,
@@ -1311,7 +1311,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "generated postponed-shadow runtime smoke command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+                "generated postponed-shadow consumer command failed: {error}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
                 error.stdout(),
                 error.stderr(),
                 generated_code,
@@ -1320,7 +1320,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated postponed-shadow runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
+        "generated postponed-shadow consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ngenerated:\n{}",
         output.status,
         output.stdout,
         output.stderr,

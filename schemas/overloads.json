@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/overloads.json",
   "title": "pyo3_bindgen correlated overload extension",
-  "description": "Structural wire oracle. JSON Schema maxLength counts Unicode code points; the runtime reader separately enforces stricter UTF-8 byte caps.",
+  "description": "maxLength counts Unicode code points. Readers also enforce stricter UTF-8 byte limits.",
   "type": "object",
   "additionalProperties": false,
   "required": [

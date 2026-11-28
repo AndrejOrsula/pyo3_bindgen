@@ -41,17 +41,14 @@ impl Import {
         emitted_origin: &Path,
         alias: &syn::Ident,
     ) -> Result<proc_macro2::TokenStream> {
-        // Skip identity imports
         if self.origin == self.target {
             return Ok(proc_macro2::TokenStream::new());
         }
 
-        // Generate the path to the target module
         let relative_path: result::Result<syn::Path, _> = owner_rust_path
             .relative_to(emitted_origin, PathQualification::FullyUnambiguous)
             .try_into();
         if let Ok(relative_path) = relative_path {
-            // Use alias for the target module if it has a different name than the last segment of its path
             let emitted_name: syn::Ident = emitted_origin.name().try_into()?;
             let maybe_alias = if emitted_name == *alias {
                 proc_macro2::TokenStream::new()

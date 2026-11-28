@@ -15,7 +15,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// See [`Self::build_with_report`] for failure conditions.
     pub fn build(self, output_path: impl AsRef<Path>) -> Result<()> {
         self.build_with_report(output_path)?;
         Ok(())
@@ -26,7 +26,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Errors cover generation or atomic publication failures.
     pub fn build_with_report(self, output_path: impl AsRef<Path>) -> Result<GenerationReport> {
         self.build_with_update(output_path.as_ref(), OutputMode::Always)
             .map(BuildUpdate::into_report)
@@ -41,7 +41,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// See [`Self::build_if_changed_with_report`] for failure conditions.
     pub fn build_if_changed(self, output_path: impl AsRef<Path>) -> Result<ArtifactUpdate> {
         self.build_if_changed_with_report(output_path)
             .map(|result| result.update())
@@ -51,7 +51,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Errors cover generation or atomic publication failures.
     pub fn build_if_changed_with_report(
         self,
         output_path: impl AsRef<Path>,

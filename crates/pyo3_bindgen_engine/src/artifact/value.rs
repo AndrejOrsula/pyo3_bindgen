@@ -58,16 +58,15 @@ impl AsRef<str> for TextArtifact {
 impl RustArtifact {
     /// Parse and canonically format generated Rust tokens.
     ///
-    /// Deliberately single-threaded, and it must stay that way. Sharding the crate across
-    /// threads was measured and rejected on three independent grounds:
-    /// 1. Real targets carry 4-10 top-level items with essentially all mass inside one
-    ///    `pub mod`, so a depth-0 split is byte-identical but buys no parallelism at all.
-    /// 2. `prettyplease`'s line breaking is depth-sensitive (margin 89, indent 4), so
-    ///    formatting a *nested* item standalone and re-indenting it is **not**
-    ///    byte-identical -- any signature whose rendered width lands in the band
-    ///    `(89 - 4 * depth, 89]` wraps differently in place than it does in isolation.
-    /// 3. `proc_macro2::TokenStream` and `syn`'s AST types are `!Send`, so every shard
-    ///    boundary would additionally cost a full `String` round-trip.
+    /// Formatting stays single-threaded; measured parallel sharding was rejected for three
+    /// reasons:
+    /// 1. Real targets have 4-10 top-level items, with nearly all content inside one `pub mod`.
+    ///    Splitting at depth 0 preserves bytes but adds no parallel work.
+    /// 2. `prettyplease` line breaks depend on depth (margin 89, indent 4). Formatting a nested
+    ///    item alone and re-indenting it can change the output: a signature with rendered width
+    ///    in `(89 - 4 * depth, 89]` wraps differently in place and in isolation.
+    /// 3. `proc_macro2::TokenStream` and `syn` AST types are `!Send`, so each shard boundary
+    ///    would also require a full `String` round-trip.
     ///
     /// # Errors
     ///

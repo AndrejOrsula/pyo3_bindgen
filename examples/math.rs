@@ -1,4 +1,4 @@
-//! Compare Python's `math.pi` with Rust's standard-library constant.
+//! Compare `math.pi` with Rust's `PI` constant.
 use pyo3::Python;
 use std::f64::consts;
 

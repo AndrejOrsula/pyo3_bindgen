@@ -32,7 +32,7 @@ if [[ -L "${output}" ]]; then
     echo "refusing to replace ${output}: output directory is a symlink" >&2
     exit 1
 elif [[ -e "${output}" ]] && ! validate_output "${output}"; then
-    echo "refusing to replace ${output}: use a fresh build output, then carry forward Pages notices during delivery" >&2
+    echo "refusing to replace ${output}: use a fresh build output" >&2
     exit 1
 fi
 
@@ -79,7 +79,7 @@ emsdk="$(pyodide config get emsdk_dir)"
 # shellcheck source=/dev/null
 source "${emsdk}/emsdk_env.sh" >/dev/null 2>&1
 
-# The compiler assets use a private Rust 1.100.0 toolchain and the same
+# The compiler assets use the pinned Rust 1.100.0 toolchain and the same
 # Emscripten environment. The builder verifies every cached/downloaded input.
 "${python}" "${here}/build-compiler.py" --output "${work}/compiler" --cache-dir "${PLAYGROUND_COMPILER_CACHE}"
 
@@ -117,7 +117,6 @@ if [[ -z "$(git -C "${repo}" status --porcelain -- crates Cargo.toml Cargo.lock)
                 break
             fi
         done <<<"${remote_heads}"
-        # A private or unpublished commit is expected: the starter then names no revision.
         if [[ -z "${generator_revision}" ]]; then
             echo "note: public generator branches do not contain ${revision}; the starter crate names no generator revision" >&2
         fi
@@ -133,12 +132,9 @@ generator="$("${python}" -c 'import sys, tomllib; print(tomllib.load(open(sys.ar
 
 compiler_download_bytes="$("${python}" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["download_bytes"])' "${work}/compiler/manifest.json")"
 
-# Validation and removal below are separate pathname operations. They assume that no
-# other writer renames or replaces entries in the output's parent directory during
-# the build, so keep the output under a directory that only this build writes.
 if [[ -e "${output}" || -L "${output}" ]]; then
     if [[ -L "${output}" ]] || ! validate_output "${output}"; then
-        echo "refusing to replace ${output}: output changed during the build; use a fresh build output, then carry forward Pages notices during delivery" >&2
+        echo "refusing to replace ${output}: output changed during the build; use a fresh build output" >&2
         exit 1
     fi
     rm -rf "${output}"

@@ -43,7 +43,7 @@ fn generated(directory: &TempDir, extra: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn typed_numpy_flag_is_gated_by_the_existing_cargo_feature() {
+fn typed_numpy_flag_requires_the_numpy_feature() {
     let directory = fixture();
     let baseline = generated(&directory, &[]);
     let baseline = String::from_utf8(baseline).expect("generated baseline Rust must be UTF-8");

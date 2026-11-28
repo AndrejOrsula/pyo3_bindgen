@@ -83,14 +83,11 @@ pub(crate) struct GenerationIdentity {
     type_families: BTreeMap<&'static str, u32>,
 }
 
-/// Engine for automatic generation of Rust FFI bindings to Python modules.
+/// Generate Rust bindings for Python modules.
 ///
 /// # Examples
 ///
-/// Here is a simple example of how to use the `Codegen` engine to generate
-/// Rust FFI bindings for the full `os` and `sys` Python modules. With the
-/// default configuration, all submodules, classes, functions, and parameters
-/// will be recursively parsed and included in the generated bindings.
+/// Generate bindings for entire Python modules:
 ///
 /// ```
 /// # use pyo3_bindgen_engine::{Codegen, Config};
@@ -103,11 +100,7 @@ pub(crate) struct GenerationIdentity {
 /// }
 /// ```
 ///
-/// For more focused generation, paths to specific submodules can be provided.
-/// In the following example, only the `entities` and `parser` submodules of the
-/// `html` module will be included in the generated bindings alongside their
-/// respective submodules, classes, functions, and parameters. No direct attributes
-/// or submodules of the `html` top-level module will be included.
+/// Restrict generation to selected submodules and their descendants:
 ///
 /// ```
 /// # use pyo3_bindgen_engine::Codegen;
@@ -172,9 +165,9 @@ pub struct Codegen {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GeneratedArtifact {
-    /// Contains the canonically formatted Rust bindings produced by generation.
+    /// Canonically formatted Rust bindings.
     pub artifact: crate::RustArtifact,
-    /// Contains the structured generation report for the produced bindings.
+    /// Structured report for the generated bindings.
     pub report: GenerationReport,
     /// Deterministic whole-operation work accounting for scale evidence.
     pub work: GenerationWork,

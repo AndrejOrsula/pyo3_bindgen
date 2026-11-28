@@ -1,8 +1,7 @@
 //! Resource budgets and platform resource measurements for generation.
 //!
-//! [`GenerationBudget`] is deliberately independent of [`crate::Config`].  The former bounds
-//! the cost of one generation operation; the latter controls the shape of the generated API.
-//! Codegen selects and drives this foundation across the generation phases.
+//! [`GenerationBudget`] limits the cost of one generation operation. [`crate::Config`] controls
+//! the generated API. [`crate::Codegen`] checks the budget at generation phase boundaries.
 
 use std::fmt;
 #[cfg(any(
@@ -219,11 +218,10 @@ const RSS_MEASUREMENT_SUPPORTED: bool = cfg!(any(
 
 /// Operation-level resource limits for generation.
 ///
-/// The defaults are finite and intentionally leave room above the current checked-in workloads:
-/// 100,000 definitions, 32 levels of recursion, one million model nodes, 512 MiB of canonical
-/// output, and five minutes of wall time. The recursion default remains below the existing
-/// type/parser hard ceiling of 64. Peak RSS is bounded to two GiB where the target adapter
-/// is available; it is `None` on targets where it cannot measure process RSS.
+/// Defaults: 100,000 definitions, 32 recursion levels, one million model nodes, 512 MiB of
+/// canonical output, five minutes, and a two-GiB peak-RSS increase where measurable. The
+/// recursion limit stays below the type/parser ceiling of 64; RSS is `None` on unsupported
+/// targets. These finite defaults leave headroom above checked-in workloads.
 ///
 /// This type is not part of [`crate::Config`] because resource policy is selected independently by
 /// the programmatic Codegen API.
@@ -325,7 +323,7 @@ impl BudgetTracker {
         )
     }
 
-    /// Check elapsed wall time at a cooperative phase seam.
+    /// Check elapsed wall time during a phase.
     pub(crate) fn checkpoint_wall(&self, phase: ResourcePhase) -> crate::PyBindgenResult<()> {
         #[cfg(test)]
         meter_trace::record(|| format!("budget.wall {phase:?}"));
@@ -341,7 +339,7 @@ impl BudgetTracker {
         self.checkpoint_wall_elapsed(phase, self.started_at.elapsed())
     }
 
-    /// Check a process peak-RSS delta at a cooperative phase seam.
+    /// Check the process peak-RSS delta during a phase.
     pub(crate) fn checkpoint_peak_rss_delta(
         &self,
         phase: ResourcePhase,

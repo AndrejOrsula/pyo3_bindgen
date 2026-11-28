@@ -1,11 +1,9 @@
 [workspace]
 members = [
-    # Publishable packages
     "crates/pyo3_bindgen",
     "crates/pyo3_bindgen_cli",
     "crates/pyo3_bindgen_engine",
     "crates/pyo3_bindgen_macros",
-    # Examples of usage
     "examples",
 ]
 default-members = [
@@ -63,7 +61,6 @@ windows-sys = { version = "0.61" }
 yaml-rust2 = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
-# Keep modern edition idioms and redundant syntax out of handwritten sources.
 rust_2018_idioms = { level = "warn", priority = -1 }
 redundant_lifetimes = "warn"
 trivial_casts = "warn"
@@ -73,8 +70,7 @@ unused_qualifications = "warn"
 missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
-# Enable the production-ready broad group, then name the measured compatibility,
-# generated-code, documentation, and API-shape exceptions explicitly.
+# Exceptions below cover compatibility, generated code, docs, and public API shape.
 pedantic = { level = "warn", priority = -1 }
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
@@ -88,7 +84,6 @@ struct_excessive_bools = "allow"
 struct_field_names = "allow"
 too_many_lines = "allow"
 
-# Selected nursery and restriction idioms that hold across the workspace.
 get_unwrap = "warn"
 if_then_some_else_none = "warn"
 iter_on_single_items = "warn"
@@ -102,24 +97,15 @@ unneeded_field_pattern = "warn"
 use_self = "warn"
 useless_let_if_seq = "warn"
 
-# Google Rust Style Guide imports: types are imported and used unqualified, and
-# functions, constants and ambiguous names are reached through their module, so
-# no path spells out a crate root deeper than `module::item`.
+# Import types and qualify functions, constants, and ambiguous names.
 absolute_paths = "warn"
 
-# Google Rust Style Guide: every unsafe block states why it is sound.
 undocumented_unsafe_blocks = "warn"
-# Google Rust Style Guide: a pure function is `#[must_use]`; ignoring its result is a bug.
 must_use_candidate = "warn"
 
-# Unfinished implementation markers never ship, and `unwrap` does not either:
-# impossible states are restructured away, returned as errors, or stated as
-# `expect("<invariant>")`. Integration-test, bench and example modules that
-# unwrap allow it at the top of the file. Library and binary roots also warn on
-# `panic` and `unreachable`.
-# `expect_used`, `indexing_slicing`, and `string_slice` stay off by design:
-# they reject idiomatic invariant checks and guarded indexing/slicing without a
-# better alternative, which is why Clippy keeps them in the restriction group.
+# Use `expect` for invariants. Integration tests, benches, and examples allow `unwrap`.
+# Libraries and binaries also warn on `panic` and `unreachable`.
+# Guarded accesses explain the exceptions for `expect_used`, `indexing_slicing`, and `string_slice`.
 todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"

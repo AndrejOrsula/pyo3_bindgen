@@ -1,6 +1,4 @@
-//! Procedural macros for automatic generation of Rust FFI bindings to Python modules.
-
-// Google Rust Style Guide: every public API item has a doc comment.
+//! Generate Rust bindings for Python modules with procedural macros.
 #![warn(missing_docs)]
 #![warn(clippy::panic, clippy::unreachable)]
 
@@ -11,37 +9,27 @@ mod parser;
 #[cfg(not(pyo3_bindgen_extension_module))]
 mod utils;
 
-/// Procedural macro for generating Rust bindings to Python modules in-place.
+/// Generate Rust bindings for a Python module at compile time.
 ///
 /// # Errors
 ///
-/// If the module cannot be introspected or the bindings cannot be generated, the
-/// macro expands to a `compile_error!` spanned at the call site (rather than panicking
-/// the compiler), so the failure surfaces as an ordinary, located compile error.
+/// Failures become call-site `compile_error!` diagnostics.
 ///
 /// # Security
 ///
-/// `import_python!` imports and introspects Python during compile time. Module
-/// initialization, descriptors, package hooks, and annotations can execute arbitrary
-/// code with the compiler process's privileges. Use this macro only with trusted
-/// Python environments; use a reviewed external `SchemaIr` when compile-time Python
-/// execution is not acceptable. The macro has no external-IR mode.
+/// Imports and inspects Python with the compiler's privileges. Module initialization, descriptors,
+/// package hooks, and annotations can execute code. Use trusted environments. For reviewed
+/// external IR, use `pyo3_bindgen` (this macro has no IR mode).
 ///
-/// Each expansion makes Cargo rebuild it when an imported `.py` source file of the
-/// requested top-level package changes (every `sys.modules` entry under that package
-/// whose `__file__` is an existing `.py` file after generation), or when the compile-time
-/// `PYTHONPATH` or `PYTHONHOME` changes. Built-in and extension modules, modules outside
-/// the package, imports the module performs only later at run time, packages installed or
-/// removed elsewhere on the path, and data files are not tracked; run `cargo clean -p` on
-/// the invoking crate after changing those.
+/// Cargo tracks `.py` files for requested-package modules still in `sys.modules`, plus
+/// compile-time `PYTHONPATH` and `PYTHONHOME`. It does not track built-in or extension modules,
+/// modules outside the package, runtime-only imports, package installation changes, or data
+/// files. After changing untracked inputs, run `cargo clean -p <invoking-crate>`.
 ///
-/// The macro needs a host build that links libpython. When `PYO3_BUILD_EXTENSION_MODULE`
-/// is set, even to an empty value, while this crate builds, every invocation reports that as a
-/// compile error.
+/// The host build must link libpython. Any set value of `PYO3_BUILD_EXTENSION_MODULE`, even
+/// empty, makes every invocation emit a compile error.
 ///
 /// # Examples
-///
-/// Here is a simple example of how to use the macro to generate bindings for the `sys` module.
 ///
 /// ```
 /// # use pyo3_bindgen_macros::import_python;
@@ -49,7 +37,7 @@ mod utils;
 /// pub use sys::*;
 /// ```
 ///
-/// For consistency, the top-level package is always included in the generated bindings.
+/// Nested modules include their top-level package:
 ///
 /// ```
 /// # use pyo3_bindgen_macros::import_python;
@@ -57,7 +45,7 @@ mod utils;
 /// pub use html::parser::*;
 /// ```
 ///
-/// Furthermore, the actual name of the package is always used regardless of how it is aliased.
+/// `os.path` resolves to platform-specific module names:
 ///
 /// ```
 /// # use pyo3_bindgen_macros::import_python;
@@ -73,9 +61,8 @@ pub fn import_python(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
     import_python_tokens(input)
 }
 
-/// With `PYO3_BUILD_EXTENSION_MODULE` set, PyO3 does not link libpython into this
-/// proc-macro, so it must not reference the interpreter at all; report the limitation at
-/// the call site instead of failing to load.
+/// With `PYO3_BUILD_EXTENSION_MODULE` set, PyO3 omits libpython; report the limitation at
+/// the call site without referencing the interpreter.
 #[cfg(pyo3_bindgen_extension_module)]
 fn import_python_tokens(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     syn::Error::new(
@@ -89,8 +76,6 @@ fn import_python_tokens(_input: proc_macro::TokenStream) -> proc_macro::TokenStr
 #[cfg(not(pyo3_bindgen_extension_module))]
 fn import_python_tokens(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let args = syn::parse_macro_input!(input as parser::Args);
-    // A codegen failure becomes a `compile_error!` located at the call site instead of
-    // an opaque proc-macro panic.
     expansion::expand(&args)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()

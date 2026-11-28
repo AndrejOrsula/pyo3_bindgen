@@ -81,14 +81,11 @@ code, pre { font-family: var(--mono); }
 .portfolio-home { color: var(--demo-muted); font-size: 0.85rem; }
 /* The demo kit's scheme toggle closes the header at its right edge, as in the other demos. */
 .bar .demo-theme-toggle { margin-left: -0.5rem; }
-.tagline { margin: 0; color: var(--demo-muted); font-size: 0.9rem; }
 .back-link { margin-left: auto; font-weight: 650; }
 .page { width: min(1120px, 100%); margin: 0 auto; padding: clamp(1rem, 3vw, 2rem); flex: 1; }
 .intro { display: flex; align-items: end; justify-content: space-between; gap: 1.5rem; margin: 0 0 1.4rem; }
-.eyebrow { margin: 0 0 0.35rem; color: var(--demo-accent); font-size: 0.78rem; font-weight: 750; letter-spacing: 0.08em; text-transform: uppercase; }
 h1, h2 { color: var(--demo-text-strong); }
 h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.12; letter-spacing: -0.035em; }
-.lede { max-width: 48rem; margin: 0.65rem 0 0; color: var(--demo-muted); }
 .precomputed { flex: none; margin: 0 0 0.3rem; padding: 0.45rem 0.7rem; border: 1px solid var(--demo-border); border-radius: var(--demo-radius); color: var(--ok); font-size: 0.82rem; font-weight: 650; }
 .precomputed span { margin-right: 0.35rem; font-size: 0.65rem; }
 .tabs { display: flex; gap: 0.25rem; overflow-x: auto; border-bottom: 1px solid var(--demo-border); scrollbar-width: thin; }
@@ -154,7 +151,6 @@ h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.12; letter
 }
 @media (max-width: 430px) {
   .bar { align-items: flex-start; }
-  .tagline { width: 100%; order: 2; }
   .back-link { margin-left: auto; font-size: 0.85rem; }
   .bar .demo-theme-toggle { align-self: center; }
   .result { grid-template-columns: minmax(0, 1fr); }

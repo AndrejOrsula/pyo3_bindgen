@@ -1,10 +1,10 @@
 //! Legacy behavior shared by the annotation, builder and capture features.
 //!
-//! The maintained Python and IR are independent inputs. Rust/report fixtures freeze each
+//! The maintained Python and IR are independent inputs. Rust/report fixtures record each
 //! acquisition path separately; live and IR provenance/hierarchy need not be identical.
 //! Python 3.14 STRING inspection resolves the renamed live annotation through the module
-//! globals, so the live goldens are shared across interpreters; only the eager report differs.
-//! Golden mismatches retain newly generated files in a system temporary directory for review.
+//! globals, so live expected outputs are shared across interpreters; only the eager report differs.
+//! If generated output differs from a fixture, retain it in a system temporary directory for review.
 //! Copy a reviewed file from there to update a fixture; tests never overwrite their oracles.
 #![allow(clippy::unwrap_used)]
 
@@ -142,10 +142,10 @@ fn acquisition_paths_preserve_canonical_bytes_reports_and_identities() {
             ),
         ]);
     }
-    assert_goldens(files);
+    assert_expected_outputs(files);
 }
 
-fn assert_goldens(files: Vec<(String, String)>) {
+fn assert_expected_outputs(files: Vec<(String, String)>) {
     let mut actual = bounded_consumer::OwnedTempDir::allocate("compatibility_golden").unwrap();
     let mut mismatches = Vec::new();
     for (name, contents) in files {
@@ -175,7 +175,7 @@ fn unmodified_default_config_preserves_provenance_and_identity() {
             .as_ref()
             .contains("PYO3_BINDGEN_INPUT_HASH")
     );
-    assert_goldens(vec![
+    assert_expected_outputs(vec![
         (
             "default.rs".to_owned(),
             generated.artifact.as_ref().to_owned(),
@@ -226,7 +226,7 @@ fn eager_annotation_origins_preserve_legacy_bytes_and_identity() {
     } else {
         "eager.report.json"
     };
-    assert_goldens(vec![
+    assert_expected_outputs(vec![
         (
             "eager.rs".to_owned(),
             generated.artifact.as_ref().to_owned(),

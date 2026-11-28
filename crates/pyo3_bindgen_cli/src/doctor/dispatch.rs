@@ -13,22 +13,22 @@ use std::time::Duration;
 #[command(
     name = "pyo3_bindgen doctor",
     version,
-    about = "Inspect build and linked Python facts; optionally start trusted Python for inspection"
+    about = "Inspect Python build and runtime. Optionally run trusted Python"
 )]
 pub(super) struct DoctorArgs {
     /// Write a JSON diagnostic document.
     #[arg(long)]
     pub(super) json: bool,
-    /// Require an effective generator feature; repeat for multiple requirements.
+    /// Require generator features. Repeat as needed.
     #[arg(long = "require-feature", value_enum)]
     pub(super) required_features: Vec<RequiredFeature>,
-    /// Start trusted Python in a separate probe and inspect its resolved runtime paths.
+    /// Read runtime paths in a trusted Python subprocess.
     #[arg(long)]
     pub(super) initialize: bool,
-    /// Import a trusted module in the probe; implies initialization (repeat up to 32 times)
+    /// Import trusted modules. Starts Python (max 32).
     #[arg(long = "module-name", value_parser = module_name)]
     pub(super) modules: Vec<String>,
-    /// Optional probe deadline in seconds (1–300)
+    /// Time limit for Python checks (1–300 seconds).
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub(super) timeout_seconds: u64,
     // Private same-executable transport, intentionally absent from public help.
@@ -119,8 +119,7 @@ where
     class
 }
 
-/// Parses the doctor's arguments, or returns the exit class after printing help, the
-/// version, or the rejection.
+/// Parse doctor arguments, printing help, version, or an error on failure.
 fn parse_arguments<I, T>(args: I) -> Result<DoctorArgs, ExitClass>
 where
     I: IntoIterator<Item = T>,
@@ -147,7 +146,7 @@ where
     Ok(args)
 }
 
-/// Renders the report for stdout, ending in a newline, or prints why it could not.
+/// Render a newline-terminated report, or explain serialization failure.
 fn render_document(args: &DoctorArgs, document: &document::DoctorDocument) -> Option<String> {
     let mut output = if args.json {
         // This document contains only supported scalar/sequence/struct values.

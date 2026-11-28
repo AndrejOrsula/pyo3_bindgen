@@ -138,7 +138,6 @@ impl Type {
                 Self::PyAny
             }
 
-            // Primitives
             "bool" => Self::PyBool,
             "bytearray" => Self::PyByteArray,
             "bytes" => Self::PyBytes,
@@ -146,25 +145,14 @@ impl Type {
             "int" => Self::PyInt,
             "str" => Self::PyString,
 
-            // Enums
-            //
-            // PEP 604 unions (`X | Y`). The split must be bracket-aware and operate on
-            // **top-level** `|` only, so that a `|` nested inside a container's type
-            // arguments (e.g. `dict[str, int | float]`) is left for the container arm
-            // below to recurse into — splitting it here would mangle the container
-            // (`["dict[str, int", "float]"]`) and abort generation. A `X | None` shape
-            // lowers to `Optional<X>`; a genuine multi-type union (no `None`) has no
-            // faithful Rust type, so it falls back to the untyped `Union` (which lowers
-            // to `PyAny`) rather than aborting.
+            // Split only top-level PEP 604 unions; nested unions belong to their container.
+            // `X | None` becomes `Optional<X>`; other unions lower dynamically.
             r#union if has_top_level(r#union, '|') => {
                 let parts = split_nonempty_top_level(r#union, '|', false, "union", r#union)?;
                 let inner_types = parts
                     .iter()
                     .map(|part| Self::parse_str(part, facts))
                     .collect::<Result<Vec<_>>>()?;
-                // Shared with the live-object path (`from_union_args`/`from_parameterized`)
-                // so a string annotation and its equivalent runtime object normalize
-                // (dedup + single-element/`None`-pair collapse) to the identical `Type`.
                 Self::union_from(inner_types)
             }
             "Union" => Self::Union(vec![Self::Unknown]),
@@ -199,19 +187,13 @@ impl Type {
             }
             "" | "None" | "NoneType" => Self::PyNone,
 
-            // Collections
-            // Generic collection-protocol container annotation. Only an external
-            // IR provider emits `Collection[<elem>]` (the live path emits `list[...]`),
-            // so this branch never fires on the live introspection path.
+            // External IR uses `Collection[...]`; live introspection emits `list[...]`.
             collection if collection.starts_with("Collection[") && collection.ends_with(']') => {
                 let inner = single_generic_argument(collection, "Collection", true, "Collection")?;
                 let inner_type = Self::parse_str(&inner, facts)?;
                 Self::Collection(Box::new(inner_type))
             }
-            // Fixed-shape numeric array annotation `Array[<elem>; d1, d2, ...]`.
-            // Only an external IR provider emits this (the live path emits
-            // `list[...]` for arrays), so this branch never fires on the live
-            // introspection path and the live output stays byte-identical.
+            // External IR uses `Array[<elem>; d1, d2, ...]`; live introspection uses `list[...]`.
             fixed_array
                 if fixed_array.starts_with("Array[")
                     && fixed_array.ends_with(']')
@@ -248,10 +230,7 @@ impl Type {
                 let inner_type = Self::parse_str(elem_str, facts)?;
                 Self::FixedArray(Box::new(inner_type), dims)
             }
-            // Capitalized `typing` spellings of the PEP 585 builtin generics. A
-            // forward-ref or external-IR string such as `List[int]` must lower like
-            // `list[int]` when it does not name a generated local type. External-IR
-            // conversion qualifies local shadowing names before this parser runs.
+            // Normalize capitalized `typing` spellings; IR qualifies local shadowing names first.
             generic_annotation
                 if generic_annotation.ends_with(']') && generic_annotation.starts_with("List[") =>
             {
@@ -318,10 +297,7 @@ impl Type {
                         value_type: Box::new(inner_types.next().expect("dict arity was checked")),
                     }
                 } else {
-                    // A subscripted `dict[...]` with other than two arguments is
-                    // malformed; surface it rather than silently emitting an untyped
-                    // dict (mirrors the crate's "surface malformed IR" stance). A bare
-                    // `dict` is still accepted as untyped by the arm below.
+                    // Reject malformed arity instead of silently emitting an untyped dict.
                     return Err(PyBindgenError::CodegenError(format!(
                         "Invalid dict annotation '{value}' \
                          (expected two type arguments, 'dict[<key>, <value>]')"
@@ -369,7 +345,7 @@ impl Type {
                 facts.record(ParseCause::Sequence);
                 Self::PyAny
             }
-            // `Iterable`/`Iterator` (subscripted or bare) map to `PyAny`, NOT
+            // `Iterable`/`Iterator` (subscripted or bare) map to `PyAny`, not
             // `Vec`/`PyList`: pyo3's `Vec` extraction rejects a generator (the canonical
             // iterator value), so lowering to `Vec` produced bindings that fail at
             // runtime on any real iterator. `PyAny` is the faithful, always-extractable
@@ -415,7 +391,6 @@ impl Type {
                 Self::PyTuple(vec![Self::Unknown])
             }
 
-            // Additional types - std
             "ipaddress.IPv4Address" => Self::IpV4Addr,
             "ipaddress.IPv6Address" => Self::IpV6Addr,
             "os.PathLike" | "pathlib.Path" => Self::Path,
@@ -425,10 +400,8 @@ impl Type {
             }
             "slice" => Self::PySlice,
 
-            // Additional types - num-complex
             "complex" => Self::PyComplex,
 
-            // Additional types - datetime
             #[cfg(not(Py_LIMITED_API))]
             "datetime.date" => Self::PyDate,
             #[cfg(not(Py_LIMITED_API))]
@@ -439,7 +412,6 @@ impl Type {
             #[cfg(not(Py_LIMITED_API))]
             "datetime.tzinfo" => Self::PyTzInfo,
 
-            // Python-specific types
             "capsule" => Self::PyCapsule,
             "cfunction" => Self::PyCFunction,
             #[cfg(not(Py_LIMITED_API))]
@@ -483,7 +455,6 @@ impl Type {
             }
             "type" | "typing.Type" | "typing_extensions.Type" => Self::PyType,
 
-            // classes
             class if class.starts_with("<class '") && class.ends_with("'>") => Self::parse_str(
                 class
                     .strip_prefix("<class '")
@@ -493,7 +464,6 @@ impl Type {
                 facts,
             )?,
 
-            // enums
             enum_annotation
                 if enum_annotation.starts_with("<enum '") && enum_annotation.ends_with("'>") =>
             {
@@ -507,7 +477,6 @@ impl Type {
                 )?
             }
 
-            // typing
             builtins if builtins.starts_with("builtins.") => Self::parse_str(
                 builtins
                     .strip_prefix("builtins.")
@@ -535,7 +504,6 @@ impl Type {
                 }
             }
 
-            // collections.abc
             collections_abc if collections_abc.starts_with("collections.abc.") => {
                 let suffix = collections_abc
                     .strip_prefix("collections.abc.")
@@ -546,7 +514,6 @@ impl Type {
                     Self::Other(collections_abc.to_owned())
                 }
             }
-            // collections
             collections if collections.starts_with("collections.") => {
                 let suffix = collections
                     .strip_prefix("collections.")
@@ -558,13 +525,11 @@ impl Type {
                 }
             }
 
-            // Forbidden types
             forbidden if config::FORBIDDEN_TYPE_NAMES.contains(&forbidden) => {
                 facts.record(ParseCause::ForbiddenName);
                 Self::PyAny
             }
 
-            // Other types, that might be known (custom types of modules)
             other => Self::Other(other.to_owned()),
         })
     }

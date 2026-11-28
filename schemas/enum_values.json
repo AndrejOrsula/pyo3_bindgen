@@ -62,7 +62,7 @@
   },
   "$defs": {
     "text": {
-      "description": "Structural oracle only: maxLength counts Unicode code points. The reader additionally caps each UTF-8 encoded string and object key at 4096 bytes.",
+      "description": "maxLength counts Unicode code points. The reader limits each string and object key to 4096 UTF-8 bytes.",
       "type": "string",
       "maxLength": 4096
     },

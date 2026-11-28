@@ -2,7 +2,7 @@
 name = "pyo3_bindgen_cli"
 authors.workspace = true
 categories.workspace = true
-description = "CLI tool for automatic generation of Rust bindings to Python modules"
+description = "Generate PyO3 bindings for Python modules from the command line"
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true
@@ -25,8 +25,7 @@ tracing-subscriber = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# Exactly the features this crate imports. Declaring more would silently satisfy a dependency's
-# missing declaration through feature unification, hiding a crate that cannot build on its own.
+# Extra features can hide missing declarations when Cargo unifies features.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
@@ -36,10 +35,8 @@ windows-sys = { workspace = true, features = [
 assert_cmd = { workspace = true }
 jsonschema = { workspace = true }
 predicates = { workspace = true }
-# The publication-guarantee tests inject write failures. Requesting the feature here keeps it out
-# of the binary this crate publishes while still enabling it whenever these tests are built.
+# Enable write-failure tests here, keeping fault injection out of the published binary.
 pyo3_bindgen = { workspace = true, features = ["__internal-test-hooks"] }
-# Workflow tests parse YAML structure instead of matching its text.
 yaml-rust2 = { workspace = true }
 
 [features]

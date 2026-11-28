@@ -54,27 +54,26 @@ impl Error for WalletError {
 pub trait WalletAccount {
     /// # Errors
     ///
-    /// Returns a Python error if reading the owner fails.
+    /// Returns `Python` if reading the owner fails.
     fn owner(&self, py: Python<'_>) -> Result<String, WalletError>;
     /// # Errors
     ///
-    /// Returns a Python error if reading the balance fails.
+    /// Returns `Python` if reading the balance fails.
     fn balance(&self, py: Python<'_>) -> Result<i64, WalletError>;
     /// # Errors
     ///
-    /// Returns `InvalidAmount` for non-positive amounts or a Python error if depositing fails.
+    /// Returns `InvalidAmount` for non-positive amounts or `Python` if depositing fails.
     fn deposit(&self, py: Python<'_>, amount: i64) -> Result<i64, WalletError>;
     /// # Errors
     ///
-    /// Returns `InvalidAmount` for non-positive amounts or a Python error if withdrawing fails.
+    /// Returns `InvalidAmount` for non-positive amounts or `Python` if withdrawing fails.
     fn withdraw(&self, py: Python<'_>, amount: i64) -> Result<i64, WalletError>;
 }
 
 impl Wallet {
     /// # Errors
     ///
-    /// Returns `EmptyOwner` for a blank owner or a Python error if constructing the wrapped wallet
-    /// or validating its owner fails.
+    /// Returns `EmptyOwner` for a blank owner or `Python` if construction or validation fails.
     pub fn new(py: Python<'_>, owner: &str) -> Result<Self, WalletError> {
         let owner = owner.trim();
         if owner.is_empty() {
@@ -91,8 +90,8 @@ impl Wallet {
 
     /// # Errors
     ///
-    /// Returns a Python error if the object is not a compatible wallet or its owner cannot be
-    /// validated; returns `EmptyOwner` if the owner is blank.
+    /// Returns `Python` for an incompatible object or failed validation, and `EmptyOwner` for a
+    /// blank owner.
     pub fn from_py_any(py: Python<'_>, object: Bound<'_, PyAny>) -> Result<Self, WalletError> {
         typed_wrapper::Wallet::from_py_any(object)
             .map_err(|source| WalletError::Python {
@@ -118,8 +117,8 @@ impl Wallet {
 
     /// # Errors
     ///
-    /// Returns `InvalidAmount` for non-positive amounts or a Python error if the composition or
-    /// returned wallet validation fails.
+    /// Returns `InvalidAmount` for non-positive amounts or `Python` if composition or validation
+    /// fails.
     pub fn deposit_and_return(
         wallet: &Self,
         py: Python<'_>,

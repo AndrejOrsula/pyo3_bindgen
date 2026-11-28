@@ -1,6 +1,7 @@
 # External-IR (`--ir`) lowering contract
 
-
+[`schemas/schema_ir.json`](../schemas/schema_ir.json) defines the `SchemaIr` accepted by
+`--ir`. See [consumer revalidation](#consumer-revalidation) for consumer revalidation guidance.
 
 ## Wire document, limits, and identity
 
@@ -20,42 +21,33 @@ but unknown envelope fields are rejected. A bare root reports up to
 `--warning-budget` checks that count. `--deny-warnings` rejects the first unknown field before
 normalization.
 
-The public `SchemaIr` DTO alone ignores unknown serde fields; the CLI envelope and the checked schema
-reject them, and bare CLI input accepts them with path-qualified warnings.
+Before decoding, modules, classes, functions, methods, properties, imports, enums, and submodules
+must be objects; their lists must be arrays. Function `kind` accepts `Function`, `Closure`, or
+`{"Method": ...}`; enum `kind` must be a string. A sequence in place of a struct or an object in
+place of a required string (including `[[]]`) fails as `ir_invalid_envelope`.
 
-Both CLI shapes check the document's structure before decoding: modules, classes, functions,
-methods, properties, imports, enums, and submodules must be JSON objects and their lists JSON
-arrays, as the schema requires. A function `kind` is the string `Function` or `Closure` or the
-object form `{"Method": ...}`, and an enum `kind` is a string. A struct spelled as an array, an
-externally tagged object where a string is required, or `[[]]` fails as `ir_invalid_envelope`
-instead of decoding through serde's sequence forms.
+Repeated keys in a bare root or envelope `schema` fail as `ir_parse_failed` with the key's JSON
+Pointer. Nesting beyond 128 levels fails with the same code.
+Repeated envelope `schema` keys fail as `ir_invalid_envelope`. A repeated
+`extensions` key or duplicate inside `pyo3_bindgen.capture` invalidates that metadata; other
+extension payloads are not inspected.
 
-The CLI rejects a repeated object key at any depth of a bare root or the envelope's `schema` as an
-`ir_parse_failed` input-parse failure whose message names the key's JSON Pointer; decoding would
-otherwise keep only the last value. Nesting beyond the JSON parser's 128-level limit is an
-`ir_parse_failed` failure before any key check. Repeated envelope `schema` keys
-remain `ir_invalid_envelope`. Extension payloads belong to their namespaces: a repeated `extensions` key, or a
-repeated key inside `pyo3_bindgen.capture`, marks that metadata invalid, and other extension payloads
-are not inspected.
-
-The CLI accepts at most 64 MiB (`--max-ir-bytes <BYTES>` overrides) and rejects an oversized input
-before UTF-8/JSON decoding by reading one byte past the limit. One accepted-byte snapshot is parsed and
-stays authoritative even if the path is rewritten later. Reports keep two identities:
+The CLI reads one immutable input snapshot (64 MiB default; configure with `--max-ir-bytes <BYTES>`)
+and checks overflow before UTF-8/JSON decoding. Extensions have a separate byte cap. Reports keep
+two identities:
 
 - `external_ir_input` diagnostic path and module `source_hash`: SHA-256 of the raw snapshot,
   `sha256:<64 lowercase hex>`;
-- module `input_hash` and generated provenance constants: deterministic FNV-1a fingerprint of the
+- module `input_hash` and generated provenance constants: deterministic FNV-1a fingerprint of
   normalized per-module IR.
 
-`module_from_ir`/`modules_from_ir` accumulate raw schemas; source-mode and transport failures are
-registration-time errors. Schema-semantic validation and lowering run once, when `generate`,
-`generate_with_report`, or `build` consumes the complete graph, so those errors are terminal. Batch and
-incremental registration of the same ordered modules produce identical bytes. Graph limits:
-[`RESOURCE_BUDGETS.md`](RESOURCE_BUDGETS.md).
+`module_from_ir` and `modules_from_ir` accumulate raw schemas. Registration reports source-mode and
+transport errors; `generate`, `generate_with_report`, and `build` validate and lower the full graph.
+Batch and incremental registration emit identical bytes. See [graph limits](RESOURCE_BUDGETS.md).
 
-The built-in external-IR path never initializes, attaches to, imports from, or executes Python and
-does not populate Python runtime metadata; PyO3/libpython may still be a build or link requirement. A
-custom `BindingSource` adapter's acquisition is outside this guarantee until it returns its schema.
+Built-in external IR never initializes, attaches to, imports from, or executes Python, and records
+no runtime metadata. Builds may still require PyO3/libpython. Custom `BindingSource` adapters own
+their acquisition behavior.
 
 ## Capture manifest
 
@@ -97,10 +89,10 @@ and, when applicable, `capture_source_incomplete` and `capture_representation_lo
 fixed codes, bounded scalar summaries, and the checked schema digest, never arbitrary metadata text
 or individual losses.
 
-`GenerationReport` completeness describes actual IR generation; its diagnostics expose the producer
-assessment separately, including on generation failure and in analysis. Interpretation never changes
-lowering, identities, or generation options. Transport identity covers the whole envelope, including
-extensions. Warning policy can reject replay warnings.
+`GenerationReport` completeness describes IR generation; diagnostics separately report producer
+assessment, including on failure and in analysis. Interpretation does not change lowering, identity,
+or generation options. Transport identity covers the envelope and extensions. Warning policy can
+reject replay warnings.
 
 ## Stub manifest
 
@@ -137,20 +129,13 @@ ordinary callable may coexist; other collisions, contradictory kinds, or disagre
 co-located stub groups invalidate metadata. This extension makes no source/runtime authenticity
 claim.
 
-The process `capture` command accepts independent `--typed-numpy`,
-`--literal-unions`, `--overloads`, `--async-adapters`, `--flag-enum-values`,
-`--open-enum-values`, `--enum-alias-identity`, and `--nested-classes` acquisition
-flags. They enable the same
-bounded retained facts before imports; capture still emits portable source
-metadata, not Rust bindings. Replay selects its generation options separately.
-Typed NumPy normalization requires the generator's `numpy` Cargo feature in
-capture too. Without it, unsupported NumPy annotations retain the existing
-dynamic fallback and explicit representation loss.
-With all flags omitted, capture retains its existing default bytes and policy.
-For callables on interpreters without `typing.get_overloads`, capture retains
-the existing `overloads_unavailable` completeness loss. Opted-in groups supplied
-by `typing_extensions` remain usable in explicit partial captures; they do not
-establish that all overload facts were available.
+Capture opts in independently with `--typed-numpy`, `--literal-unions`, `--overloads`,
+`--async-adapters`, `--flag-enum-values`, `--open-enum-values`, `--enum-alias-identity`, and
+`--nested-classes`. It retains portable facts, not bindings; replay selects generation options
+separately. Typed NumPy normalization also requires the `numpy` Cargo feature during capture;
+otherwise dynamic fallback and representation loss apply. Omitting flags preserves default bytes
+and policy. Without `typing.get_overloads`, capture reports `overloads_unavailable`;
+`typing_extensions` groups may be used in partial capture but do not prove complete discovery.
 
 ### Engine metadata registration
 
@@ -162,18 +147,13 @@ meaning. Unknown extensions are ignored, and
 absent/recognized/invalid/mismatched states remain distinct. Metadata retains no Python
 handles and cannot enable options.
 
-`Codegen::with_external_ir_metadata(metadata) -> PyBindgenResult<Self>` attaches
-these facts before external source registration. A late or repeated attachment is
-an error; mixing attached external metadata with live acquisition is an error.
-Terminal normalization checks their association with the complete
-registered schema, so ordered batch and incremental registration agree. Direct
-callers need no fabricated transport identity; `ExternalIrSourceContext` remains
-the separate receipt for acquired bytes. Disabled mappings leave malformed family
-metadata as a diagnostic; requesting an invalid or mismatched family is a terminal
-error. Canonical facts for enabled mappings participate in operation identity;
-disabled facts do not alter default generated bytes or the generation-policy seed.
-Direct stub input and opted-in live acquisition feed the same private facts used
-by external replay. Recognized, unconsumed overload groups report generation loss.
+Attach `Codegen::with_external_ir_metadata(metadata) -> PyBindgenResult<Self>` before registering an
+external source. Late or repeated attachment and mixing with live acquisition fail. The complete
+schema is checked regardless of registration batching. Direct callers need no transport identity;
+`ExternalIrSourceContext` records acquired bytes. Disabled mappings diagnose malformed metadata, but
+requesting an invalid or mismatched family fails. Enabled canonical facts affect operation identity;
+disabled metadata leaves default bytes and policy seed unchanged. Stub, opted-in live, and replay
+inputs share this path.
 
 ### Awaited-return metadata
 
@@ -224,8 +204,7 @@ in. Aliases remain `ImportIr` paths to canonical classes; no synthetic modules a
 
 ## Type lowering
 
-`T_owned` is the getter-return / owned type; `T_param` is the parameter / setter-input type. Both are
-produced from one Python annotation string.
+`T_owned` is the getter/owned type; `T_param` is the parameter/setter-input type.
 
 These are default mappings; independent opt-ins are in the
 [type-family policy](CONFIG_CLI_POLICY_MATRIX.md#optional-type-families). Explicit `None` uses
@@ -256,41 +235,30 @@ references outside `Literal`, such as `Optional["Color"]`, resolve locally in bo
 | a reference to a type **omitted from the IR** | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
 | `Union[...]`, `Any`, unresolved | `Bound<'py, PyAny>` | `impl IntoPyObject<'py>` |
 
-`Annotated[T, ...]` is transparent for type lowering and uses the mapping for `T`; its metadata
-does not become a nested container type. This applies to live annotations and parsed annotation
-strings. Postponed names bound in the module namespace are resolved from those bindings without
-evaluating annotation text. Standard-library names retain their qualified identity unless the
-annotation parser recognizes the exact spelling as a supported alias.
+`Annotated[T, ...]` maps as `T`; its metadata does not become a container. Postponed module-bound
+names resolve without evaluating annotation text. Standard-library names stay qualified unless the
+parser recognizes an exact supported alias.
 
-**Omitted types degrade, never dangle:** an annotation naming a type absent from the IR lowers to
-`Bound<'py, PyAny>` (not `Py<PyAny>`), so producers may prune types freely without breaking the build.
+**Omitted types degrade, never dangle:** absent types lower to `Bound<'py, PyAny>`, not
+`Py<PyAny>`, so producers may prune declarations without breaking the build.
 
-**Container elements never borrow.** Only the outermost parameter type borrows; elements use
-`T_owned`. So `Optional[str]` is `Option<String>`, `list[str]` is `&[String]`, and `dict[str, int]` is
-`&HashMap<String, i64>`; byte keys and set items are owned `Vec<u8>`. Direct class and mirror-enum
-parameters borrow their generated type (`&Class` or `&Enum`); returned values remain owned.
-`bytearray` stays unhashable for typed containers.
+**Container elements never borrow.** Only the outer parameter borrows; elements use `T_owned`:
+`Optional[str]` is `Option<String>`, `list[str]` is `&[String]`, `dict[str, int]` is
+`&HashMap<String, i64>`. Byte keys/items use owned `Vec<u8>`. Direct class and mirror-enum parameters
+borrow; returns are owned. `bytearray` is unhashable in typed containers.
 
-A dict handle parameter (`Bound<'py, PyDict>` when owned) takes
-`impl ::pyo3::IntoPyObject<'py, Target = ::pyo3::types::PyDict>` and is passed to Python without a
-copy: a `Bound<PyDict>` or `&Bound<PyDict>` argument reaches the callee as the same object, so its
-mutations remain visible to the caller. `HashMap` and `BTreeMap` arguments convert to a new
-dictionary; sequences of pairs are not accepted. Ordinary dict property setters use the same
-input. An optional dict handle stays `Option<Bound<'py, PyDict>>`: `None` reaches Python as
-`None`, and `Some` passes the caller's dictionary through. Typed dicts keep `&HashMap<K, V>` (or
-`Option<HashMap<K, V>>`). The synthetic `**kwargs` parameter keeps
-`Option<Bound<'py, PyDict>>` and copies it into a fresh keyword dictionary, empty for `None`.
+A dict handle parameter passes the same `Bound<PyDict>` to Python, preserving visible mutations.
+`HashMap`/`BTreeMap` convert to a new dictionary; pair sequences are rejected. Dict setters follow
+the same rule. Optional handles pass `None` through or preserve the supplied dict; typed dicts use
+`&HashMap<K, V>` (or `Option<HashMap<K, V>>`). Synthetic `**kwargs` copies its optional dict into a
+fresh keyword dictionary, empty for `None`.
 
-Any tuple annotation containing a PEP 646 unpacked element uses the opaque tuple handle mapping,
-even when its unpacked tail is nested inside an otherwise fixed tuple. This preserves runtime tuple
-identity and avoids an incorrect fixed Rust tuple extraction.
+Any tuple containing an unpacked PEP 646 element uses the opaque tuple handle, even when nested in a
+fixed tuple, preserving runtime identity instead of extracting an incorrect Rust tuple.
 
-Fixed tuples above PyO3 0.30.1's supported native conversion arity retain their
-Python tuple identity through the existing tuple-handle mapping. Their elements
-are opaque, just as for the existing empty, singleton, and variadic mappings;
-the fallback does not validate the annotated length or element types. Nested
-containers use that same owned handle mapping. Native tuples at arities 2–12
-retain PyO3's checked length and element conversions.
+Tuples above PyO3 0.30.1's native conversion arity keep the Python tuple handle with opaque elements;
+the fallback does not validate length or element types. Nested containers use the same owned handle.
+Native arities 2–12 retain checked length and element conversion.
 
 The generated scalar mappings and the affected standard-library paths use fully qualified names,
 including `::core::primitive::i64`, `::std::vec::Vec<T>`, and `::core::option::Option::Some`.
@@ -316,48 +284,26 @@ is preserved.
 |---|---|
 | read-only property (`readonly: true`) | getter only, **no** `set_*` |
 | mutable property | getter **and** `set_<name>` setter |
-| instance method | `fn <name>(&self, py, …) -> PyResult<Ret>` (dedup: a `*Methods` trait default method) |
+| instance method | `fn <name>(&self, py, …) -> PyResult<Ret>` (with inheritance deduplication: a `*Methods` trait default method) |
 | constructor (`__init__`) | inherent `pub fn new(…)` on the newtype |
 | static / class method | inherent `pub fn` on the newtype |
 | class with in-IR bases | `#[repr(transparent)]` newtype + `<Base>Methods` supertraits + zero-cost upcasts |
-| wrapper boilerplate | inherent `from_py_any` and `into_py_any`; `bind`/`as_any` are `PyObjectBase` default methods and `clone_ref` is a `PyTypeMarker` default method (both traits `pub` at the generated root, implemented by every generated Python class newtype, not auxiliary wrappers such as `PyCollection`); bring them into scope to call them |
+| class wrapper methods | Call `from_py_any` and `into_py_any` directly. Import `PyObjectBase` for `bind` and `as_any`, and `PyTypeMarker` for `clone_ref`. Every generated Python class newtype implements both public root traits. Auxiliary wrappers such as `PyCollection` do not. |
 | **base class not in the IR** | **hard error**, the one non-degradable rule (include the base, or drop the `base_classes` entry) |
 
-For static-stub input, the stub lowerer classifies `__new__` as static even when the source omits
-`@staticmethod`; its explicit `cls` remains part of the callable signature. It classifies
-`__init_subclass__` and `__class_getitem__` as class methods and removes their bound `cls`. An
-explicit decorator controls their classification and receiver handling. Authored external IR
-uses its supplied method kind, while live capture follows runtime descriptor binding. `__init__`
-remains the constructor entry point. See the Python
-[data model for `__new__`](https://docs.python.org/3.10/reference/datamodel.html#object.__new__),
-[`__init_subclass__`](https://docs.python.org/3.10/reference/datamodel.html#object.__init_subclass__),
-and [`__class_getitem__`](https://docs.python.org/3.10/reference/datamodel.html#object.__class_getitem__).
+Static-stub method classification, C3 inheritance, annotation scope, and field
+qualifiers are defined in the [producer contract](PRODUCER_SUPPORT.md#static-stubs).
+Authored external IR uses its supplied method kind and members; live capture follows
+runtime descriptor binding. `__init__` remains the constructor entry point.
 
-Static-stub production also supplies inherited constructors and static/class
-methods at each child owner according to Python C3 lookup. A nearer declaration
-blocks the same inherited name regardless of callable kind. Their annotations
-retain the declaring module's resolution, while class methods bind the accessed
-child. Ordinary instance methods stay on ancestor traits. This is producer
-finalization; authored external IR still determines its own supplied members.
-
-Ordinary annotated stub fields are mutable properties. Explicit `Final` and
-`ClassVar` declarations expose a getter-only view of their underlying type,
-using instance attribute lookup. This does not enforce Python runtime
-immutability or add class-level setters. The
-[producer contract](PRODUCER_SUPPORT.md#static-stubs) defines supported qualifiers
-and incomplete-input handling.
-
-The shared `PyObjectBase` checked `try_downcast` and `downcast` methods remain generic and
-therefore require a sized receiver (`Self: Sized`). Generated method-trait members whose
-signatures contain an argument-position `impl Trait` also require a sized receiver and cannot be
-dispatched through `dyn`. Their `Self: Sized` bounds keep the containing trait dyn-compatible.
-Other methods, including those with typed arguments and lifetime-only generics, remain callable
-through a `dyn` method-trait object. Rust 1.85 does not support trait
-upcasting, so callers cannot rely on coercing one generated `dyn` subtrait to another. Existing
-`?Sized` generic callers of the sized methods must use sized receivers. These bounds are an API
-change; this contract makes no blanket source-compatibility claim. A `?Sized` generic caller can
-retain checked conversion by converting the bound Python object through the concrete target
-wrapper, whose `from_py_any` checks `isinstance`:
+`PyObjectBase::try_downcast` and `downcast` require a sized receiver (`Self: Sized`). Generated
+method-trait members with an argument-position `impl Trait` also require sized receivers; their
+bounds keep the trait usable as `dyn`. Other methods, including typed arguments and lifetime-only
+generics, remain callable through `dyn`. Rust 1.85 does not support trait upcasting, so one generated
+`dyn` subtrait cannot coerce to another. Existing `?Sized` callers of the sized methods need a sized
+receiver. This API change has no blanket source-compatibility guarantee. To keep checked conversion
+in a `?Sized` generic caller, convert the bound Python object through the concrete target wrapper;
+`from_py_any` checks `isinstance`:
 
 ```rust
 fn checked<T: PyObjectBase + ?Sized>(
@@ -368,28 +314,23 @@ fn checked<T: PyObjectBase + ?Sized>(
 }
 ```
 
-The equivalent `::pyo3::types::PyAnyMethods::extract::<TargetWrapper>(value.as_any(py))` uses the
-generated `FromPyObject` implementation, which delegates to the same checked conversion and also
-accepts a `?Sized` source.
+Alternatively, `::pyo3::types::PyAnyMethods::extract::<TargetWrapper>(value.as_any(py))` uses the
+generated `FromPyObject` implementation, which performs the same checked conversion and accepts a
+`?Sized` source.
 
-> **Emission-scope caveat.** A base that is in the IR but outside the emission scope (e.g. in a sibling
-> submodule with `traverse_submodules` off) is not an error: its supertrait and upcast are dropped with
-> a `base_class_out_of_scope` warning. Keep named bases inside the emitted set (the default
-> `traverse_submodules = true` does) to retain inherited surface.
+> If a base lies outside the generated modules, generation warns with `base_class_out_of_scope`
+> and omits that base's supertrait and upcast. This can happen with a sibling submodule when
+> `traverse_submodules` is off. The nearest generated ancestors still provide their traits.
 
-Live generation with inheritance deduplication enabled preserves the same
-ancestor-trait relationship for emitted classes, even for small hierarchies. A
-`Circle` wrapper implements `ShapeMethods` when its emitted Python base is `Shape`.
-Importing only `ShapeMethods` permits calls through that base interface, and
-`T: ShapeMethods` accepts `Circle`. Default inherent forwarders also allow concrete
-calls without trait imports. Python performs the runtime attribute lookup, so
-subclass overrides remain active. A base trait does not acquire subclass-only
-methods; generic calls with colliding trait names require explicit trait
-qualification. Disabling live inheritance deduplication explicitly retains the
-legacy flat interface, which requires the concrete class's method trait.
-Symbol selection can retain an ancestor only as a structural dependency and omit
-its shadowed declarations. In that case its method trait exposes the retained
-members, not the ancestor's entire unselected interface.
+With live inheritance deduplication, emitted classes keep their ancestor traits even in small
+hierarchies. For example, a `Circle` wrapper implements `ShapeMethods` when Python `Circle` derives
+from `Shape`; importing that trait allows calls through the base interface, and `T: ShapeMethods`
+accepts `Circle`. Inherent forwarders allow concrete calls without trait imports. Python still looks
+up methods at runtime, so subclass overrides work. Base traits do not expose subclass-only methods;
+generic calls with colliding trait names need explicit qualification. Disabling deduplication keeps
+the legacy flat interface, which requires the concrete class's method trait. Symbol selection may
+retain an ancestor for structure but omit shadowed declarations; its trait then exposes only retained
+members.
 
 For live annotations, signature source and dispatch target are separate. Inherited
 callables resolve strings in their declaring signature scope while calls still
@@ -399,24 +340,17 @@ evaluate annotation strings.
 
 ### Generated attributes and lifetimes
 
-Each generated top-level module allows the lints that preserved Python spellings, absent
-Python docstrings, docstring text, and generated paths would otherwise raise in a consumer, so
-crates that warn on or deny those lints can include generated bindings unchanged. Each
-generation-global support item emitted beside those modules, such as the deduplicated
-model's `PyObjectBase`, `PyTypeMarker`, and `PyCollection`, carries the same allowance.
-`#[automatically_derived]` marks only trait implementations. A generated callable names
-`'py` only when a parameter type or its return type borrows from the interpreter token;
-otherwise it takes `py: Python<'_>`. Both forms declare the same late-bound lifetime.
+Generated modules and support items allow lints for preserved Python names, missing Python
+docstrings, docstring text, and generated paths, so consumers can deny those lints. `#[automatically_derived]`
+marks trait implementations only. A callable names `'py` when a parameter or return type borrows from
+the Python token; otherwise it takes `py: Python<'_>`. Both declare the same late-bound lifetime.
 
-When documentation is enabled, a docstring's summary paragraph, its lines up to the first
-blank line, becomes Rust documentation text: each line is trimmed, and runs of whitespace,
-backticks, and tildes collapse, so it cannot open a code block. Any body after that blank
-line is emitted verbatim in a `text` code fence, after removing the indentation its non-blank
-lines share (a tab advances to the next multiple of eight columns, as in Python's
-`inspect.cleandoc`) and trailing whitespace. The fence is one backtick longer than the
-longest backtick run in the body and at least three long, so the body cannot close it.
-Python examples, argument lists, and tables keep their layout, and rustdoc compiles none of
-them as doctests. A docstring without such a body renders as summary text only.
+With docs enabled, the first docstring paragraph becomes Rust documentation: lines are trimmed and
+runs of whitespace, backticks, and tildes collapse, preventing a code block. The remaining body is
+preserved in a `text` fence after shared indentation (tabs advance to the next eight-column stop, as
+in `inspect.cleandoc`) and trailing whitespace are removed. The fence exceeds the body's longest
+backtick run and is at least three backticks long. Examples, argument lists, and tables keep their
+layout; rustdoc does not run them as doctests. A docstring without a body emits only its summary.
 
 ## Enum semantics
 
@@ -429,9 +363,9 @@ and duplicate-definition rules are still validated.
 |---|---|---|
 | ordinary enum | mirror `enum` | mirror `enum` |
 | `IntEnum` with full, unique values fitting one `i64`/`u64` repr | explicit discriminants + derived `Ord` | same |
-| `is_flag` or `is_open` enum, no `plain_mirror` | **hard error** (honest refusal) | plain mirror `enum`; its `set[...]` properties lower to `HashSet<MirrorEnum>` |
+| `is_flag` or `is_open` enum, no `plain_mirror` | **hard error** | plain mirror `enum`; its `set[...]` properties lower to `HashSet<MirrorEnum>` |
 | `is_flag` or `is_open` enum with `plain_mirror: true` | plain mirror `enum` (identical to the lenient lowering); its `set[...]` properties lower to `HashSet<MirrorEnum>` | same |
-| enum with unrepresentable/colliding member idents, a dangling alias target, or no members | **hard error** (honest refusal) | still a **hard error** — this is `--enum-class-fallback`'s job, not `--lenient-ir`'s (see below) |
+| enum with unrepresentable/colliding member idents, a dangling alias target, or no members | **hard error** | still a **hard error** — this is `--enum-class-fallback`'s job, not `--lenient-ir`'s (see below) |
 
 A flag enum's mirror represents individual members; a bitwise combination outside the member set is
 not representable through `HashSet<MirrorEnum>`. For the lossy combined value, see "Raw-fallback" below.
@@ -470,28 +404,30 @@ opt-in and separate from `--lenient-ir`. It does not cover `is_flag`/`is_open` (
 
 ## Determinism
 
-`generate(sameIR)` is byte-stable across runs; name sets are sorted before emission, so no
-`HashMap`/`HashSet` order leaks. Guarded by `external_ir_contract_shapes_lower_as_documented` and
-`ir_input_hash_is_stable_across_regenerations`, this keeps downstream drift checks stable.
+`generate(sameIR)` is byte-stable across runs. Name sets are sorted before emission, so hash-map
+iteration order cannot change output.
 
 ## Flags (the consumer interface)
 
 Flag semantics and defaults: CFG-007, CFG-008, CFG-017, CFG-018, and CLI-013 to CLI-016 in the
-[policy matrix](CONFIG_CLI_POLICY_MATRIX.md#indexed-policy-rows).
+[option reference](CONFIG_CLI_POLICY_MATRIX.md#indexed-policy-rows).
 
 These flags, plus the **`SchemaIr` JSON field names and semantics**, are a public interface: they are
 not renamed, removed, or repurposed without a major version bump and a release-notes entry.
 
-## Raw-fallback escape hatch (IR path)
+<a id="raw-fallback-escape-hatch-ir-path"></a>
 
-`Config::enum_raw_fallback_paths` applies only to live introspection, not `--ir`. In IR, keep a lossy
-type opaque by omitting it (references degrade to `Bound<'py, PyAny>`) or modeling it as a class.
+## Representing lossy live types in IR
+
+`Config::enum_raw_fallback_paths` applies only to live introspection. For `--ir`, omit a type that
+cannot be represented precisely; references lower to `Bound<'py, PyAny>`. Use `ClassIr` when callers
+need a named wrapper around the Python object.
 
 ## Consumer revalidation
 
-- **Byte-identical refactor** of `--ir` output → a consumer's drift check alone re-validates (cheap).
-- **Emission-changing** release (any row above changes, or output bytes move) → a consumer must re-run
-  its behavioral suite, since method/enum *bodies* — not just types — may have changed.
+- **Byte-identical refactor:** consumers need only re-run their output drift check.
+- **Emission change:** if any rule above or output bytes change, consumers must rerun behavioral tests;
+  method and enum bodies may change as well as types.
 
 Each release states which it is. The flags and the `SchemaIr` schema follow semver: a breaking change to
 either is a major bump, recorded in the corresponding release notes.

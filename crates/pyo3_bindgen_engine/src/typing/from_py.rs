@@ -71,7 +71,6 @@ impl Type {
             // None -> Unknown type
             none if none.is_none() => Ok(Self::Unknown),
             ellipsis if ellipsis.is_exact_instance_of::<PyEllipsis>() => Ok(Self::PyEllipsis),
-            // Handle PyType
             t if t.is_instance_of::<PyType>() => {
                 let x = t
                     .cast_into::<PyType>()
@@ -85,7 +84,6 @@ impl Type {
             alias if has_runtime_type(&alias, "types", "GenericAlias") => {
                 Self::from_parameterized(alias, facts)
             }
-            // Handle typing
             typing if is_genuine_typing_runtime(&typing) => Self::from_typing(typing, facts),
             // String annotations, including forward references, have stable semantics.
             string if string.is_instance_of::<PyString>() => Self::parse_str(
@@ -613,7 +611,6 @@ impl Type {
             // keep only their parsed origin.
             Self::from_parameterized(value, facts)
         } else {
-            // Handle everything else as string
             Self::parse_str(&value.to_string(), facts)
         }
     }

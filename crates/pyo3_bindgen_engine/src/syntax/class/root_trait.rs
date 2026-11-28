@@ -204,9 +204,9 @@ pub(crate) fn generate_root_trait(nested_classes: bool) -> proc_macro2::TokenStr
         #allowance
         #[doc = "Resolve a dotted Python class path to its runtime type object."]
         #[doc = ""]
-        #[doc = "Imports the module prefix (everything before the final `.`) and"]
-        #[doc = "`getattr`s the final segment. Generic helper emitted once per"]
-        #[doc = "generation; powers the checked downcasts on [`PyObjectBase`]."]
+        #[doc = "Checked downcasts on [`PyObjectBase`] share one helper per generation. It imports the"]
+        #[doc = "module prefix (everything before the final `.`) and looks up the last"]
+        #[doc = "segment with `getattr`."]
         pub fn #resolve_fn<'py>(
             py: ::pyo3::marker::Python<'py>,
             py_class: &::core::primitive::str,
@@ -236,10 +236,10 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
         #allowance
         #[doc = "Lazy, typed view over an opaque Python object."]
         #[doc = ""]
-        #[doc = "Extraction performs no protocol or element validation; each operation"]
-        #[doc = "checks the corresponding Python behavior when called. Provides length,"]
-        #[doc = "integer indexing, string-keyed lookup, and iteration. Emitted once per"]
-        #[doc = "generation; a collection property binds to `PyCollection<Element>`."]
+        #[doc = "Wrapping an object leaves its protocol and elements unchecked. Python checks"]
+        #[doc = "each operation when you ask for the length, index by integer or string,"]
+        #[doc = "or iterate. Collection properties share one `PyCollection<Element>` wrapper"]
+        #[doc = "per generation."]
         #[derive(Debug)]
         #[repr(transparent)]
         pub struct #collection_ident<T> {
@@ -289,10 +289,9 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
 
         #allowance
         impl<T> #collection_ident<T> {
-            #[doc = "Element at integer `index`, or `None` only for Python `IndexError`."]
-            #[doc = ""]
-            #[doc = "Python `IndexError` becomes `None`; `KeyError`, `TypeError`, and"]
-            #[doc = "all other Python errors propagate."]
+            #[doc = "Extract the element at `obj[index]`. Only a lookup `IndexError` returns"]
+            #[doc = "`None`. Other lookup errors and all extraction errors propagate,"]
+            #[doc = "including `KeyError` and `TypeError`."]
             pub fn get<'py>(
                 &self,
                 py: ::pyo3::marker::Python<'py>,
@@ -317,10 +316,9 @@ pub(crate) fn generate_collection_wrapper() -> proc_macro2::TokenStream {
                 }
             }
 
-            #[doc = "Element keyed by `key` (`obj[key]`), or `None` only for Python `KeyError`."]
-            #[doc = ""]
-            #[doc = "Python `KeyError` becomes `None`; `IndexError`, `TypeError`, and all"]
-            #[doc = "other Python errors propagate."]
+            #[doc = "Extract the element at `obj[key]`. Only a lookup `KeyError` returns"]
+            #[doc = "`None`. Other lookup errors and all extraction errors propagate,"]
+            #[doc = "including `IndexError` and `TypeError`."]
             pub fn get_by_key<'py>(
                 &self,
                 py: ::pyo3::marker::Python<'py>,

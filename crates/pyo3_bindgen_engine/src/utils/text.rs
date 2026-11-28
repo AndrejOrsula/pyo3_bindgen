@@ -68,7 +68,6 @@ fn escape_controls(docstring: &str) -> String {
 
 /// Format documentation text that is not fenced, so it can never open a code block.
 fn format_text(docstring: &mut String) {
-    // Remove leading and trailing whitespace for each line
     *docstring = docstring
         .lines()
         .map(str::trim)
@@ -81,7 +80,6 @@ fn format_text(docstring: &mut String) {
     // correctly, and a docstring containing `*/` never becomes a block comment in
     // the first place.
 
-    // Remove duplicate whitespace characters (except line breaks)
     conditioned_dedup(docstring, |c| c.is_whitespace() && c != '\n');
 
     // Remove duplicate backticks to avoid potential doctests
@@ -91,12 +89,9 @@ fn format_text(docstring: &mut String) {
     // would compile it as a doctest in the generated crate, exactly like a ``` fence.
     conditioned_dedup(docstring, |c| c == '~');
 
-    // If the docstring has multiple lines, make sure it is properly formatted
     if docstring.contains('\n') {
-        // Make sure the first line is not empty
         let leading_newlines = docstring.bytes().take_while(|&byte| byte == b'\n').count();
         docstring.replace_range(..leading_newlines, "");
-        // Make sure it ends with a single newline
         if docstring.ends_with('\n') {
             while docstring.ends_with("\n\n") {
                 docstring.pop();

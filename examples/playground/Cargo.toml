@@ -1,6 +1,6 @@
 # The browser playground's Python extension module. Pyodide loads it as a wheel
 # built for wasm32-unknown-emscripten; see README.md. It has its own workspace so
-# the pinned Pyodide Rust toolchain never joins the repository's release gates.
+# the pinned Pyodide Rust toolchain never joins the repository's release checks.
 [package]
 name = "pyo3_bindgen_playground"
 authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]

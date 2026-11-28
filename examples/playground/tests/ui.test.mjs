@@ -201,7 +201,7 @@ async function waitForOutput(page) {
 // nothing until the visitor chooses Generate Rust.
 async function generateOnRequest(page) {
   await waitForReady(page);
-  await waitForDom(page, () => document.getElementById('note').textContent.startsWith('Python is ready. Review your input'));
+  await waitForDom(page, () => document.getElementById('note').textContent.startsWith('Review your input'));
   assert.equal(await page.textContent('#stats'), '', 'nothing is generated before Generate Rust');
   await page.click('#generate');
   await waitForOutput(page);
@@ -418,7 +418,7 @@ describe('playground', () => {
       'og:site_name': 'pyo3_bindgen',
       'og:url': 'https://andrejorsula.github.io/pyo3_bindgen/playground/',
       'og:title': 'pyo3_bindgen playground',
-      'og:description': 'Generate Rust bindings to any Python module in your browser with pyo3_bindgen, then download them as a ready-to-run crate.',
+      'og:description': 'Generate Rust bindings for Python modules in your browser with pyo3_bindgen.',
       'og:image': 'https://andrejorsula.github.io/img/social-cards/pyo3_bindgen.webp',
       'og:image:type': 'image/webp',
       'og:image:width': '1200',
@@ -630,6 +630,7 @@ describe('playground', () => {
 
   it('reaches Generate and the executable example with Tab and Enter', async () => {
     const { context, page, problems } = await openPlayground();
+    assert.equal(await page.getByRole('button', { name: 'Edit starter' }).count(), 1);
     await generateOnRequest(page);
     await page.uncheck('#live');
     await page.fill('#source', 'def tab_generated() -> int:\n    return 7\n');
@@ -708,7 +709,7 @@ describe('playground', () => {
     await page.goto(`${origin}${ROUTE}curated/`);
     for (const { id, title, options } of manifest.examples) {
       await page.click(`#tab-${id}`);
-      const liveLink = page.locator('a.curated-live-link').filter({ hasText: `Try ${title} live` });
+      const liveLink = page.locator('a.curated-live-link').filter({ hasText: `Open ${title} in the editor` });
       await liveLink.waitFor({ state: 'visible' });
       assert.equal(await liveLink.getAttribute('href'), `../#example=${id}`);
       await liveLink.click();
@@ -1003,7 +1004,7 @@ describe('playground', () => {
       await waitForDom(page, () => document.getElementById('source-module').value === 'palette' && document.getElementById('example-guide').dataset.example === 'palette');
       await waitForDom(page, () => !document.getElementById('example-experiment').disabled);
       assert.equal(await page.isChecked('#live'), false);
-      assert.equal(await page.isDisabled('#example-experiment'), false, 'the current example becomes actionable after its load completes');
+      assert.equal(await page.isDisabled('#example-experiment'), false, 'loading the example enables experiments');
       assert.equal(await page.isDisabled('#example-reset'), true, 'the current pristine fixture does not need reset');
       assert.deepEqual(problems, []);
     } finally {
@@ -1381,7 +1382,7 @@ describe('playground', () => {
     assert.equal(runs(), 0, 'Python from the link ran without a click');
     assert.equal(await page.textContent('#stats'), '', 'nothing is generated before Generate Rust');
     assert.equal(await page.isVisible('#empty'), true, 'the output stays empty');
-    assert.match(await page.textContent('#note'), /^Python is ready\. Review your input/);
+    assert.match(await page.textContent('#note'), /^Review your input/);
 
     await page.click('#generate');
     await waitForOutput(page);
@@ -2088,9 +2089,9 @@ describe('playground', () => {
       assert.match(await page.textContent('#code-text'), expected, name);
       assert.equal(await page.inputValue('#source-module'), name);
     }
-    // The greeting example turns call builders on, and says so.
+    // Greeting keeps the call-builder preset and explains it in the note.
     assert.equal(await page.isChecked('[data-option="call_builders"]'), true);
-    assert.match(await page.textContent('#note'), /call builders/);
+    assert.match(await page.textContent('#note'), /\bcall builders\b/i);
     await waitForDom(page, () => location.hash.includes('example=greeting'));
     const finalOptions = new URLSearchParams(page.url().split('#')[1]).get('opt').split(',').sort();
     assert.deepEqual(finalOptions, ['call_builders', 'no-traverse_submodules']);
@@ -2165,7 +2166,7 @@ describe('playground', () => {
     await waitForDom(page, () => document.getElementById('code-text').textContent.includes('pub mod attr'), null, {
       timeout: READY_TIMEOUT,
     });
-    assert.match(await page.textContent('#installed-title'), /^attrs \d+\.\d+\.\d+: modules to bind$/);
+    assert.match(await page.textContent('#installed-title'), /^Modules to bind from attrs \d+\.\d+\.\d+$/);
     const packageShare = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
     assert.equal(packageShare.package, 'attrs');
     assert.equal(packageShare.modules, 'attr');

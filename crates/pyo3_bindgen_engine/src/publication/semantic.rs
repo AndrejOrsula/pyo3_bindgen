@@ -15,7 +15,7 @@ use std::{error, fmt};
 pub enum SemanticOperationCode {
     /// An existing operation category, including path revalidation or primary output failure.
     Operation(OperationCode),
-    /// An optional analysis-sidecar failure in the same publication session.
+    /// An optional analysis JSON failure in the same publication session.
     Analysis(super::AnalysisOperationCode),
     /// Verifying the existing semantic manifest failed.
     CheckFailed,
@@ -232,7 +232,7 @@ impl PublicationPlan {
 }
 
 impl PublicationSession {
-    /// Check the sidecar under all session locks and identity checks.
+    /// Check the semantic manifest under all session locks and identity checks.
     /// Retain a verified receipt only when current bytes also satisfy caller policy.
     ///
     /// # Errors
@@ -262,7 +262,7 @@ impl PublicationSession {
         Ok((status, state))
     }
 
-    /// Publish the sidecar using the session's complete lock and identity set.
+    /// Publish the semantic manifest using the session's complete lock and identity set.
     /// Higher-level facade sessions enforce ordering and pairing with the Rust artifact.
     pub fn publish_semantic(&self, artifact: &TextArtifact) -> SemanticPublicationAttempt {
         let span = tracing::info_span!(

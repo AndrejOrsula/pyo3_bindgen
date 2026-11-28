@@ -27,7 +27,7 @@ fn write_temp_crate(root: &Path, bindings: &str) {
         root.join("Cargo.toml"),
         format!(
             r#"[package]
-name = "pyo3_bindgen_gymnasium_dogfood"
+name = "pyo3_bindgen_gymnasium_bindings"
 version = "0.0.0"
 edition = "2024"
 
@@ -79,7 +79,7 @@ mod tests {
 const REQUIRE_GYMNASIUM_ENV: &str = "PYO3_BINDGEN_REQUIRE_GYMNASIUM";
 
 #[test]
-fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
+fn gymnasium_registration_bindings_compile_and_run() {
     if !gymnasium_available() {
         eprintln!(
             "SKIPPED: gymnasium not installed — \
@@ -146,7 +146,7 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
     );
 
     let mut crate_guard =
-        bounded_consumer::OwnedTempDir::allocate("pyo3_bindgen_gymnasium_registration_dogfood")
+        bounded_consumer::OwnedTempDir::allocate("pyo3_bindgen_gymnasium_registration_bindings")
             .unwrap_or_else(|error| {
                 panic!("temporary directory must be allocated exclusively: {error}")
             });
@@ -162,7 +162,7 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
         Ok(output) => output,
         Err(error) => {
             panic!(
-                "generated Gymnasium dogfood crate could not complete: {error}\nstdout:\n{}\nstderr:\n{}",
+                "generated Gymnasium example could not run: {error}\nstdout:\n{}\nstderr:\n{}",
                 error.stdout(),
                 error.stderr(),
             );
@@ -170,7 +170,7 @@ fn dogfoods_gymnasium_registration_bindings_compile_and_run() {
     };
     assert!(
         output.status.success(),
-        "generated Gymnasium dogfood crate failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        "generated Gymnasium example failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         output.stdout,
         output.stderr

@@ -37,7 +37,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// See [`Self::generate_artifact_with_report_detailed`] for generation failure conditions.
     pub fn generate(self) -> Result<proc_macro2::TokenStream> {
         // The report is dropped wholesale here (this is also the `import_python!` path),
         // so do not pay for the token-stream hash nobody will read.
@@ -53,7 +53,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// See [`Self::generate_artifact_with_report_detailed`] for generation failure conditions.
     pub fn generate_with_report(self) -> Result<GeneratedBindings> {
         let policy = EmissionPolicy::new(TokenStreamMetadata::Included);
         let mut generated = self
@@ -68,7 +68,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// See [`Self::generate_artifact_with_report_detailed`] for generation failure conditions.
     pub fn generate_artifact_with_report(self) -> Result<GeneratedArtifact> {
         self.generate_artifact_with_report_detailed()
             .map_err(|failure| failure.error)
@@ -81,7 +81,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if selection was not configured before registration, requested roots or dependencies
+    /// are unavailable, or generation fails. See [`Self::generate_artifact_with_selection_detailed`].
     pub fn generate_artifact_with_selection(self) -> Result<selection::SelectedArtifact> {
         self.generate_artifact_with_selection_detailed()
             .map_err(|failure| failure.error)
@@ -91,7 +92,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if selection is unset, requested roots or dependencies are unavailable, generation
+    /// fails, or manifest encoding exceeds its limit.
     pub fn generate_artifact_with_selection_detailed(
         self,
     ) -> result::Result<selection::SelectedArtifact, GeneratedArtifactFailure> {
@@ -151,7 +153,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if selection is unset or invalid, generation fails, precision is rejected, or
+    /// analysis/manifest encoding exceeds its limit.
     pub fn generate_artifact_with_selection_output(
         self,
         options: SelectionOutputOptions,
@@ -248,7 +251,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Errors cover configuration or source validation, acquisition, generation, and resource
+    /// limits.
     pub fn generate_artifact_with_report_detailed(
         self,
     ) -> result::Result<GeneratedArtifact, GeneratedArtifactFailure> {
@@ -275,7 +279,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// See [`Self::generate_artifact_with_analysis_detailed`] for failure conditions.
     pub fn generate_artifact_with_analysis(self) -> Result<analysis::AnalyzedArtifact> {
         self.generate_artifact_with_analysis_detailed()
             .map_err(|failure| failure.error)
@@ -285,7 +289,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Errors cover configuration or source validation, acquisition, analysis, generation, and
+    /// resource limits.
     pub fn generate_artifact_with_analysis_detailed(
         self,
     ) -> result::Result<analysis::AnalyzedArtifact, GeneratedArtifactFailure> {
@@ -323,7 +328,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if generation fails or the policy rejects a position. Rejection returns the report,
+    /// assessment, and explanations without an artifact.
     pub fn generate_artifact_with_precision(
         self,
         precision: PrecisionPolicy,
@@ -379,7 +385,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if generation or analysis fails, precision is rejected, or bounded sidecar encoding
+    /// exceeds its limit.
     pub fn generate_artifact_with_analysis_output(
         self,
         options: AnalysisOutputOptions,

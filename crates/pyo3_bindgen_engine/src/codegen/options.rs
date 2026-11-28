@@ -19,18 +19,15 @@ impl GenerationOptions {
         }
     }
 
-    /// Enable attachment-bound call builders which can omit Python defaults.
+    /// Add builders for omitting defaulted arguments. Ordinary signatures remain available.
+    /// Pass required arguments on entry and optional or variadic arguments through setters.
+    /// Unset arguments use Python defaults. An explicit optional `None` passes Python `None`.
+    /// Conversions can execute Python and fail before `call`. Builders retain owned Python
+    /// handles and stay on the current thread within its Python attachment.
     ///
-    /// Ordinary callable signatures remain available. Builder entries take required
-    /// arguments; consuming setters supply optional/variadic arguments; `call` invokes
-    /// the current Python callable. Unused setters omit arguments, while a supplied
-    /// Optional `None` becomes Python `None`. Entry/setter conversions may execute
-    /// Python and fail before dispatch. Builders retain owned Python handles and stay
-    /// within the current attachment; they cannot move between threads.
-    ///
-    /// Positional-only values must form a contiguous supplied prefix. Nonempty `*args`
-    /// require all preceding positional slots; ambiguous typed/raw keywords are rejected.
-    /// Helper names gain deterministic numeric suffixes when ordinary names conflict.
+    /// Supplied positional-only arguments must form a prefix; nonempty `*args` require all
+    /// earlier positional slots. Ambiguous typed/raw keywords are rejected. Conflicting
+    /// helper names receive deterministic numeric suffixes.
     pub const fn with_call_builders(mut self, enabled: bool) -> Self {
         self.call_builders = enabled;
         self

@@ -26,13 +26,10 @@ const FACADE_PACKAGE_PATCHES: &[&str] = &["pyo3_bindgen_engine", "pyo3_bindgen_m
 const MACRO_PACKAGE_PATCHES: &[&str] = &["pyo3_bindgen_engine"];
 const CLI_PACKAGE_PATCHES: &[&str] =
     &["pyo3_bindgen", "pyo3_bindgen_engine", "pyo3_bindgen_macros"];
-// These bounds exist to catch a hung child, not to assert build performance. Each nested `cargo`
-// call compiles PyO3 and the packaged crate from scratch, so a busy machine or a fresh toolchain
-// can legitimately take many minutes: a tight bound turns that into a spurious failure, which is
-// exactly what a 180-second version did three times on a loaded machine while passing when
-// run alone. A 900-second version then failed the same way: the packaged `feature_bindings` run
-// passed all 24 tests in 1,369 s at a load average of 30 to 60 on 32 cores. Keep them generous
-// enough that only a real hang trips them, and below the 60-minute CI job limit.
+// These bounds catch a hung child, not build performance. Each nested `cargo` call compiles PyO3
+// and the packaged crate from scratch, so a busy machine or fresh toolchain can take many minutes.
+// Keep the bounds below the 60-minute CI job limit and generous enough to avoid timing out normal
+// compilation.
 // `PYO3_BINDGEN_CONSUMER_TIMEOUT_SECS` replaces both for every nested Cargo build, as it
 // replaces the engine and facade consumer bounds; see `nested_cargo_timeout`.
 const CARGO_TIMEOUT: Duration = Duration::from_secs(2_700);
@@ -91,7 +88,7 @@ const CLI_LONG_FLAGS: &[&str] = &[
     "--write-if-changed",
 ];
 // Keep these fixtures inside the CLI package: this integration test is shipped in the CLI
-// archive and must not reach back into a sibling source package when that archive is unpacked.
+// archive and must not reach back into another source package when unpacked.
 const MACRO_PASS_SOURCE: &str = r#"
 use pyo3_bindgen::import_python;
 
@@ -957,7 +954,7 @@ fn package_and_extract(
         let dependency_path = root.join("crates").join(dependency);
         // Release versions may not exist in the local index yet. Cargo still normalizes the
         // archived manifest to registry dependencies; this patch only lets the source workspace
-        // prepare that archive without publishing sibling packages first.
+        // prepare that archive without publishing its internal dependencies first.
         append_patch_config(&mut package, dependency, &dependency_path);
     }
     let package = run_or_panic(
@@ -1708,7 +1705,7 @@ fn assert_packaged_engine_test(
 fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
     // `cargo package` verifies the CLI from an isolated single-crate workspace.
     // Avoid recursively packaging from that extracted archive; this regression
-    // belongs to the source workspace release gate.
+    // belongs to the source workspace release check.
     let Some((root, _manifest)) = source_workspace() else {
         return;
     };

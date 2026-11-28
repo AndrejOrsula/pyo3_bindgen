@@ -1,11 +1,9 @@
 //! Generate Rust bindings for Python modules with [PyO3](https://pyo3.rs).
-//! Use [`Codegen`] in a build script to choose which modules to bind and where to write them.
 //!
-//! ### Option 1: Build script
+//! ## Build script
 //!
-//! Add the generator as a build dependency. Generated bindings use `::pyo3` directly, so
-//! the consuming crate also needs `PyO3` as a regular dependency. Enable `auto-initialize`
-//! for a standalone program that starts Python itself.
+//! Generated code refers to `::pyo3`. Add `pyo3` as a regular dependency and
+//! `pyo3_bindgen` as a build dependency. Enable `auto-initialize` to start Python automatically.
 //!
 //! ```toml
 //! [build-dependencies]
@@ -15,7 +13,7 @@
 //! pyo3 = { version = "0.30", features = ["auto-initialize"] }
 //! ```
 //!
-//! In `build.rs`, write bindings for the standard library's `math` module:
+//! Generate `bindings.rs` from `build.rs`.
 //!
 //! ```no_run
 //! use pyo3_bindgen::Codegen;
@@ -28,13 +26,11 @@
 //! }
 //! ```
 //!
-//! In your program, use `include!(concat!(env!("OUT_DIR"), "/bindings.rs"))` to load
-//! the bindings. The [build-script tutorial](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/USAGE.md#option-1-build-script)
-//! also shows how to register embedded source and track changes to build inputs.
+//! Include the output with `include!(concat!(env!("OUT_DIR"), "/bindings.rs"))`.
 //!
-//! ### Option 2: Procedural macros (experimental)
+//! ## Procedural macros (experimental)
 //!
-//! Enable `macros` on the facade and add both crates as regular dependencies:
+//! Enable the `macros` feature on `pyo3_bindgen`.
 //!
 //! ```toml
 //! [dependencies]
@@ -42,29 +38,27 @@
 //! pyo3_bindgen = { version = "0.6", features = ["macros"] }
 //! ```
 //!
-//! `pyo3_bindgen::import_python!("math")` generates a `math` module in place. The macro
-//! imports Python during compilation. Use only trusted Python modules and environments.
+//! `pyo3_bindgen::import_python!("math")` generates a `math` module by importing Python
+//! during compilation. Use trusted modules and environments.
 //!
-//! ### Option 3: CLI tool
+//! ## CLI
 //!
-//! To write bindings directly to a file, use the [CLI](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/USAGE.md#option-3-cli-tool).
+//! To generate a file from the command line, run `pyo3_bindgen -m math --root math.sqrt -o src/bindings.rs`.
 //!
 //! ## Python runtime
 //!
-//! Live generation imports and inspects Python modules with the generator's privileges.
-//! Descriptors, annotations, and callbacks can execute code. Use one main `CPython` interpreter
-//! for the lifetime of the process. To generate without running Python, pass a reviewed
-//! [`SchemaIr`] to [`Codegen::modules_from_ir`]. Custom [`BindingSource`] adapters handle
-//! their own acquisition. Calling the generated bindings still requires a compatible runtime.
+//! Live generation runs Python with the process's privileges. Descriptors, annotations, and
+//! callbacks can execute code. Use one main `CPython` interpreter per process. To avoid Python
+//! during generation, pass reviewed [`SchemaIr`] to [`Codegen::modules_from_ir`]. Custom
+//! [`BindingSource`] adapters may still run Python while loading. Generated bindings need a
+//! compatible runtime.
 //!
-//! With the optional `numpy` or `num-complex` features, generated code may refer directly
-//! to those crates. See the [type mappings and consumer dependencies](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/USAGE.md#optional-type-mappings).
+//! Generated code may need the optional `numpy` or `num-complex` crates.
+//! The repository's `docs/USAGE.md` lists the supported type mappings.
 
-// Google Rust Style Guide: every public API item has a doc comment.
 #![warn(missing_docs)]
 #![warn(clippy::panic, clippy::unreachable)]
 
-// Public re-export of PyO3 for convenience
 pub use pyo3;
 
 pub mod publication;
@@ -77,7 +71,6 @@ pub use pyo3_bindgen_engine::{
     StubOverloadParameter, StubOverloadSignature, StubSource, StubTargetProfile, produce_stubs,
 };
 
-// Public API re-exports from engine
 pub use pyo3_bindgen_engine::{
     ArtifactDurability, ArtifactStatus, ArtifactUpdate, ArtifactWriteFailure, ArtifactWriteReceipt,
     BindingSource, BuildUpdate, ClassIr, Codegen, Config, DiagnosticSeverity, EnumAliasIr,
@@ -106,13 +99,12 @@ pub use pyo3_bindgen_engine::{
     ReportWriteAttempt, RunOutcome, RunState,
 };
 
-/// Engine publication plans and sessions, re-exported only for this workspace's own tests;
-/// production callers use the `publication` request and session types instead.
+/// Workspace test hooks. For production, use the request and session types in `publication`.
 #[cfg(feature = "__internal-test-hooks")]
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{PublicationPlan, PublicationPolicy, PublicationSession};
 
-/// Re-exported only for this workspace's own tests; see the engine's `__internal-test-hooks` feature.
+/// Test hooks enabled by the engine's `__internal-test-hooks` feature.
 #[cfg(feature = "__internal-test-hooks")]
 #[doc(hidden)]
 pub use pyo3_bindgen_engine::{
@@ -121,6 +113,5 @@ pub use pyo3_bindgen_engine::{
     inject_semantic_publication_failure_once,
 };
 
-// Public API re-exports from macros
 #[cfg(feature = "macros")]
 pub use pyo3_bindgen_macros::import_python;

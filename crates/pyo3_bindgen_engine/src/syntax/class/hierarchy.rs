@@ -394,8 +394,8 @@ impl Class {
     }
 
     /// Whether this class emits the deduplicated object model (and thus references the
-    /// synthetic root trait). Always `false` on the external-IR path, which gates the root
-    /// trait on [`crate::Codegen`]'s IR check instead.
+    /// synthetic root trait). Always `false` for external IR; [`crate::Codegen`] adds the
+    /// root trait based on its IR.
     pub(crate) fn is_dedup_participant(&self) -> bool {
         self.is_dedup_participant
     }

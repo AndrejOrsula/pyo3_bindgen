@@ -1,8 +1,5 @@
-//! Command publication facade with request, analysis, and semantic delivery APIs.
-//!
-//! The engine retains path identity, ordered locks, revalidation, atomic replacement, and
-//! durability policy. Callers retain generation, diagnostics, and command policy. This interface
-//! uses CLI durability semantics; it does not change direct artifact writers or `Codegen::build`.
+//! Coordinate CLI publication of Rust artifacts, analysis JSON, and semantic manifests. The
+//! facade adds CLI durability policy; direct writers and `Codegen::build` keep their behavior.
 
 pub use engine::{
     AnalysisDeliveryReceipt, AnalysisDeliveryState, AnalysisOperationCode,

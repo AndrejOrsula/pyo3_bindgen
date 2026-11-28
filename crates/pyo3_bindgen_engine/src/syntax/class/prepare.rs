@@ -760,8 +760,8 @@ impl<'a> Preparation<'a, '_> {
 
             // Inherent forwarders. Emitting one `pub fn` per callable name on the
             // newtype makes that name resolve to a single inherent item regardless of
-            // how many ancestor `*Methods` traits are in scope at the call site. Gated
-            // by `generate_inherent_forwarders` (default on): when disabled, the whole
+            // how many ancestor `*Methods` traits are in scope at the call site. The
+            // `generate_inherent_forwarders` option defaults on; when off, the whole
             // inherent `impl` block is omitted and members are reached only through the
             // `*Methods` traits -- a large size reduction for wide hierarchies. Leaving
             // the block (empty or not) unchanged when enabled keeps the default output
@@ -783,8 +783,8 @@ impl<'a> Preparation<'a, '_> {
                     signatures,
                 )?)
             } else {
-                // Inherent forwarders suppressed (`--no-inherent-forwarders` mode):
-                // the whole inherent `impl` block is omitted, so a name inherited from two
+                // With inherent forwarders suppressed, the whole inherent `impl` block is
+                // omitted, so a name inherited from two
                 // or more ancestors has no inherent method to disambiguate it and stays
                 // ambiguous (E0034) for a consumer importing more than one ancestor
                 // `*Methods` trait. Run a detection-only pass that warns per such name.

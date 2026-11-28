@@ -219,7 +219,7 @@ impl From<AnalysisOutcome> for CliOutcome {
 }
 
 impl CliOutcome {
-    /// Final delivery evidence for the semantic manifest.
+    /// Delivery state of the semantic manifest.
     #[must_use]
     pub fn semantic_delivery(&self) -> &SemanticDeliveryState {
         &self.inner.semantic
@@ -260,7 +260,7 @@ impl CliOutcome {
     pub fn state(&self) -> &RunState {
         self.inner.legacy.state()
     }
-    /// Final delivery evidence for the analysis sidecar.
+    /// Delivery state of the analysis JSON file.
     #[must_use]
     pub fn analysis_delivery(&self) -> &AnalysisDeliveryState {
         &self.inner.analysis

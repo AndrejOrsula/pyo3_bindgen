@@ -43,7 +43,6 @@ impl Class {
 
         let py = class.py();
 
-        // Initialize lists for all members of the class
         let mut methods = Vec::new();
         let mut properties = Vec::new();
         let annotations = Self::parse_live_annotations(cfg, class, name, diagnostics, facts);
@@ -54,7 +53,6 @@ impl Class {
             .collect::<rustc_hash::FxHashMap<_, _>>();
         let mut used_property_annotation_owners = rustc_hash::FxHashMap::default();
 
-        // Extract the list of all attribute names in the module.
         let attr_names = class
             .dir()?
             .iter()
@@ -568,7 +566,6 @@ impl Class {
             used_property_annotation_owners,
         } = Self::acquire_members(cfg, class, &name, diagnostics, facts, nested_classes)?;
 
-        // Extract the docstring of the class
         let docstring = {
             let docstring = class.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
             if docstring.is_empty() || docstring == "None" {

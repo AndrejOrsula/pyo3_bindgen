@@ -18,7 +18,7 @@ fn unpacked_tuple_return_extracts_every_value() {
     use pyo3::types::PyAnyMethods as _;
 
     // PEP 646 unpacking in built-in tuple annotations requires Python 3.11.
-    // Gate before Codegen compiles or evaluates the fixture source.
+    // Check Python's version before Codegen compiles or evaluates the fixture source.
     pyo3::Python::initialize();
     let supported = pyo3::Python::attach(|py| -> pyo3::PyResult<bool> {
         Ok(py

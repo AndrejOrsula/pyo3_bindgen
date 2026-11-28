@@ -129,11 +129,17 @@ def markdown_link(raw: str, source: Path):
             return None
         return workspace_source_link(target, parts)
     path_part = unquote(parts.path)
-    target_path = source if not path_part else (source.parent / path_part).resolve()
     policy_error = None
-    if source == root / "README.md" and path_part:
-        policy_error = "published README workspace paths must use a versioned repository URL"
-    return MarkdownLink(target, target_path, unquote(parts.fragment), policy_error=policy_error)
+    if path_part.startswith("//"):
+        target_path = root
+        policy_error = "repository-root link must not use a network-path authority"
+    elif path_part.startswith("/"):
+        target_path = (root / path_part[1:]).resolve()
+    else:
+        target_path = source if not path_part else (source.parent / path_part).resolve()
+    return MarkdownLink(
+        target, target_path, unquote(parts.fragment), policy_error=policy_error
+    )
 
 
 def markdown_links(source: Path):
@@ -210,7 +216,7 @@ paths = subprocess.check_output(
     ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.md"]
 ).decode("utf-8").split("\0")
 documents = {
-    (root / path).resolve() for path in paths if path and (root / path).is_file()
+    root / path for path in paths if path and (root / path).is_file()
 }
 active = documents - {index.resolve()}
 missing_from_index = sorted(active - indexed)
@@ -224,6 +230,11 @@ for source in sorted({index.resolve(), *documents, *indexed}):
         source.relative_to(root)
     except ValueError:
         errors.append(f"indexed document escapes repository: {source}")
+        continue
+    try:
+        source.resolve().relative_to(root)
+    except ValueError:
+        errors.append(f"Markdown document escapes repository: {source.relative_to(root)}")
         continue
     if not source.is_file():
         errors.append(f"indexed document does not exist: {source.relative_to(root)}")

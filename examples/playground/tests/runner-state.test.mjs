@@ -117,7 +117,7 @@ async function openPage({ manifestGate = false, runtimeFixture = false, compileT
       const response = await requestRoute.fetch();
       const source = await response.text();
       const needle = 'runRust({ moduleName, wasm }, id) {';
-      assert.ok(source.includes(needle), 'runtime protocol fixture found the existing worker command seam');
+      assert.ok(source.includes(needle), 'worker runtime must expose runRust');
       const fixture = `runRust({ moduleName, wasm }, id) {
         runnerStateFixtureRuns += 1;
         if (${workerOrdinal} === 1 && runnerStateFixtureRuns === 1) {
@@ -408,7 +408,7 @@ describe('browser runner draft and snapshot states', () => {
 
       await page.locator('#compile-run').click();
       await page.waitForFunction(() => document.getElementById('run-progress')?.textContent
-        === 'Running the compiled Rust program in the current Python session…');
+        === 'Running the compiled Rust program in this Python session…');
       await page.locator('#cancel-run').click();
       await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready'
         && document.getElementById('note')?.textContent.includes('Installed packages were cleared'), null,
@@ -422,7 +422,7 @@ describe('browser runner draft and snapshot states', () => {
       await openRustMain(page);
       await page.locator('#compile-run').click();
       await page.waitForFunction(() => document.getElementById('run-progress')?.textContent
-        === 'Running the compiled Rust program in the current Python session…');
+        === 'Running the compiled Rust program in this Python session…');
       await page.waitForFunction(() => document.getElementById('run-progress')?.textContent === 'Execution failed.', null,
         { timeout: 45_000 });
       await page.waitForFunction(() => document.getElementById('status')?.dataset.state === 'ready'

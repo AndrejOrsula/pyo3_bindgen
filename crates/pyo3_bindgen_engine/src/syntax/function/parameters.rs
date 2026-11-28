@@ -22,16 +22,8 @@ impl Function {
         diagnostics: &mut Vec<DomainDiagnostic>,
     ) -> Vec<Option<usize>> {
         let mut origins = (0..parameters.len()).map(Some).collect::<Vec<_>>();
-        // A parameter literally named `_` must be RETAINED, not dropped: dropping
-        // it before the receiver strip and positional emission shifts every subsequent
-        // parameter's index, breaking positional call arity. Give each a distinct
-        // synthetic name (`_arg{N}`) so it occupies its real position while remaining a
-        // valid, non-clashing Rust identifier. Renaming (rather than stripping) here also
-        // keeps the leading-receiver logic below correct, since the receiver is never a
-        // `_` parameter.
-        // Names already used by real (non-`_`) parameters, so a synthetic name can
-        // never collide with one — e.g. a signature mixing `_` with a real parameter
-        // literally named `_arg1` (both would otherwise become `_arg1` → E0415).
+        // Retain `_` in its positional slot, renaming it to avoid shifting call
+        // arity. Reserve real names too, so an existing `_argN` cannot collide.
         let mut taken: rustc_hash::FxHashSet<String> = parameters
             .iter()
             .filter(|p| p.name.as_rs() != "r#_")
@@ -43,13 +35,7 @@ impl Function {
                 while !taken.insert(candidate.clone()) {
                     candidate.push('_');
                 }
-                // Keep the real Python name (`_`) reachable via `as_py()` -- it is the
-                // actual keyword Python expects at the call site for a keyword-only
-                // parameter -- while only the Rust-side binding identifier becomes the
-                // synthetic, collision-free name. `Ident::from_rs` would clobber both
-                // spellings with the synthetic name, so a keyword-only `_` parameter
-                // would be sent to Python under the wrong keyword (raising
-                // `TypeError: unexpected keyword argument`).
+                // Preserve Python's keyword `_`; only the Rust binding gets renamed.
                 let original_py_name = param.name.as_py().to_owned();
                 param.name = Ident::with_rs_override(&original_py_name, &candidate);
             }
@@ -81,24 +67,16 @@ impl Function {
                     )
                 });
                 match parameters.first().map(|p| p.name.as_rs()) {
-                    // A leading `self` receiver -> instance method; the shared
-                    // receiver-strip below removes it.
+                    // The shared receiver strip removes leading `self`.
                     Some("r#self") if first_parameter_is_positional => {
                         *typ = FunctionType::Method {
                             class_path,
                             typ: MethodType::InstanceMethod,
                         };
                     }
-                    // A leading class/metaclass receiver -> class method by convention.
-                    // `cls` is the ordinary spelling; `mcs`/`mcls`/`metacls` are the
-                    // conventional metaclass-method receivers (e.g. stdlib
-                    // `enum.EnumMeta`). Unlike a genuine `ClassMethod` (whose bound
-                    // signature already omits the implicit class receiver), this one
-                    // carries an explicit receiver parameter that must be stripped here.
-                    // Classifying it as a static method instead -- the previous behavior
-                    // -- would forward the receiver to Python as an ordinary positional
-                    // argument, so every call would raise `TypeError` from the duplicated
-                    // class receiver.
+                    // `cls` and conventional metaclass spellings carry an explicit
+                    // receiver here; unlike inspected classmethods, strip it to avoid
+                    // forwarding a duplicate class argument to Python.
                     Some("cls" | "mcs" | "mcls" | "metacls") if first_parameter_is_positional => {
                         parameters.remove(0);
                         origins.remove(0);
@@ -131,13 +109,8 @@ impl Function {
                             "Function '{name}' has the first parameter named 'self', but is not marked as a method. The parameter is renamed to '__unknown_self__'."
                         ),
                     );
-                    // Route the rename through the same collision-avoiding
-                    // allocation as the `_` -> `_arg{N}` branch above. A parameter
-                    // literally named `__unknown_self__` alongside this renamed
-                    // receiver would otherwise share the binding `p___unknown_self__`
-                    // (E0415: identifier bound more than once). `taken` already holds
-                    // every other parameter's Rust name; the un-collided common case
-                    // keeps the name `__unknown_self__` verbatim.
+                    // Share collision avoidance with `_` renames; a real
+                    // `__unknown_self__` would otherwise bind the same Rust identifier.
                     let mut candidate = String::from("__unknown_self__");
                     while !taken.insert(candidate.clone()) {
                         candidate.push('_');
@@ -148,8 +121,7 @@ impl Function {
             }
         }
 
-        // Hack: Reassign InstanceMethod with no parameter to StaticMethod
-        // This should not be necessary as every InstanceMethod should have at least one parameter (self), but it does for certain complex Python modules
+        // Malformed or unusual signatures can mark a zero-parameter method as an instance method.
         if let FunctionType::Method {
             class_path,
             typ: MethodType::InstanceMethod,
@@ -172,7 +144,6 @@ impl Function {
             }
         }
 
-        // Skip the first parameter if it's an instance method (or `__init__`/`__call__`)
         if let FunctionType::Method {
             typ: MethodType::InstanceMethod | MethodType::Constructor | MethodType::Callable,
             ..
@@ -187,9 +158,7 @@ impl Function {
             }
         }
 
-        // A remaining `self` is ambiguous only after stripping a receiver. Static and
-        // class methods may legally use that spelling for an ordinary argument; their
-        // generated Rust argument is prefixed with `p_` and remains valid.
+        // Static and class methods may use `self` as an ordinary argument.
         if matches!(
             &*typ,
             FunctionType::Method {
@@ -228,34 +197,18 @@ impl Function {
             origins = vec![None; parameters.len()];
         }
 
-        // Final pass, deliberately last: it must observe the parameter list exactly as
-        // emitted, i.e. after the `_` -> `_arg{N}` renames, the `__unknown_self__`
-        // rename, the leading-receiver strip and both wholesale `*args`/`**kwargs`
-        // replacements above.
-        //
-        // rustc canonicalizes identifiers to NFC, so two parameters whose Rust spellings
-        // differ only by Unicode normalization (`é` U+00E9 vs `e` + U+0301) bind the one
-        // identifier `p_é` twice -> E0415 "identifier bound more than once". Real Python
-        // source cannot produce such a pair (CPython NFKC-normalizes identifiers at
-        // compile time, PEP 3131) and the external-IR path already rejects it in
-        // `schema_validation::validate_function_parameters`, but a hand-assigned
-        // `__signature__` can: `inspect.Parameter` validates its name with
-        // `str.isidentifier()` alone, which does not normalize. Rename the later member
-        // of each canonical collision so every binding stays unique.
-        //
-        // `canonical_rust_name` is the identity on ASCII, so an ASCII-only signature --
-        // every real target -- allocates the same names it always did and the emitted
-        // bytes are unchanged. The set is kept SEPARATE from `taken` above on purpose:
-        // `canonical_rust_name` also strips `r#`, which would merge `r#self` into `self`
-        // and perturb the existing `_arg{N}`/`__unknown_self__` allocation.
+        // Keep this pass last so it sees emitted parameters after renames, receiver
+        // removal and variadic replacement. rustc NFC-normalizes identifiers; a custom
+        // `__signature__` can contain names that collide after normalization even though
+        // CPython source and external IR reject them. ASCII names remain unchanged.
+        // Use a separate set: canonicalization strips `r#`, which would alter earlier
+        // `_arg{N}` and `__unknown_self__` allocation if shared with `taken`.
         let mut canonical_bindings: rustc_hash::FxHashSet<String> =
             rustc_hash::FxHashSet::default();
         for param in parameters.iter_mut() {
             let mut candidate = param_binding_suffix(&param.name).to_owned();
             let mut renamed = false;
-            // Append to the `r#`-STRIPPED suffix, never to `as_rs()`: `r#self` + `_`
-            // would yield `r#self_`, a raw spelling of a non-keyword, which is a
-            // different identifier again and merely relocates the collision.
+            // Append to the raw-prefix-stripped suffix; `r#self_` is a different identifier.
             while !canonical_bindings.insert(naming::canonical_rust_name(&format!("p_{candidate}")))
             {
                 candidate.push('_');
@@ -271,10 +224,7 @@ impl Function {
                         param.name.as_py(),
                     ),
                 );
-                // Only the Rust-side spelling changes: `as_py()` must keep the exact
-                // Python name, which is the keyword actually sent at the call site for a
-                // keyword-only parameter (the same reason the `_` -> `_arg{N}` rename
-                // above uses `with_rs_override` rather than `Ident::from_rs`).
+                // Keep the Python name for keyword calls; change only the Rust binding.
                 let original_py_name = param.name.as_py().to_owned();
                 param.name = Ident::with_rs_override(&original_py_name, &candidate);
             }

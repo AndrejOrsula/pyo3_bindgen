@@ -1,11 +1,11 @@
 use super::{ReferencedTypes, Request};
 use crate::{GeneratedArtifact, TextArtifact};
 
-/// Exact Python roots and referenced-type policy, independent of [`crate::Config`].
+/// Python roots and referenced-type policy, independent of [`crate::Config`].
 ///
-/// Modules and classes request their available surface. Properties and enums are
-/// atomic. Required owners, ancestors, aliases and shadows remain available.
-/// Selection follows acquisition and does not avoid Python imports or side effects.
+/// Module and class roots select their available surface; properties and enums are atomic.
+/// Required owners, ancestors, aliases, and shadows remain. Selection runs after acquisition
+/// and cannot prevent Python imports or their side effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionOptions {
     roots: Vec<String>,
@@ -13,11 +13,11 @@ pub struct SelectionOptions {
 }
 
 impl SelectionOptions {
-    /// Request exact qualified Python spellings, with referenced types included.
+    /// Select exact qualified Python names, including referenced types.
     ///
-    /// Validation, canonicalization and resource checks occur during generation.
-    /// Duplicate roots are equivalent; an explicit empty set fails. Wildcards and
-    /// generated Rust names are not roots. Missing means absent from acquired input.
+    /// Generation validates and canonicalizes names and checks resource limits. Duplicate roots
+    /// are equivalent; an empty set fails. Wildcards and Rust names are invalid. Missing names
+    /// are absent from acquired input.
     #[must_use = "apply these options with Codegen::with_selection"]
     pub fn new(roots: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
@@ -33,7 +33,7 @@ impl SelectionOptions {
         self
     }
 
-    /// Requested spellings in caller order, before terminal canonicalization.
+    /// Requested names in caller order; generation sorts and deduplicates them.
     #[must_use]
     pub fn roots(&self) -> &[String] {
         &self.roots
@@ -55,11 +55,10 @@ impl From<SelectionOptions> for Request {
     }
 }
 
-/// Semantic description of the actual selected Rust artifact.
+/// A semantic summary of the selected Rust artifact.
 ///
-/// The complete surface is available as JSON through
-/// [`SelectedArtifact::manifest_artifact`]. Summary accessors avoid exposing the
-/// internal emission model or creating public struct-literal requirements.
+/// [`SelectedArtifact::manifest_artifact`] returns the full semantic manifest as JSON.
+/// Accessors expose summary fields. The emission model and struct layout stay private.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticManifest(pub(crate) super::manifest::SemanticManifest);
 
@@ -157,7 +156,7 @@ pub struct SelectedArtifact {
 }
 
 impl SelectedArtifact {
-    /// Generated Rust and the unchanged ordinary report shape.
+    /// Return the generated Rust and its ordinary report.
     #[must_use]
     pub const fn generated(&self) -> &GeneratedArtifact {
         &self.generated

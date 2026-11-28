@@ -215,7 +215,7 @@ impl Publication {
     }
 }
 
-/// Generation and publication derive from the same sidecar request, so a mismatch is an
+/// Generation and publication derive from the same analysis JSON request, so a mismatch is an
 /// internal error rather than a user-visible mode.
 fn mismatched_artifacts() -> CliOperationFailure {
     OperationFailure::new(

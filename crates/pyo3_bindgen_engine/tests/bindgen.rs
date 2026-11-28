@@ -1928,7 +1928,7 @@ pyo3 = {{ version = "={pyo3_version}", features = ["auto-initialize"] }}
 "#
         ),
     )
-    .expect("generated runtime smoke consumer manifest should be written");
+    .expect("generated binding consumer manifest should be written");
 
     fs::write(
         crate_dir.join("src/lib.rs"),
@@ -1999,7 +1999,7 @@ mod tests {{
 "#
         ),
     )
-    .expect("generated runtime smoke consumer source should be written");
+    .expect("generated binding consumer source should be written");
 
     let mut command = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
@@ -2011,7 +2011,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "bounded generated runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                "generated binding consumer failed: {error}\nstdout:\n{}\nstderr:\n{}",
                 error.stdout(),
                 error.stderr()
             )
@@ -2019,7 +2019,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        "generated binding consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         output.stdout,
         output.stderr
@@ -2153,7 +2153,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "bounded generated enum runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                "generated enum binding consumer failed: {error}\nstdout:\n{}\nstderr:\n{}",
                 error.stdout(),
                 error.stderr()
             )
@@ -2161,7 +2161,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated enum runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        "generated enum binding consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         output.stdout,
         output.stderr
@@ -2308,7 +2308,7 @@ mod tests {{
         .run(&mut command, bounded_consumer::cargo_command_timeout())
         .unwrap_or_else(|error| {
             panic!(
-                "bounded generated flag runtime smoke failed: {error}\nstdout:\n{}\nstderr:\n{}",
+                "generated flag binding consumer failed: {error}\nstdout:\n{}\nstderr:\n{}",
                 error.stdout(),
                 error.stderr()
             )
@@ -2316,7 +2316,7 @@ mod tests {{
 
     assert!(
         output.status.success(),
-        "generated flag runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        "generated flag binding consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         output.stdout,
         output.stderr
@@ -3445,7 +3445,6 @@ fn live_dedup_hierarchy_compiles_and_runs() {
         \x20       return \"leaf\"\n"
     );
     let generated_code = generate_bindings(&code_py, "mod_dedup_rt");
-    // Sanity: the hierarchy actually deduplicated (else it would not exercise inheritance).
     assert!(
         generated_code.contains("BaseMethods for Leaf"),
         "Leaf must inherit BaseMethods for this test to be meaningful:\n{generated_code}"
@@ -3528,7 +3527,7 @@ mod tests {{
         });
     assert!(
         output.status.success(),
-        "deduplicated hierarchy runtime smoke failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
+        "deduplicated hierarchy consumer failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         output.stdout,
         output.stderr
@@ -3571,7 +3570,6 @@ fn token_stream_output_hash_matches_materialized_rendering() {
         .expect("streamed-hash fixture should generate bindings");
 
     let materialized = generated.tokens.to_string();
-    // Guard against the oracle degenerating into a trivial stream.
     assert!(
         materialized.len() > 1000,
         "expected a nontrivial token stream, got {} bytes",
@@ -3610,6 +3608,5 @@ fn generate_matches_generate_with_report_tokens() {
         .expect("report-knob fixture should generate bindings with a report");
 
     assert_eq!(without_report.to_string(), with_report.tokens.to_string());
-    // The report-only difference the knob is allowed to make.
     assert_eq!(with_report.report.outputs.len(), 1);
 }

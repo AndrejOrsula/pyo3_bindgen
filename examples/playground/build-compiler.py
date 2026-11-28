@@ -971,7 +971,7 @@ def pyo3_toolchain(cache: Path, rustc: str | None, cargo: str | None) -> tuple[s
     if not rustc or not cargo:
         rustup = shutil.which("rustup")
         if not rustup:
-            raise RuntimeError("rustup is required to provision the pinned private Rust 1.100.0 toolchain")
+            raise RuntimeError("rustup is required to install Rust 1.100.0")
         rustup_home = cache / "rustup-home"
         cargo_home = cache / "cargo-home"
         tool_env = os.environ.copy()

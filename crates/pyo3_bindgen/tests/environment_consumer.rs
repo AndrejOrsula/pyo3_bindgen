@@ -19,7 +19,7 @@ fn build_facts_are_public_static_and_do_not_initialize_python() {
             assert_eq!(unsafe { Py_IsInitialized() }, 0);
         } else {
             // PyPy's initialization query is not safe before embedding startup. The
-            // compile-gated adapter must decline all runtime calls on that surface.
+            // adapter must decline all runtime calls for this Python implementation.
             assert!(environment::linked_python_metadata().is_none());
         }
     };

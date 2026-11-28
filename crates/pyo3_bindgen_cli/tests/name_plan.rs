@@ -157,7 +157,7 @@ fn name_plan_help_does_not_read_stdin_or_start_python() {
             "Usage: pyo3_bindgen name-plan",
             "python_names",
             "variants",
-            "No Python interpreter is started.",
+            "Does not start Python.",
         ] {
             assert!(stdout.contains(expected), "missing {expected:?} in help");
         }

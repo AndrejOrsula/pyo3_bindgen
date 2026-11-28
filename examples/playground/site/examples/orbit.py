@@ -1,4 +1,4 @@
-"""Two-body orbits around the Earth."""
+"""Two-body orbits around Earth."""
 
 import math
 

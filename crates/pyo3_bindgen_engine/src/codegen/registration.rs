@@ -265,7 +265,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if called after source registration.
     pub fn with_capture(mut self, options: CaptureOptions) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -338,7 +338,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if called after source registration.
     pub fn with_analysis(mut self) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -358,7 +358,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if called after source registration.
     pub fn with_selection(mut self, options: SelectionOptions) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -406,7 +406,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns an error if the interpreter is incompatible or required standard-library
+    /// sentinels cannot be validated.
     pub fn prime_live_runtime(py: Python<'_>) -> Result<()> {
         live_operation::prime(py)
     }
@@ -419,7 +420,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if source modes conflict, the runtime is unprimed, the path is duplicated, or live
+    /// inspection/acquisition fails.
     pub fn module(mut self, module: &Bound<'_, PyModule>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         self.record_source_provenance("live:preloaded_module");
@@ -448,7 +450,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if source modes conflict, the name is invalid or duplicate, or import/inspection fails.
     pub fn module_name(mut self, module_name: &str) -> Result<Self> {
         let span = tracing::info_span!(
             "pyo3_bindgen.source.load",
@@ -495,7 +497,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if source modes conflict, the name is invalid or duplicate, or execution/inspection fails.
     pub fn module_from_str(mut self, source_code: &str, module_name: &str) -> Result<Self> {
         let span = tracing::info_span!(
             "pyo3_bindgen.source.load",
@@ -540,7 +542,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns errors from [`Self::module`] or when live sources conflict with external IR.
     pub fn modules<'py>(mut self, modules: impl AsRef<[Bound<'py, PyModule>]>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         let modules = modules.as_ref();
@@ -555,7 +557,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns errors from [`Self::module_name`] or when live sources conflict with external IR.
     pub fn module_names<'a>(mut self, module_names: impl AsRef<[&'a str]>) -> Result<Self> {
         self.select_source_mode(SourceMode::Live)?;
         let module_names = module_names.as_ref();
@@ -577,7 +579,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Fails if live sources conflict with external IR or bounded snapshot context is combined
+    /// with incremental registration. Schema validation occurs during generation.
     pub fn modules_from_ir(self, schema: SchemaIr) -> Result<Self> {
         self.register_external_ir(schema, None)
     }
@@ -587,7 +590,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns errors from [`Self::modules_from_ir`] or if stub overload facts conflict with
+    /// attached metadata.
     #[cfg(feature = "stubs")]
     pub fn modules_from_stub(self, output: crate::StubOutput) -> Result<Self> {
         let (schema, diagnostics, complete, sources, overloads) = output.into_codegen_parts();
@@ -639,6 +643,11 @@ impl Codegen {
     /// This adapter-facing entry point preserves the public [`SchemaIr`] identity while allowing
     /// byte-addressed callers such as the CLI to carry acquisition identity and limits through
     /// normalization and report assembly.
+    ///
+    /// # Errors
+    ///
+    /// Fails if live sources conflict with external IR or bounded snapshot context is combined
+    /// with incremental registration.
     #[doc(hidden)]
     pub fn modules_from_ir_with_source_context(
         self,
@@ -698,14 +707,14 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns an error from [`Self::modules_from_ir`].
     pub fn module_from_ir(self, module_ir: ModuleIr) -> Result<Self> {
         self.modules_from_ir(SchemaIr {
             modules: vec![module_ir],
         })
     }
 
-    /// Register an input adapter at the binding-source seam.
+    /// Register an input adapter with `Codegen`.
     ///
     /// The built-in adapters are [`crate::LiveModules`] and [`SchemaIr`]. This generic
     /// entry point also accepts downstream adapters that acquire a schema or live module
@@ -716,7 +725,7 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns the adapter's acquisition or source-registration error.
     pub fn source<S: crate::BindingSource>(self, source: S) -> Result<Self> {
         if self.source_mode != SourceMode::Unset {
             return Err(PyBindgenError::CodegenError(
@@ -763,7 +772,8 @@ impl Codegen {
     ///
     /// # Errors
     ///
-    /// The error reports a source, configuration, acquisition, generation, or output failure.
+    /// Returns an error from [`Self::module_names`] or [`Self::modules_from_ir`], depending on
+    /// the source variant.
     pub fn schema_source(self, source: SchemaSource) -> Result<Self> {
         match source {
             SchemaSource::Live(names) => {

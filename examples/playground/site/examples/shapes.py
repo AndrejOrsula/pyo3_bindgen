@@ -1,4 +1,4 @@
-"""Shapes that share behaviour through inheritance."""
+"""Shapes with inherited methods."""
 
 import math
 
@@ -11,7 +11,7 @@ class Shape:
         raise NotImplementedError
 
     def describe(self) -> str:
-        """A short description of the shape."""
+        """Describe the shape and its area."""
         return f"{type(self).__name__} with area {self.area():.2f}"
 
 

@@ -1,20 +1,18 @@
 //! Generic, language-neutral intermediate representation (IR) for driving Rust
 //! binding generation from a pre-built schema instead of live Python introspection.
 //!
-//! These types are deliberately **generic**: they use only `String`/`bool`/`Vec`/
-//! `Option` primitives plus a handful of small `enum`s. They carry **zero** knowledge
-//! of any particular Python package, framework, or domain — a caller translates its
-//! own source of truth into this IR and feeds it to [`crate::Codegen::modules_from_ir`].
+//! The IR uses `String`, `bool`, `Vec`, `Option`, and small enums to describe Python
+//! modules and declarations. It has no package- or domain-specific types; callers
+//! translate their source into this IR and pass it to [`crate::Codegen::modules_from_ir`].
 //!
 //! This module is the serialized input contract, not the code-generation domain
 //! model. Validation and lowering convert these wire-facing values into the private
 //! `syntax` model before generation. Source selection and loading live separately in
 //! [`crate::BindingSource`].
 //!
-//! Type annotations travel as plain Python-style strings (e.g. `"list[int]"`,
-//! `"pkg.Class"`, `"X | None"`) and are parsed at the `from_ir` boundary via
-//! [`std::str::FromStr`] for [`crate::typing`]'s `Type`, reusing the exact same
-//! fallback the live introspection path already relies on.
+//! Type annotations are Python-style strings such as `"list[int]"`, `"pkg.Class"`,
+//! and `"X | None"`. The `from_ir` boundary parses them with [`std::str::FromStr`]
+//! for [`crate::typing`]'s `Type`, using the same fallback as live introspection.
 
 use serde::{Deserialize, Serialize};
 

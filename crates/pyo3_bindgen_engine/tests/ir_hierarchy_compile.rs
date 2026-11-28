@@ -339,7 +339,7 @@ pub mod __consumer_probes {
 }
 ";
 
-/// The trait-only caller pattern: with the inherent forwarders suppressed
+/// Trait-only caller pattern: with the inherent forwarders suppressed
 /// (`generate_inherent_forwarders = false`), own and inherited members are reached
 /// only through the `*Methods` traits, so every call names its trait explicitly (UFCS)
 /// and no `E0034` can arise. Constructors, upcasts, and enums are independent of the
@@ -457,7 +457,7 @@ fn external_ir_hierarchy_without_inherent_forwarders_compiles_and_shrinks() {
         count_pub_fn(&with_forwarders),
     );
 
-    // And the trait-only object model still compiles for the trait-only caller pattern (every
+    // The trait-only object model still compiles (every
     // inherited call named through its `*Methods` trait, plus surviving constructors,
     // upcasts, and enums).
     assert_source_compiles(
@@ -466,12 +466,11 @@ fn external_ir_hierarchy_without_inherent_forwarders_compiles_and_shrinks() {
     );
 }
 
-/// One vocabulary-free module exercising the external-IR lowering shapes a producer depends on, so
-/// a regression in any of them fails in THIS repo's CI rather than being discovered
-/// downstream. Covers a small inheritance chain, a read-only vs mutable property, a
+/// One vocabulary-free module exercising external-IR lowering shapes. Covers a small
+/// inheritance chain, a read-only vs mutable property, a
 /// `set[Enum]` property (typed `HashSet<Enum>`), a reference to a type omitted from the IR
 /// (must degrade to `Bound<PyAny>`, never dangle), and a collection property
-/// (`PyCollection<T>`). It uses only synthetic names.
+/// (`PyCollection<T>`). Generic names keep the fixture independent of application vocabulary.
 fn contract_module() -> ModuleIr {
     let color = EnumIr {
         name: "m.Color".to_owned(),
@@ -556,28 +555,22 @@ fn external_ir_contract_shapes_lower_as_documented() {
 
     let generated = build(Config::default());
 
-    // Read-only property: getter only, no setter.
     assert!(
         generated.contains("fn label") && !generated.contains("fn set_label"),
         "a read-only property must emit a getter and no setter:\n{generated}"
     );
-    // Mutable property: getter and setter.
     assert!(
         generated.contains("fn count") && generated.contains("fn set_count"),
         "a mutable property must emit a getter and a setter:\n{generated}"
     );
-    // `set[Enum]` lowers to a typed `HashSet<Enum>` (general, not lenient-gated) — never `PySet`.
     assert!(
         generated.contains("HashSet < Color >") && !generated.contains("PySet"),
         "set[Color] must lower to HashSet<Color>, not Bound<PySet>:\n{generated}"
     );
-    // A reference to a type omitted from the IR degrades to `Bound<PyAny>` and never leaves a
-    // dangling reference to the missing name.
     assert!(
         !generated.contains("NotInThisIr"),
         "an omitted-type reference must degrade to PyAny, not dangle:\n{generated}"
     );
-    // A collection property lowers to the `PyCollection<T>` wrapper.
     assert!(
         generated.contains("PyCollection"),
         "Collection[...] must lower to the PyCollection wrapper:\n{generated}"
@@ -599,8 +592,8 @@ fn external_ir_contract_shapes_lower_as_documented() {
         "generation must be byte-stable across runs for the same IR"
     );
 
-    // The whole module compiles under the default model and under the trait-only flags — proving
-    // every lowering above is valid Rust with no dangling reference.
+    // The whole module compiles under the default and combined option sets, proving every
+    // lowering above is valid Rust with no dangling reference.
     assert_source_compiles(&generated, "contract_default");
     let lenient_flat = build(
         Config::builder()
@@ -610,12 +603,9 @@ fn external_ir_contract_shapes_lower_as_documented() {
     );
     assert_source_compiles(&lenient_flat, "contract_lenient_flat");
 
-    // The full trait-only flag set additionally treats mirror enums as string-backed (RNA enum
-    // properties are the member string, with no backing Python enum class to import). The
-    // string-backed `into_py_any`/`extract` bodies must compile in every real call site,
-    // including the `HashSet<Color>` round-trip of the `set[m.Color]` property -- a
-    // receiver-type mismatch there (e.g. extracting off the borrowed object) only a
-    // `cargo check` catches.
+    // String-backed mirror enums represent enum properties as member strings, without a
+    // Python enum class to import. Compile the `into_py_any`/`extract` bodies at real call
+    // sites, including the `HashSet<Color>` round-trip of `set[m.Color]`.
     let string_backed = build(
         Config::builder()
             .lenient_external_ir(true)
@@ -630,12 +620,9 @@ fn external_ir_contract_shapes_lower_as_documented() {
     assert_source_compiles(&string_backed, "contract_string_backed");
 }
 
-/// A flag-enum set-valued property (`set[Flags]`) must lower, under `--lenient-ir`, to a
-/// typed `HashSet<Flags>`, not a raw `Bound<PySet>`.
-/// This shape once broke because the resolver was enum-kind-blind and the
-/// original `cargo check` was run without `--all-targets`, so no test compiled the typed
-/// set. This oracle both string-checks the lowering and compiles a `HashSet<MirrorEnum>`
-/// consumer, so a regression to `PySet` fails to build here.
+/// A flag-enum set property (`set[Flags]`) lowers under `--lenient-ir` to a typed
+/// `HashSet<Flags>`, not a raw `Bound<PySet>`. Check the emitted type and compile a consumer
+/// that reads and writes the property through `HashSet<Flags>`.
 #[test]
 fn lenient_ir_flag_enum_set_property_lowers_to_typed_hashset() {
     const FLAGSET_CONSUMER: &str = "
@@ -719,10 +706,8 @@ pub mod __flagset_probe {
         "a flag-enum set property must lower to HashSet<Flags> (not Bound<PySet>) under --lenient-ir:\n{generated}"
     );
 
-    // A consumer that reads and writes the property through `HashSet<Flags>` must compile —
-    // the exact shape a fixed-size flag array exercises. If the property degraded to
-    // `Bound<PySet>`, this fails E0308.
-
+    // A consumer using the typed getter and setter must compile; `Bound<PySet>` would fail
+    // with a type mismatch.
     assert_source_compiles(
         &format!("{generated}\n{FLAGSET_CONSUMER}"),
         "lenient_flagset",
@@ -1136,7 +1121,7 @@ pub mod __cross_module_probe {
 }
 ";
 
-/// The suppressed-forwarder counterpart: with no inherent forwarders, the inherited
+/// Suppressed-forwarder counterpart: with no inherent forwarders, the inherited
 /// name is reached only through an explicitly named ancestor trait (UFCS), so no `E0034`
 /// can arise and the trait-only object model must still compile.
 const CROSS_MODULE_NO_FORWARDER_CONSUMER: &str = "
@@ -1683,10 +1668,8 @@ fn external_ir_multi_collision_winner_reuses_owner_aliases_and_orders_suppressed
     );
 }
 
-/// With `--no-inherent-forwarders`, the ambiguity is now DETECTED and warned even
-/// though no forwarder can be emitted in that mode, and the detection pass emits no tokens so
-/// the output stays byte-identical. The trait-only model still compiles under
-/// UFCS.
+/// With inherent forwarders disabled, detect and report ambiguous inherited names without
+/// emitting tokens. The trait-only model still compiles under UFCS.
 #[test]
 fn external_ir_cross_module_diamond_without_forwarders_warns_but_emits_nothing() {
     let bindings = Codegen::new(
@@ -1701,7 +1684,7 @@ fn external_ir_cross_module_diamond_without_forwarders_warns_but_emits_nothing()
     .generate_with_report()
     .expect("cross-module diamond must generate");
 
-    // The ambiguity is surfaced (detection-only diagnostic).
+    // The ambiguity is surfaced by the detection-only diagnostic.
     assert!(
         bindings
             .report
@@ -1712,9 +1695,8 @@ fn external_ir_cross_module_diamond_without_forwarders_warns_but_emits_nothing()
         bindings.report.diagnostics,
     );
 
-    // Byte-neutral: the detection pass emits no inherent forwarder. No `pub fn` for the
-    // inherited name appears anywhere (in this mode there are no inherent `impl` blocks at
-    // all), proving the detection branch leaves the token stream untouched.
+    // The detection pass emits no inherent forwarder, so no `pub fn` for the inherited name
+    // appears in the generated source.
     let generated = bindings.tokens.to_string();
     assert!(
         !generated.contains("pub fn dup"),
@@ -1727,13 +1709,10 @@ fn external_ir_cross_module_diamond_without_forwarders_warns_but_emits_nothing()
     );
 }
 
-/// A cross-module diamond whose C3-nearest declarer carries the
-/// colliding name as a STATIC method. There is no trait method to forward to, so no inherent
-/// forwarder is emitted and the existing `class_forwarder_winner_not_callable` warning fires
-/// -- which it could NOT do cross-module before the global registry, because SA and SB were
-/// invisible to SJ's module-local lookup. The generated crate itself stays valid Rust (the
-/// residual E0034 only bites a consumer that imports both instance-method traits and calls
-/// `.dup`).
+/// A cross-module diamond whose C3-nearest declarer has the colliding name as a static
+/// method. No trait method can be forwarded, so generation emits no inherent forwarder and
+/// reports `class_forwarder_winner_not_callable`. The generated crate compiles; ambiguity
+/// only affects a consumer importing both instance-method traits and calling `.dup`.
 fn static_winner_diamond_package() -> ModuleIr {
     let sa = class_with(
         "z.a.SA",

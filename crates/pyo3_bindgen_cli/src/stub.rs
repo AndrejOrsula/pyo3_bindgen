@@ -19,47 +19,47 @@ use tracing::field::Empty;
 #[command(
     name = "pyo3_bindgen stub",
     version,
-    about = "Produce external IR from Python interface stubs without importing Python",
-    after_help = "The producer reads bounded .pyi source under the explicit roots and never executes Python. Replay the saved envelope with pyo3_bindgen --ir FILE."
+    about = "Generate external IR from Python stubs without running Python",
+    after_help = "Reads size-limited `.pyi` files. Replay with `pyo3_bindgen --ir FILE`."
 )]
 struct StubArgs {
-    /// Explicit source roots; repeat to add roots (a module found under two roots is an error)
+    /// Search this directory. Repeat for each root. Duplicate module matches fail.
     #[arg(long = "source-root", required = true, action = clap::ArgAction::Append, value_parser = crate::args::FilePath)]
     source_roots: Vec<PathBuf>,
-    /// Requested dotted Python module names; repeat as needed.
+    /// Dotted Python modules. Repeat with distinct names.
     #[arg(long = "module-name", required = true, action = clap::ArgAction::Append, value_parser = module_name)]
     module_names: Vec<String>,
-    /// Target Python major.minor version, for example 3.14.
+    /// Target Python MAJOR.MINOR (for example, 3.14).
     #[arg(long, required = true, value_parser = python_version)]
     python_version: (u8, u8),
-    /// Target sys.platform profile, for example linux.
+    /// Target `sys.platform` (for example, linux).
     #[arg(long, required = true, value_parser = platform_name)]
     platform: String,
-    /// Retain the representable subset when unsupported declarations are diagnosed.
+    /// Keep supported declarations. Report omissions.
     #[arg(long)]
     allow_partial: bool,
-    /// Maximum number of distinct stub files, including imported stubs.
+    /// Maximum stub files, including imports.
     #[arg(long, default_value_t = 1_024)]
     max_files: usize,
-    /// Maximum bytes accepted from one stub file.
+    /// Maximum bytes per stub file.
     #[arg(long, default_value_t = 8 * 1024 * 1024)]
     max_file_bytes: usize,
-    /// Maximum combined bytes accepted from stub files.
+    /// Maximum total stub-file bytes.
     #[arg(long, default_value_t = 32 * 1024 * 1024)]
     max_total_bytes: usize,
-    /// Maximum syntax nodes accepted in one stub file.
+    /// Maximum syntax nodes per file.
     #[arg(long, default_value_t = 100_000)]
     max_syntax_nodes: usize,
-    /// Maximum syntax nesting depth accepted in one stub file.
+    /// Maximum syntax nesting per file.
     #[arg(long, default_value_t = 64)]
     max_nesting: usize,
-    /// Write the IR envelope to this file [default: STDOUT]
+    /// Write the IR envelope here [default: STDOUT]
     #[arg(short, long, value_parser = crate::args::FilePath)]
     output: Option<PathBuf>,
-    /// Require existing output to contain exactly this envelope.
+    /// Fail if the existing file differs.
     #[arg(long, requires = "output", conflicts_with = "write_if_changed")]
     check: bool,
-    /// Synchronize byte-identical output instead of replacing it.
+    /// Sync output. Keep identical files unchanged.
     #[arg(long, requires = "output", conflicts_with = "check")]
     write_if_changed: bool,
 }

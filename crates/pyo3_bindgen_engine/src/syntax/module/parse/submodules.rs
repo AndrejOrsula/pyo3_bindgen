@@ -417,8 +417,8 @@ impl<'py> SubmoduleParseContext<'_, 'py> {
             }
 
             // Try to import both as a package and as an attribute of the current module.
-            // Keep both failures so best-effort omission remains path-qualified and
-            // actionable instead of ending in the previous `.ok()`-based silence.
+            // Keep both failures so omitted submodules retain their paths and causes instead
+            // of disappearing through `.ok()`.
             let submodule = self.acquire_submodule(
                 &submodule_name,
                 &full_submodule_name,

@@ -45,8 +45,7 @@ pub struct GenerationReportDocument {
     /// Typed report fields flattened into the document's root object.
     #[serde(flatten)]
     pub report: GenerationReport,
-    /// Consumer-owned root fields, flattened alongside the report; serialization rejects
-    /// collisions with any report key, including an omitted optional `operation_id`.
+    /// Consumer-owned root fields, flattened alongside the report.
     #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
 }
@@ -174,19 +173,19 @@ pub struct EnumAliasReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GeneratedCounts {
-    /// Imports emitted in the module.
+    /// Emitted imports.
     pub imports: usize,
-    /// Submodule declarations emitted in the module.
+    /// Emitted submodule declarations.
     pub submodules: usize,
-    /// Enum mirrors emitted in the module.
+    /// Emitted enum mirrors.
     pub enums: usize,
-    /// Classes emitted in the module.
+    /// Emitted classes.
     pub classes: usize,
-    /// Type variables emitted in the module.
+    /// Emitted type variables.
     pub type_vars: usize,
-    /// Functions emitted in the module.
+    /// Emitted functions.
     pub functions: usize,
-    /// Properties emitted in the module.
+    /// Emitted properties.
     pub properties: usize,
 }
 
@@ -547,10 +546,9 @@ impl OutputMetadata {
     /// Describe an output from a [`std::fmt::Display`] value without ever materializing
     /// its rendering.
     ///
-    /// Exactly equivalent to `Self::from_bytes(kind, path, value.to_string().as_bytes())`
-    /// -- same hash, same byte count -- but it streams the rendering through the hasher
-    /// instead of buffering it. On multi-megabyte token streams that removes the single
-    /// largest transient allocation in the generation pipeline.
+    /// Equivalent to `Self::from_bytes(kind, path, value.to_string().as_bytes())` in hash and
+    /// byte count. It streams the rendering through the hasher instead of buffering it. For
+    /// multi-megabyte token streams, this removes the largest transient allocation in generation.
     #[must_use]
     pub(crate) fn from_display(
         kind: impl Into<String>,
@@ -574,12 +572,7 @@ impl OutputMetadata {
 }
 
 impl GenerationReport {
-    /// A report describing no generation at all, used to carry a standalone failure.
-    ///
-    /// Its `python` field is always `None`: nothing was introspected, so there is no
-    /// interpreter to describe. This also keeps the constructor callable before (or
-    /// entirely without) interpreter initialization, which the external-IR failure
-    /// paths rely on.
+    /// Create an incomplete report with no module records or Python metadata.
     #[must_use]
     pub fn empty() -> Self {
         let mut report = Self::new_with_python(Vec::new(), Vec::new(), Vec::new(), None);
@@ -732,19 +725,10 @@ pub fn stable_hash(input: impl AsRef<[u8]>) -> String {
 /// Stream a [`std::fmt::Display`] rendering into the stable hash without materializing it,
 /// returning `(hash, rendered byte length)`.
 ///
-/// Bit-for-bit equivalent to the pair
-/// `(stable_hash(value.to_string().as_bytes()), value.to_string().len())`: [`ToString`] is
-/// itself defined as `write!(buf, "{value}")`, so the sink below observes the exact same
-/// `&str` fragments, in the same order, that would have been concatenated into the
-/// intermediate `String`. Fragment *boundaries* are irrelevant because FNV-1a is a
-/// byte-at-a-time state machine, so `hasher.write` is associative over any splitting of
-/// the same byte sequence.
-///
-/// `format_args!("{value}")` carries no width, precision or fill, exactly as `to_string()`
-/// does not, so even a `Display` impl that consulted [`std::fmt::Formatter`] options would
-/// see the same (empty) ones on both paths. `proc_macro2`'s `Display for TokenStream`
-/// reads none of them regardless -- it writes tokens straight through. The equivalence is
-/// pinned against a silent upstream rendering change by
+/// The result bit-for-bit matches
+/// `(stable_hash(value.to_string().as_bytes()), value.to_string().len())`.
+/// Both paths format with empty width, precision and fill; `proc_macro2`'s `TokenStream`
+/// display ignores these options. The equivalence is pinned by
 /// `token_stream_output_hash_matches_materialized_rendering` in `tests/bindgen.rs`.
 fn stable_hash_display(value: &impl Display) -> (String, usize) {
     /// A `fmt::Write` sink that hashes and counts, but never stores.

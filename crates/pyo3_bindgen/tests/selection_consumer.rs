@@ -19,17 +19,25 @@ fn documented_selection_and_python_free_ir_compile_and_run_through_the_facade() 
         return;
     };
     let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
-    let section = usage
-        .split("### Selecting Python symbols\n")
-        .nth(1)
-        .unwrap()
-        .split("\n### ")
-        .next()
-        .unwrap();
-    let rust = blocks(section, "rs");
-    let python = blocks(section, "py");
+    let section = |heading: &str| {
+        let (_, body) = usage
+            .split_once(&format!("### {heading}\n"))
+            .unwrap_or_else(|| panic!("usage guide is missing {heading}"));
+        body.split("\n### ").next().unwrap()
+    };
+    let selection = section("Selecting Python symbols");
+    let rust = blocks(selection, "rs");
+    let python = blocks(selection, "py");
     assert_eq!(rust.len(), 2);
     assert_eq!(python.len(), 1);
+    let build = blocks(section("Option 1: Build script"), "rs")[0];
+    let (setup, chain) = build
+        .split_once("    Codegen::new(config)")
+        .expect("Option 1 must contain the generation chain");
+    let (_, finish) = chain
+        .split_once(".build_if_changed(output)?;")
+        .expect("Option 1 must write the bindings");
+    let selection_build = format!("{setup}{}{finish}", rust[0].trim_end());
     for edition in ["2021", "2024"] {
         for live in [false, true] {
             let mut consumer = bounded_consumer::ConsumerWorkspace::new("selection-api");
@@ -54,7 +62,7 @@ serde_json = "1"
             .unwrap();
             if live {
                 fs::write(consumer.path().join("tutorial.py"), python[0]).unwrap();
-                fs::write(consumer.path().join("build.rs"), rust[0]).unwrap();
+                fs::write(consumer.path().join("build.rs"), &selection_build).unwrap();
                 fs::write(consumer.path().join("src/main.rs"), rust[1]).unwrap();
             } else {
                 fs::write(consumer.path().join("build.rs"), r###"

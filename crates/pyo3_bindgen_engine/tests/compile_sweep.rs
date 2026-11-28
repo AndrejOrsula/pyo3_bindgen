@@ -1,24 +1,13 @@
-//! Matrix compile-oracle: every target in the table below must GENERATE and COMPILE.
-//!
-//! The rest of the suite compiles exactly one real library (`gymnasium.envs.registration`,
-//! see `tests/gymnasium_dogfood.rs`) plus synthetic IR (`tests/ir_hierarchy_compile.rs`).
-//! This sweep encodes the much broader generate-and-compile matrix that was previously only
-//! ever run by hand: ~90 standard-library modules flat, a traversed slice, the two emission
-//! toggles that have no CLI flag (`Config::generate_docs`,
-//! `Config::generate_inherent_forwarders`) and the heavy third-party targets.
-//!
-//! The matrix tests below are `#[ignore]`d so that `cargo test --workspace --all-targets` keeps
-//! its current cost; the bounded consumer ownership regressions run normally. Run the sweep
-//! explicitly:
+//! Ignored generate-and-compile matrix for standard-library and heavy third-party targets,
+//! including traversal and emission-option variants. Run it with:
 //!
 //! ```text
-//! scripts/compile-sweep.sh                 # or, equivalently:
-//! cargo test -p pyo3_bindgen_engine --test compile_sweep -- --ignored --test-threads=1
+//! scripts/compile-sweep.sh
 //! ```
 //!
-//! `--test-threads=1` is mandatory: every batch spawns a `cargo check` against the same
-//! shared target directory, so concurrent batches would serialize on the cargo lock while
-//! stacking peak rustc memory.
+//! Batches share a target directory, so run one test thread. Heavy targets compile one crate
+//! at a time to bound peak memory. Missing heavy packages skip unless
+//! `PYO3_BINDGEN_REQUIRE_HEAVY` is set.
 #![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{Codegen, Config};
@@ -161,7 +150,7 @@ const STDLIB_TRAVERSED: &[&str] = &["json", "collections", "urllib", "email"];
 const HEAVY_TRAVERSED: &[&str] = &["numpy", "pandas", "scipy", "yaml", "requests", "gymnasium"];
 
 /// When set, a heavy target that is not importable is a hard failure instead of a skip.
-/// Mirrors `PYO3_BINDGEN_REQUIRE_GYMNASIUM` in `tests/gymnasium_dogfood.rs`.
+/// Mirrors `PYO3_BINDGEN_REQUIRE_GYMNASIUM` in `tests/gymnasium_bindings.rs`.
 const REQUIRE_HEAVY_ENV: &str = "PYO3_BINDGEN_REQUIRE_HEAVY";
 
 /// Generate `target` in-process and pretty-print it.

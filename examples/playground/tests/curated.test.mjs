@@ -233,7 +233,7 @@ describe('curated examples page', () => {
       'og:site_name': 'pyo3_bindgen',
       'og:url': 'https://andrejorsula.github.io/pyo3_bindgen/playground/curated/',
       'og:title': 'Curated examples · pyo3_bindgen',
-      'og:description': 'Precomputed pyo3_bindgen examples with generated Rust and pinned starter crates.',
+      'og:description': 'Generated Rust examples with pinned starter crates.',
       'og:image': 'https://andrejorsula.github.io/img/social-cards/pyo3_bindgen.webp',
       'og:image:type': 'image/webp',
       'og:image:width': '1200',
@@ -297,8 +297,12 @@ describe('curated examples page', () => {
     const { context, page, problems } = await openPage({ theme: 'light' });
     const manifest = JSON.parse(readFileSync(join(site, 'curated', 'examples.json'), 'utf8'));
     await page.waitForSelector('#examples:not([hidden])');
-    assert.equal(await page.getByText('Precomputed output · no visitor code runs here').count(), 1);
-    assert.equal(await page.locator('.eyebrow').textContent(), 'Precomputed reference');
+    const pageHeading = page.getByRole('heading', { level: 1, name: 'Generated examples', exact: true });
+    assert.equal(await pageHeading.count(), 1, 'one accessible page heading');
+    assert.ok(await pageHeading.isVisible());
+    const precomputedNotice = page.locator('.precomputed');
+    assert.equal(await precomputedNotice.innerText(), '● Precomputed examples. Your code does not run here.');
+    assert.ok(await precomputedNotice.isVisible());
     assert.equal(await page.getByRole('link', { name: 'Open interactive editor' }).count(), 1);
     assert.equal(await page.locator('#example-tabs [role="tab"]').count(), 3);
     assert.equal(await page.getAttribute('#tab-greeting', 'aria-selected'), 'true');
@@ -308,7 +312,8 @@ describe('curated examples page', () => {
     assert.equal(await page.getAttribute('#example-content', 'role'), 'tabpanel');
     assert.equal(await page.getAttribute('#example-content', 'aria-labelledby'), 'tab-greeting');
     assert.equal(await page.locator('.curated-live-link').getAttribute('href'), '../#example=greeting');
-    assert.equal(await page.locator('.curated-live-link').textContent(), 'Try Greeting live');
+    assert.equal(await page.locator('.curated-live-link').textContent(), 'Open Greeting in the editor');
+    assert.equal(await page.locator('.download').textContent(), 'Download crate');
     await shot(page, 'desktop-light');
 
     for (const [index, id] of EXAMPLES.entries()) {
@@ -317,7 +322,7 @@ describe('curated examples page', () => {
       assert.equal(await page.locator('#example-content').getAttribute('aria-labelledby'), `tab-${id}`);
       assert.equal(new URL(page.url()).hash, `#example=${id}`);
       assert.equal(await page.locator('.curated-live-link').getAttribute('href'), `../#example=${id}`);
-      assert.equal(await page.locator('.curated-live-link').textContent(), `Try ${item.title} live`);
+      assert.equal(await page.locator('.curated-live-link').textContent(), `Open ${item.title} in the editor`);
       assert.equal(await page.locator('#example-content h2').textContent(), item.title);
       assert.equal(await page.locator('.code code').nth(0).textContent(), item.python);
       assert.equal(await page.locator('.generated-rust code').textContent(), item.rust);

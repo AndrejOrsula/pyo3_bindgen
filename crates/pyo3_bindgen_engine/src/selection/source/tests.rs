@@ -392,7 +392,7 @@ fn source_inventory_has_canonical_roots_and_callable_kinds() {
 }
 
 #[test]
-fn enum_class_fallback_uses_the_class_generation_gate() {
+fn enum_class_fallback_is_rejected_when_class_generation_is_disabled() {
     let cfg = Config {
         enum_ir_class_fallback: true,
         ..Config::default()

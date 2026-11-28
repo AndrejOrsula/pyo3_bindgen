@@ -75,8 +75,7 @@ impl SemanticManifest {
         self.canonical_bytes_with_limit(MAX_MANIFEST_BYTES, budget)
     }
 
-    /// Internal cap seam used to exercise the inclusive envelope boundary without creating a
-    /// multi-megabyte test fixture.
+    /// Tests use a smaller limit to check the exact byte boundary.
     pub(super) fn canonical_bytes_with_limit(
         &self,
         limit: usize,

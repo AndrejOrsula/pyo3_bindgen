@@ -17,9 +17,8 @@
 
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">External IR</p>
-        <h1 id="page-title">Generate Rust from a schema</h1>
-        <p class="lede">Edit a strict IR JSON document and generate Rust bindings with the local service.</p>
-        <p class="boundary">This tool accepts schema data only. It does not run submitted Python or Rust code.</p>
+        <h1 id="page-title">Generate Rust bindings</h1>
+        <p class="lede">Python and the generated Rust code never run.</p>
       </section>
 
       <div class="workspace">
@@ -37,42 +36,41 @@
           <div class="actions">
             <button id="generate" class="button primary" type="button">Generate</button>
             <button id="cancel" class="button secondary" type="button" hidden>Cancel</button>
-            <span class="keyboard-hint">Ctrl / ⌘ + Enter to generate</span>
+            <span class="keyboard-hint">Ctrl / ⌘ + Enter</span>
           </div>
         </section>
 
         <section class="panel output-panel" aria-labelledby="output-title">
           <div class="panel-heading output-heading">
             <div>
-              <h2 id="output-title">Generated artifacts</h2>
-              <p class="hint">Rust is the generated binding. Analysis describes type mappings; the report lists generation details and diagnostics.</p>
+              <h2 id="output-title">Output</h2>
             </div>
             <span id="status" class="status" data-state="idle" role="status" aria-live="polite">Ready</span>
           </div>
           <p id="message" class="message" hidden></p>
           <div id="empty" class="empty">
             <span class="empty-mark" aria-hidden="true">{ }</span>
-            <p>Generated output will appear here.</p>
+            <p>Generate to see the results.</p>
           </div>
           <div id="artifacts" class="artifacts" hidden>
             <section class="artifact" aria-labelledby="rust-title">
               <div class="artifact-heading">
                 <h3 id="rust-title">Rust</h3>
-                <button class="download" type="button" data-download="rust">Download .rs</button>
+                <button class="download" type="button" data-download="rust">Download Rust</button>
               </div>
               <pre id="rust-output" tabindex="0" aria-label="Generated Rust source"></pre>
             </section>
             <section class="artifact" aria-labelledby="analysis-title">
               <div class="artifact-heading">
                 <h3 id="analysis-title">Analysis</h3>
-                <button class="download" type="button" data-download="analysis">Download .json</button>
+                <button class="download" type="button" data-download="analysis">Download analysis</button>
               </div>
               <pre id="analysis-output" tabindex="0" aria-label="Generation analysis JSON"></pre>
             </section>
             <section class="artifact" aria-labelledby="report-title">
               <div class="artifact-heading">
                 <h3 id="report-title">Report</h3>
-                <button class="download" type="button" data-download="report">Download .json</button>
+                <button class="download" type="button" data-download="report">Download report</button>
               </div>
               <pre id="report-output" tabindex="0" aria-label="Generation report JSON"></pre>
             </section>
@@ -80,9 +78,6 @@
         </section>
       </div>
 
-      <footer>
-        <p>Generated text is displayed as text. Downloads use fixed artifact names.</p>
-      </footer>
     </main>
   </body>
 </html>

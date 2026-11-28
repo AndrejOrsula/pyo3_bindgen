@@ -289,14 +289,12 @@ impl PreparedClass {
 
         output.extend(builder_definitions.clone());
 
-        // Add the implementation block for the struct
         output.extend(quote::quote! {
             impl #struct_ident {
                 #struct_impl
             }
         });
 
-        // Add the trait and implementation block for bounded struct
         let struct_ident_str = struct_ident.to_string();
         match model {
             PreparedModel::Deduplicated(deduplicated) => {

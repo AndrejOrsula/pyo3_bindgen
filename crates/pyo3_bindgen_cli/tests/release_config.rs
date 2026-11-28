@@ -168,7 +168,7 @@ fn permission_names(permissions: &Yaml) -> Option<Vec<(&str, &str)>> {
 fn assert_workflow_runs_on_default_branch(name: &str, workflow: &str) {
     assert!(
         workflow.contains("push:") && workflow.contains("branches:"),
-        "{name} workflow should define an explicit push branch gate"
+        "{name} workflow must specify which branches trigger a push build"
     );
     assert!(
         workflow.lines().any(|line| line.trim() == "- dev"),
@@ -461,12 +461,9 @@ fn release_version_examples_track_workspace_package_version() {
         readme.contains(&version_note),
         "README API compatibility note should track workspace package and PyO3 versions"
     );
-    let usage_url = format!(
-        "https://github.com/AndrejOrsula/pyo3_bindgen/blob/v{workspace_version}/docs/USAGE.md"
-    );
     assert!(
-        readme.contains(&usage_url),
-        "README tagged usage guide link should track workspace package version"
+        readme.contains("](/docs/USAGE.md)"),
+        "README should link to the usage guide in the current checkout"
     );
     for (name, tutorial) in usage_build_tutorials(&usage) {
         assert!(
@@ -518,7 +515,7 @@ fn feature_consumer_fixtures_track_workspace_pyo3() {
 
     for source in [
         "crates/pyo3_bindgen_engine/tests/bindgen.rs",
-        "crates/pyo3_bindgen_engine/tests/gymnasium_dogfood.rs",
+        "crates/pyo3_bindgen_engine/tests/gymnasium_bindings.rs",
         "crates/pyo3_bindgen_engine/tests/ir_hierarchy_compile.rs",
         "crates/pyo3_bindgen_engine/tests/module_methods.rs",
         "crates/pyo3_bindgen_engine/tests/property_safety.rs",
@@ -708,7 +705,7 @@ fn dependabot_covers_every_cargo_lockfile_and_holds_msrv_majors() {
         .and_then(|(_, version)| version.split_once('"'))
         .map(|(version, _)| version)
         .expect("workspace rust-version should be declared");
-    // Review these version holds when the workspace MSRV changes.
+    // When MSRV moves, recheck each toolchain-sensitive hold in `.github/dependabot.yml`.
     assert_eq!(
         msrv, "1.85",
         "the Dependabot holds were chosen for Rust 1.85; recheck them for the new MSRV"
@@ -2548,7 +2545,6 @@ fn local_doc_checks_deny_rustdoc_warnings_like_ci() {
     };
     let command =
         "cargo doc --workspace --all-features --locked --no-deps --document-private-items";
-
     let config = fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
     let config = parse_yaml("pre-commit configuration", &config);
@@ -2724,7 +2720,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
 
     let coverage_job = workflow_job(&rust_yaml, "coverage");
     let coverage_steps = workflow_job_steps(coverage_job);
-    let dogfood_install = coverage_steps.iter().position(|step| {
+    let gymnasium_install = coverage_steps.iter().position(|step| {
         step["run"]
             .as_str()
             .is_some_and(|run| run.contains("gymnasium==1.3.0"))
@@ -2775,7 +2771,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         }) && workflow_job_steps(coverage_job).iter().any(|step| {
             step["uses"].as_str() == Some("./.github/actions/setup-embedded-python")
                 && step["with"]["python-version"].as_str() == Some("${{ env.PYTHON_VERSION }}")
-        }) && dogfood_install
+        }) && gymnasium_install
             .zip(coverage_generation)
             .is_some_and(|(install, generate)| install < generate),
         "coverage job must install stable Rust and the pinned Python, require Gymnasium 1.3.0, and generate workspace coverage"
@@ -3083,8 +3079,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "cargo-deny matrix must retain manifest {manifest}"
         );
     }
-    // The curated starter manifest exists only inside each shipped archive, so the
-    // gate must write it from the generator rather than from a drifting copy.
+    // The generator supplies the starter manifest inside each archive.
     assert!(
         cargo_deny_job["strategy"]["matrix"]["include"]
             .as_vec()
@@ -3101,9 +3096,8 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && step["if"].as_str() == Some("${{ matrix.curated_starter }}")
             && step["with"]["python-version"].as_str() == Some("3.10")
     });
-    let curated_materialize = cargo_deny_steps.iter().position(|step| {
-        step["name"].as_str() == Some("Materialize curated starter manifest")
-            && step["if"].as_str() == Some("${{ matrix.curated_starter }}")
+    let curated_manifest = cargo_deny_steps.iter().position(|step| {
+        step["if"].as_str() == Some("${{ matrix.curated_starter }}")
             && step["env"]["MANIFEST"].as_str() == Some("${{ matrix.manifest }}")
             && step["run"].as_str().is_some_and(|run| {
                 run.contains(r#"runpy.run_path(sys.argv[1])["cargo_toml"]()"#)
@@ -3112,11 +3106,11 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             })
     });
     assert!(
-        curated_materialize.is_some(),
+        curated_manifest.is_some(),
         "the curated starter manifest must come from build-curated.py's cargo_toml()"
     );
     assert!(
-        curated_python.is_some_and(|python| curated_materialize.is_some_and(|step| python < step)),
+        curated_python.is_some_and(|python| curated_manifest.is_some_and(|step| python < step)),
         "the curated starter materialization must run on the pinned setup-python, not a runner's system Python"
     );
     assert_pre_commit_revisions_are_sha_pinned(&pre_commit_config);
@@ -3303,8 +3297,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "cargo check -p pyo3_bindgen_engine --all-targets --all-features --locked --verbose --target ${{ matrix.target }}",
         "cargo check -p pyo3_bindgen --all-targets --features numpy,num-complex --locked --verbose --target ${{ matrix.target }}",
         "cargo check -p pyo3_bindgen_cli --all-targets --all-features --locked --verbose --target ${{ matrix.target }}",
-        // Target-dependent lints such as `result_large_err` fire only where a type's layout
-        // differs, so the Linux Clippy lane cannot stand in for this one.
+        // Target layout affects lints such as `result_large_err`.
         "cargo clippy -p pyo3_bindgen_engine -p pyo3_bindgen_cli --all-targets --all-features --locked --no-deps --target ${{ matrix.target }} -- --deny warnings",
     ] {
         assert!(
@@ -3523,9 +3516,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         ("workspace publisher", workspace_publisher.as_str()),
     ] {
         assert!(
-            script.contains(
-                "--check accepts exact-version overrides for local structural validation"
-            ),
+            script.contains("Only --check accepts other exact versions."),
             "{name} should document that only check mode permits exact-version overrides"
         );
     }
@@ -3777,7 +3768,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             && publish_workflow.contains("peeled_tag=\"$(git rev-parse --verify \"refs/tags/${CANDIDATE_TAG}^{commit}\")\"")
             && publish_workflow.contains("Validate immutable release identity")
             && !publish_workflow.contains("expected_repository_visibility='private'"),
-        "publish handoff should require the public candidate tag and reject private identities"
+        "publish workflow should require the public candidate tag and reject private identities"
     );
     let identity_position = publish_workflow
         .find("Validate immutable release identity")
@@ -3790,7 +3781,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         .expect("publish workflow should invoke the workspace publisher");
     assert!(
         identity_position < auth_position && auth_position < publish_position,
-        "workflow identity gate must precede OIDC authentication and publication"
+        "verify workflow identity before OIDC authentication or publication"
     );
     let publish_yaml = parse_yaml("publish workflow", &publish_workflow);
     let verify_job = workflow_job(&publish_yaml, "verify");
@@ -3938,44 +3929,46 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
     let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
+    let build_script =
+        bounded_section(&usage, "Option 1: Build script", "Option 2:", "usage guide");
+    let macros = bounded_section(
+        &usage,
+        "Option 2: Procedural macros",
+        "Option 3:",
+        "usage guide",
+    );
 
-    for (name, document, build_dependency) in [
-        (
-            "usage guide",
-            usage.as_str(),
-            pinned_pyo3_dependency.as_str(),
-        ),
-        (
-            "public docs",
-            public_docs.as_str(),
-            pyo3_dependency.as_str(),
-        ),
-    ] {
-        let build_script = bounded_section(document, "Option 1: Build script", "Option 2:", name);
-        let macros = bounded_section(document, "Option 2: Procedural macros", "Option 3:", name);
+    assert!(
+        build_script.contains(&pinned_pyo3_dependency),
+        "usage guide build-script instructions should require direct PyO3 dependency"
+    );
+    assert!(
+        !build_script.contains("pyo3_bindgen::pyo3"),
+        "usage guide must not claim facade re-export can satisfy generated `::pyo3` paths"
+    );
+    assert!(
+        macros.contains(&pyo3_dependency),
+        "usage guide macro instructions should require direct PyO3 dependency"
+    );
+    assert!(
+        macros.contains(&facade_dependency),
+        "usage guide macro instructions should enable macros on the facade crate"
+    );
+    assert!(
+        !macros.contains("pyo3_bindgen_macros =") && !macros.contains("add `pyo3_bindgen_macros`"),
+        "usage guide must not instruct consumers to depend on the internal macro crate"
+    );
 
-        assert!(
-            build_script.contains(build_dependency),
-            "{name} build-script instructions should require direct PyO3 dependency"
-        );
-        assert!(
-            !build_script.contains("pyo3_bindgen::pyo3"),
-            "{name} must not claim facade re-export can satisfy generated `::pyo3` paths"
-        );
-        assert!(
-            macros.contains(&pyo3_dependency),
-            "{name} macro instructions should require direct PyO3 dependency"
-        );
-        assert!(
-            macros.contains(&facade_dependency),
-            "{name} macro instructions should enable macros on the facade crate"
-        );
-        assert!(
-            !macros.contains("pyo3_bindgen_macros =")
-                && !macros.contains("add `pyo3_bindgen_macros`"),
-            "{name} must not instruct consumers to depend on the internal macro crate"
-        );
-    }
+    let public_build_script =
+        bounded_section(&public_docs, "## Build script", "## CLI", "public docs");
+    assert!(
+        public_build_script.contains(&pyo3_dependency),
+        "public crate build-script example should require direct PyO3 dependency"
+    );
+    assert!(
+        !public_build_script.contains("pyo3_bindgen::pyo3"),
+        "public crate docs must not claim facade re-export can satisfy generated `::pyo3` paths"
+    );
 }
 
 #[test]
@@ -3993,7 +3986,8 @@ fn release_notes_cover_api_breakage_and_fallbacks() {
         "enum mirror behavior",
         "report format",
         "known fallbacks",
-        "gymnasium dogfood",
+        "gymnasium",
+        "cartpole-v1",
         "generic",
         "pyo3",
         "cpython",

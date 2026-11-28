@@ -190,7 +190,7 @@ fn imported_fingerprint_fixture() -> Module {
 }
 
 #[test]
-fn imported_module_fingerprint_has_golden_value() {
+fn imported_module_fingerprint_matches_expected_hash() {
     let module = imported_fingerprint_fixture();
 
     assert_eq!(

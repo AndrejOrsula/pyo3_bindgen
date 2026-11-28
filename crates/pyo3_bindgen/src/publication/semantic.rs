@@ -1,4 +1,4 @@
-//! Coordinated Rust/semantic/optional-analysis delivery over the ordinary facade session.
+//! Coordinate Rust output, semantic manifests, and optional analysis JSON in one session.
 
 use super::{
     AnalysisDeliveryState, ArtifactStatus, ArtifactUpdate, ExitClass, GenerationReport,
@@ -59,7 +59,7 @@ impl SemanticRequest {
         )
     }
 
-    /// Freeze every requested target role and acquire one ordered engine lock set.
+    /// Validate the request, secure its destinations, and start a session.
     ///
     /// # Errors
     ///
@@ -99,7 +99,7 @@ impl SemanticRequest {
         }
     }
 
-    /// Reject without writing, retaining provisional target spellings.
+    /// Reject without writing and retain the requested targets.
     pub fn reject(self, primary: SemanticOperationFailure) -> SemanticOutcome {
         SemanticOutcome::failed(
             primary,
@@ -194,7 +194,7 @@ fn frozen_semantic(
         })
 }
 
-/// Separate comparison results for Rust, the semantic manifest and optional analysis.
+/// Separate comparison results for Rust, the semantic manifest and optional analysis JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemanticCheck {
     output: ArtifactStatus,
@@ -213,15 +213,15 @@ impl SemanticCheck {
     pub const fn semantic(&self) -> ArtifactStatus {
         self.semantic
     }
-    /// Status of the optional analysis sidecar, when it was requested.
+    /// Status of the optional analysis JSON file, when it was requested.
     #[must_use]
     pub const fn analysis(&self) -> Option<ArtifactStatus> {
         self.analysis
     }
 }
 
-/// A single coordinated delivery/check attempt, with the engine's full lock set held.
-/// Failed actual attempts are retained automatically; wrong-mode/repeated calls preserve them.
+/// Holds the engine lock set during delivery or checking. Repeated calls and wrong-mode
+/// calls preserve the last failed attempt.
 #[derive(Debug)]
 pub struct SemanticSession {
     base: Session,
@@ -286,7 +286,7 @@ impl SemanticSession {
         self.base.output_published()
     }
 
-    /// Copy the frozen analysis sidecar path.
+    /// Copy the frozen destination path for the analysis JSON file.
     pub fn analysis_path(&self) -> Option<PathBuf> {
         self.base.inner.targets().analysis().map(Path::to_owned)
     }
@@ -351,8 +351,8 @@ impl SemanticSession {
         Ok(())
     }
 
-    /// Deliver Rust with its replacement/unchanged policy, then semantic and optional analysis.
-    /// Any primary failure prevents sidecar publication; reports remain independently recoverable.
+    /// Deliver Rust with its replacement/unchanged policy, then the semantic manifest and optional analysis JSON file.
+    /// Any primary failure prevents writing the manifest and analysis JSON; reports remain independently recoverable.
     ///
     /// # Errors
     ///
@@ -380,7 +380,7 @@ impl SemanticSession {
     /// # Errors
     ///
     /// Returns an operation failure if this session rejects output, writing fails, or a requested
-    /// sidecar delivery fails.
+    /// manifest or analysis JSON delivery fails.
     pub fn write_stdout<W: Write>(
         &mut self,
         output: &SelectionOutput,
@@ -634,13 +634,13 @@ impl SemanticOutcome {
         }
     }
 
-    /// Final delivery evidence for the analysis sidecar.
+    /// Delivery state of the optional analysis JSON file.
     #[must_use]
     pub fn analysis_delivery(&self) -> &AnalysisDeliveryState {
         &self.inner.analysis
     }
 
-    /// Stable command exit classification, including partial sidecar publication.
+    /// Stable command exit classification, including partial manifest or analysis JSON delivery.
     #[must_use]
     pub fn exit_class(&self) -> ExitClass {
         if self.inner.failure.is_some()
@@ -670,7 +670,7 @@ impl SemanticOutcome {
     pub fn output_update(&self) -> Option<ArtifactUpdate> {
         self.inner.legacy.output_update()
     }
-    /// Final delivery evidence for the semantic manifest.
+    /// Delivery state of the semantic manifest.
     #[must_use]
     pub fn semantic_delivery(&self) -> &SemanticDeliveryState {
         &self.inner.semantic

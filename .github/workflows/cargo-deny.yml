@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Materialize locked consumer fixture
+      - name: Create locked consumer files
         if: ${{ matrix.fixture_dir != '' }}
         env:
           FIXTURE_DIR: ${{ matrix.fixture_dir }}
@@ -49,7 +49,7 @@ jobs:
         if: ${{ matrix.curated_starter }}
         with:
           python-version: "3.10"
-      - name: Materialize curated starter manifest
+      - name: Create curated starter manifest
         if: ${{ matrix.curated_starter }}
         env:
           MANIFEST: ${{ matrix.manifest }}

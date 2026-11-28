@@ -207,7 +207,7 @@ function crashed(instance, text) {
   markStale(Boolean(state.result));
   setStatus('error', 'Python stopped');
   showRetry(true);
-  showMessage(`The pyo3_bindgen playground is unavailable right now. Python stopped unexpectedly: ${text} Retry to start Python again. Packages installed earlier need installing again.`);
+  showMessage(`Python stopped: ${text} Select Restart Python to continue. Reinstall any packages you installed.`);
   updateButtons();
   notifyHost('wasm-demo-error', { ...(state.config?.build ? { build: state.config.build } : {}), message: text });
 }
@@ -220,7 +220,7 @@ function failAll(error) {
 function call(command, args, { onStream } = {}) {
   return new Promise((resolve, reject) => {
     if (!worker) {
-      reject(new Error('Python is not running. Retry startup before generating.'));
+      reject(new Error('Python is stopped. Retry startup before generating.'));
       return;
     }
     const id = nextId++;
@@ -276,7 +276,7 @@ function setStatus(kind, text) {
   ui.statusText.textContent = text;
 }
 
-// The steps that the empty output lists while the page gets ready.
+// Steps shown while the page loads.
 const STEPS = ['python', 'generator', 'generate'];
 
 function setStep(step, failed = false) {
@@ -605,7 +605,7 @@ function updateExampleGuide() {
     return item;
   }));
   ui.exampleExperiment.textContent = example.experiment.label;
-  ui.exampleExperimentDescription.textContent = `${example.experiment.description} Expected Rust change: ${example.experiment.item}.`;
+  ui.exampleExperimentDescription.textContent = example.experiment.description;
   ui.exampleExperiment.disabled = guarded || !pristine;
   ui.exampleReset.disabled = guarded || pristine;
   const resultIsFresh = applied && state.ready && !guarded && !state.stale && state.mode === 'source' &&
@@ -618,7 +618,7 @@ function updateExampleGuide() {
   if (pristine) {
     ui.exampleState.textContent = 'Original example';
   } else if (!applied) {
-    ui.exampleState.textContent = 'Source modified · reset restores the original example';
+    ui.exampleState.textContent = 'Modified · reset restores the example';
   } else {
     const currentResult = state.mode === 'source' && state.result && !state.stale &&
       state.result.source === ui.source.value && state.result.module === ui.sourceModule.value.trim() &&
@@ -635,20 +635,20 @@ function updateExampleGuide() {
       if (!options[requiredOption]) omitted.push(`${optionLabel} is off`);
       if (options.blocklist_names.includes(example.experiment.item)) omitted.push(`Skip names includes ${example.experiment.item}`);
       ui.exampleState.textContent = omitted.length
-        ? `Experiment applied · current options omit ${example.experiment.item}: ${omitted.join('; ')}`
-        : `Experiment applied · current Rust output does not include ${example.experiment.item}; review generation options`;
+        ? `Options omit ${example.experiment.item}: ${omitted.join('; ')}`
+        : `Rust output omits ${example.experiment.item}; review generation options`;
     } else if (!ui.message.hidden) {
       ui.exampleState.textContent = 'Generation failed · fix the source, then generate again';
     } else if (state.busy) {
       ui.exampleState.textContent = `Generating Rust with ${example.experiment.item}…`;
     } else if (ui.live.checked && (livePending || liveTimer !== null)) {
-      ui.exampleState.textContent = 'Updated Rust generation queued';
+      ui.exampleState.textContent = 'Generation queued';
     } else if (!state.ready) {
-      ui.exampleState.textContent = 'Experiment applied · Python must be ready to generate Rust';
+      ui.exampleState.textContent = 'Start Python to generate Rust';
     } else if (ui.live.checked) {
-      ui.exampleState.textContent = 'Experiment applied · output is stale; waiting for generation';
+      ui.exampleState.textContent = 'Waiting for Rust generation';
     } else {
-      ui.exampleState.textContent = `Experiment applied · choose Generate Rust to add ${example.experiment.item}`;
+      ui.exampleState.textContent = `Select Generate Rust to add ${example.experiment.item}`;
     }
   }
 }
@@ -681,7 +681,7 @@ async function resetExample() {
       else markStale(Boolean(state.result));
     }
   } catch (error) {
-    showMessage(`The example could not load (${error.message}).`);
+    showMessage(`Could not load the example: ${error.message}`);
   } finally {
     if (selection === exampleSelectionGeneration) {
       state.exampleLoading = false;
@@ -752,7 +752,7 @@ async function chooseExample() {
       return;
     }
   } catch (error) {
-    showMessage(`The example could not load (${error.message}).`);
+    showMessage(`Could not load the example: ${error.message}`);
     return;
   } finally {
     if (selection === exampleSelectionGeneration) {
@@ -1005,22 +1005,22 @@ function appendRunStream(element, section, value, currentChars) {
 function updateCompilerCost() {
   ui.compilerNotices.hidden = !state.config?.compiler;
   if (!state.config) {
-    ui.compilerCost.textContent = 'Browser compiler availability loads with the page configuration.';
+    ui.compilerCost.textContent = 'Compiler availability is checked when the page loads.';
     return;
   }
   if (!state.config.compiler) {
-    ui.compilerCost.textContent = 'Browser compiler assets are unavailable on this build.';
+    ui.compilerCost.textContent = 'Compiler assets are unavailable on this build.';
     return;
   }
   if (state.compilerStarted) {
-    ui.compilerCost.textContent = 'VM pauses; released after five idle minutes. Same files may reuse last successful compile; edits reuse it while warm. Each run starts fresh module state. Runs locally; desktop-class memory needed.';
+    ui.compilerCost.textContent = 'The VM pauses between runs and expires after five idle minutes. Identical files can reuse the last compile, and edits reuse the warm VM. Each run resets module state. The VM runs locally and needs desktop-class memory.';
     return;
   }
   const bytes = Number(state.config.compiler_download_bytes);
   const size = Number.isFinite(bytes) && bytes > 0
     ? `about ${(bytes / (1024 * 1024)).toFixed(0)} MiB of compiler assets`
     : 'compiler assets';
-  ui.compilerCost.textContent = `First run downloads ${size} and starts a 1 GiB Linux VM. Identical files may reuse compiled code; edits reuse the warm VM. Pauses between runs; expires after five idle minutes. Rust standard library and PyO3 only; runs locally. Desktop-class memory needed.`;
+  ui.compilerCost.textContent = `The first run downloads ${size} and starts a 1 GiB Linux VM. Identical files can reuse the last compile, and edits reuse the warm VM. It pauses between runs and expires after five idle minutes. Each run resets Python module state. The compiler includes the Rust standard library and PyO3. The VM runs on your machine and needs desktop-class memory.`;
 }
 
 function invalidateActiveRun(reason) {
@@ -1069,7 +1069,7 @@ async function compileAndRun() {
   updateButtons();
   let compiled;
   try {
-    if (!state.ready) throw new Error('Python is not ready. Retry Python startup before compiling and running.');
+    if (!state.ready) throw new Error('Python is not ready. Retry Python startup before compiling or running.');
     browserCompiler ??= new BrowserCompiler(new URL(state.config.compiler, document.baseURI).href);
     const compilePromise = browserCompiler.compile(snapshot.files, (progress) => {
       if (epoch !== runEpoch || !state.runBusy) return;
@@ -1095,7 +1095,7 @@ async function compileAndRun() {
       ui.compileOutputSection.hidden = false;
     }
     state.runPhase = 'running';
-    ui.runProgress.textContent = 'Running the compiled Rust program in the current Python session…';
+    ui.runProgress.textContent = 'Running the compiled Rust program in this Python session…';
     const streamChars = { stdout: { chars: 0, truncated: false }, stderr: { chars: 0, truncated: false } };
     const streamed = { stdout: false, stderr: false };
     state.rustLoadAttempts += 1;
@@ -1179,7 +1179,7 @@ async function recoverPythonWorker(note) {
     packagesLost = false;
   } catch (error) {
     setStatus('error', 'Python failed to restart');
-    showMessage(`Python could not restart: ${error.message} Retry to start Python again.`);
+    showMessage(`Python could not restart: ${error.message} Select Retry to start it again.`);
     showRetry(true);
   }
   updateButtons();
@@ -1293,8 +1293,8 @@ function overviewView() {
   // Rows point at their Python while the editor shows the code they came from.
   const { source, module } = state.result;
   const linked = source !== null && source === ui.source.value && state.mode === 'source';
-  const point = linked ? ' Point at one to find its Python on the left; select it to see its Rust in bindings.rs.' : ' Select one to see its code in bindings.rs.';
-  wrap.append(element('p', 'view-intro', `Each Python item beside the Rust that calls it.${point}`));
+  const point = linked ? ' Hover to locate Python; select to open Rust in bindings.rs.' : ' Select to open Rust in bindings.rs.';
+  wrap.append(element('p', 'view-intro', `Python items with their Rust calls.${point}`));
   wrap.append(
     renderOverview(modules, state.result.python_api ?? {}, {
       file: 'bindings.rs',
@@ -1760,7 +1760,7 @@ async function install() {
   const linked = initial?.mode === 'package' && initial.params.get('package') === requirement ? initial.modules : [];
   if (linked.length) initial.modules = [];
   state.installed = { name, version, modules };
-  ui.installedTitle.textContent = `${name} ${version}: modules to bind`;
+  ui.installedTitle.textContent = `Modules to bind from ${name} ${version}`;
   ui.installedModules.replaceChildren();
   for (const [index, module] of modules.entries()) {
     const label = document.createElement('label');
@@ -1772,10 +1772,10 @@ async function install() {
     ui.installedModules.append(label);
   }
   if (modules.length === 0) {
-    ui.installedModules.textContent = 'This package has no importable top-level module.';
+    ui.installedModules.textContent = 'No modules found. Enter an import name in the Module tab.';
   }
   ui.installed.hidden = false;
-  showNote(`Installed ${name} ${version} with ${plural(modules.length, 'importable module')}.`);
+  showNote(`Installed ${name} ${version}.`);
 }
 
 function crateName(modules) {
@@ -1851,16 +1851,16 @@ async function cancel() {
   state.installed = null;
   ui.installed.hidden = true;
   markStale(Boolean(state.result));
-  showNote('Cancelled. Python restarted, so packages installed earlier need installing again.');
+  showNote('Cancelled. Python restarted, so reinstall packages before using them.');
   try {
     await boot();
     if (packagesLost) {
-      showNote('Python restarted. Install the package again before generating package bindings.');
+      showNote('Python restarted. Reinstall the package before generating bindings.');
       packagesLost = false;
     }
   } catch (error) {
     setStatus('error', 'Python failed to start');
-    showMessage(`The pyo3_bindgen playground is unavailable right now. Python could not restart: ${error.message} Retry to load Pyodide, the generator, and Python glue again.`);
+    showMessage(`Python restart failed (${error.message}). Retry to reload Python and the generator.`);
     showRetry(true);
     updateButtons();
     notifyHost('wasm-demo-error', { ...(state.config?.build ? { build: state.config.build } : {}), message: error.message });
@@ -1968,13 +1968,13 @@ async function saveToHash(mode, modules, input) {
       } catch (error) {
         if (!isCurrent()) return;
         if (error.message !== 'Source exceeds the shared-link size limits') throw error;
-        showNote('This code is too long to keep in the page link, so the link does not include it.');
+        showNote('Code too long to share. The link leaves it out.');
         history.replaceState(null, '', location.pathname + location.search);
         return;
       }
       if (!isCurrent()) return;
       if (code.length > LINK_CODE_LIMIT) {
-        showNote('This code is too long to keep in the page link, so the link does not include it.');
+        showNote('Code too long to share. The link leaves it out.');
         history.replaceState(null, '', location.pathname + location.search);
         return;
       }
@@ -2022,9 +2022,9 @@ async function loadFromHash() {
       return { ...restored, mode: 'module' };
     }
   } catch {
-    showNote('The link holds code that could not be read, so the example is shown instead.');
+    showNote('Could not read linked code. Showing the example.');
   }
-  await loadExample(DEFAULT_EXAMPLE).catch((error) => showMessage(`The example could not load (${error.message}).`));
+  await loadExample(DEFAULT_EXAMPLE).catch((error) => showMessage(`Could not load the example: ${error.message}`));
   return restored;
 }
 
@@ -2207,9 +2207,9 @@ async function start() {
     // Restored input, including a shared link's Python, runs only when the
     // visitor chooses Generate Rust.
     if (hadLostPackages) {
-      showNote('Python is ready again. Install the package again before generating package bindings.');
+      showNote('Python is ready. Reinstall the package before generating bindings.');
     } else if (!state.result) {
-      showNote('Python is ready. Review your input, then choose Generate Rust when you are ready to run it.');
+      showNote('Review your input, then select Generate Rust.');
     }
   } catch (error) {
     if (error.cancelled) return;
@@ -2219,8 +2219,8 @@ async function start() {
     else setStep('python', true);
     setStatus('error', state.config ? 'Python failed to start' : 'Failed to load');
     showMessage(state.config
-      ? `The pyo3_bindgen playground is unavailable right now. Python could not start: ${error.message} Retry to load Pyodide, the generator, and Python glue again.`
-      : `The pyo3_bindgen playground is unavailable right now. The playground could not load its configuration (${error.message}). Retry to fetch it again.`);
+      ? `Python failed to start (${error.message}). Retry to reload Python and the generator.`
+      : `Could not load configuration (${error.message}). Retry to reload.`);
     showRetry(true);
     updateButtons();
     notifyHost('wasm-demo-error', {

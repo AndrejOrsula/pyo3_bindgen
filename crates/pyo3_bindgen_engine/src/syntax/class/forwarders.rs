@@ -339,8 +339,8 @@ impl Class {
     }
 
     /// Detection-only counterpart to [`Self::inherent_forwarders`] rule (b), used when
-    /// inherent forwarders are suppressed (`generate_inherent_forwarders = false`, the
-    /// trait-only mode). No inherent method is emitted in that mode, so every name declared by two or
+    /// `generate_inherent_forwarders = false`. No inherent method is emitted in that mode,
+    /// so every name declared by two or
     /// more ancestors (resolved through the global `all_classes` registry, so cross-module
     /// diamonds count too) is ambiguous (E0034) for a consumer importing more than one
     /// ancestor `*Methods` trait and calling it on the concrete receiver. This walks the

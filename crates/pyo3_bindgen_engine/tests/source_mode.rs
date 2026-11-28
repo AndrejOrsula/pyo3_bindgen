@@ -70,7 +70,7 @@ fn downstream_source_adapter_can_delegate_without_private_domain_access() {
         .source(AuthoredSchema(SchemaIr {
             modules: vec![empty_module("custom_source")],
         }))
-        .expect("a downstream adapter must cross the public source seam")
+        .expect("custom source must register")
         .generate()
         .expect("custom source must generate");
 }
@@ -113,7 +113,7 @@ fn generic_source_acquire_span_records_stable_adapter_kind_not_rust_type_name() 
             .source(TypeNameSentinelAdapter(SchemaIr {
                 modules: vec![empty_module("adapter_kind_trace")],
             }))
-            .expect("a downstream adapter must cross the public source seam");
+            .expect("custom source must register");
     });
     let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
 

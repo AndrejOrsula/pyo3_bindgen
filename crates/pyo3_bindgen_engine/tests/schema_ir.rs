@@ -1,4 +1,4 @@
-//! Tests for the external schema-source (IR) seam.
+//! External IR validation and generation tests.
 #![allow(clippy::unwrap_used)]
 
 use pyo3_bindgen_engine::{
@@ -1100,7 +1100,6 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
         .generate_preludes(false)
         .build();
 
-    // Live introspection of a tiny module.
     pyo3::Python::initialize();
     let live_codegen = pyo3::Python::attach(|py| {
         Codegen::prime_live_runtime(py)
@@ -1121,7 +1120,6 @@ fn ir_emits_byte_identical_tokens_to_live_module() {
         .expect("live Python module fixture must generate bindings")
         .to_string();
 
-    // Equivalent hand-built IR (no live introspection).
     let ir = SchemaIr {
         modules: vec![ModuleIr {
             docstring: Some("Tiny module.".to_owned()),
@@ -1231,7 +1229,6 @@ fn ir_path_is_python_free() {
         .generate_with_report()
         .expect("valid external IR must generate its report");
 
-    // The report must not attach to a Python interpreter for the IR path.
     assert!(
         generated.report.python.is_none(),
         "IR path must not populate Python metadata"
@@ -1245,12 +1242,10 @@ fn ir_path_is_python_free() {
         "IR modules should be reported as `external_ir`"
     );
 
-    // Sanity: the expected emitted shapes are present.
     let tokens = generated.tokens.to_string();
     assert!(tokens.contains("pub struct Outer"), "missing Outer newtype");
     assert!(tokens.contains("pub struct Inner"), "missing Inner newtype");
     assert!(tokens.contains("pub enum Color"), "missing Color enum");
-    // The typed pointer getter resolves to the `Inner` newtype, not a bare PyAny.
     assert!(
         tokens.contains("PyResult < Inner >"),
         "typed getter should resolve to the Inner newtype: {tokens}"
@@ -1400,12 +1395,10 @@ fn generate_rna_enum(string_backed: bool) -> String {
 fn external_ir_string_backed_enum_round_trips_via_member_string() {
     let tokens = generate_rna_enum(true);
 
-    // `into_py_any` emits the member string, not a class import + `getattr(class, name)`.
     assert!(
         tokens.contains(":: pyo3 :: types :: PyString :: new (py , self . as_py_name ())"),
         "string-backed into_py_any must build a PyString from as_py_name: {tokens}"
     );
-    // `extract` reads a `String` directly off `obj` and feeds it to `from_py_name`.
     assert!(
         tokens.contains(":: std :: string :: String , > (obj . as_any ())"),
         "string-backed extract must read a String straight off obj: {tokens}"
@@ -1414,8 +1407,6 @@ fn external_ir_string_backed_enum_round_trips_via_member_string() {
         tokens.contains("Self :: from_py_name (& member_name)"),
         "string-backed extract must map the member string via from_py_name: {tokens}"
     );
-    // No Python enum class is imported: neither the class-import `is_instance` guard (its
-    // enum-specific error message) nor the `.name` read of the class-import mirror is present.
     assert!(
         !tokens.contains("expected Python enum member of"),
         "string-backed enum must not emit the class-import is_instance guard: {tokens}"
@@ -1488,7 +1479,7 @@ const RNA_ENUM_IR_JSON_WITHOUT_NEW_FIELDS: &str = r#"{
 /// `Module::from_ir` hashes the *re-serialized* deserialized IR, so any new field that
 /// serializes unconditionally silently rewrites this provenance constant for every
 /// pre-existing enum-bearing document. The new fields therefore skip serialization when
-/// `false`, which is what keeps this golden stable. A `true` value still perturbs the hash
+/// `false`, which keeps this expected hash stable. A `true` value still changes the hash
 /// -- correctly, since it changes lowering.
 const RNA_ENUM_IR_LEGACY_INPUT_HASH: &str = "fnv1a64:7b9699f4208270c6";
 
@@ -1690,8 +1681,7 @@ fn schema_ir_serde_round_trip() {
     assert_eq!(schema, restored);
 }
 
-/// Malformed root module paths must be rejected at the external-IR seam. They must
-/// never reach generation, where an empty path segment can trigger a panic.
+/// Validate root paths before generation, where an empty segment could panic.
 #[test]
 fn malformed_root_module_paths_are_rejected_without_panicking() {
     let mut failures = Vec::new();
@@ -3336,9 +3326,9 @@ fn int_enum_with_a_missing_value_repr_emits_no_discriminants() {
 }
 
 /// Two canonical `IntEnum` members with the SAME integer value cannot emit explicit
-/// discriminants -- `enum { A = 5, B = 5 }` is E0081. The all-or-nothing
-/// gate must reject on non-uniqueness, not just non-parseability, dropping discriminants
-/// and the value-mirroring `Ord` entirely.
+/// discriminants -- `enum { A = 5, B = 5 }` is E0081. Duplicate values must prevent explicit
+/// discriminants even when parsing succeeds, so the generated enum also omits the value-
+/// mirroring `Ord` implementation.
 #[test]
 fn int_enum_duplicate_values_emit_no_discriminants_and_no_ord() {
     let mut module = empty_module("pkg", true);
@@ -5277,9 +5267,8 @@ fn setter_type_is_honored() {
 /// `Optional[T]` -> `Option<T_owned>` / `Option<T_param>` and class-reference -> newtype
 /// (`docs/EXTERNAL_IR_LOWERING_CONTRACT.md)`: the getter returns
 /// `PyResult<Option<A>>` and the setter takes `p_value: Option<A>` — never a degraded
-/// `Bound<PyAny>` and never a dangling reference. Downstream IR emitters
-/// author exactly this shape, and no other test exercises `Optional[Class]` in
-/// property position.
+/// `Bound<PyAny>` and never a dangling reference. This checks both the generated getter and
+/// setter for an optional class-valued property.
 #[test]
 fn optional_class_property_lowers_to_option_of_newtype() {
     let a = class("pkg.A", vec![]);
@@ -5613,7 +5602,6 @@ fn external_ir_codegen_contract_is_frozen() {
         .expect("valid external IR must generate bindings")
         .to_string();
 
-    // Class newtypes.
     assert!(
         tokens.contains("pub struct Base"),
         "missing base class newtype `Base`: {tokens}"
@@ -5622,22 +5610,18 @@ fn external_ir_codegen_contract_is_frozen() {
         tokens.contains("pub struct Widget"),
         "missing derived class newtype `Widget`: {tokens}"
     );
-    // The derived class carries its base's methods-trait bound / impl.
     assert!(
         tokens.contains("BaseMethods for Widget"),
         "missing base-class methods impl (`BaseMethods for Widget`): {tokens}"
     );
-    // The instance method survives as a trait method on the class.
     assert!(
         tokens.contains("fn compute"),
         "missing instance method `compute`: {tokens}"
     );
-    // The read-only property surfaces as a getter.
     assert!(
         tokens.contains("fn label") || tokens.contains("fn get_label"),
         "missing property getter for `label`: {tokens}"
     );
-    // The enum is mirrored.
     assert!(
         tokens.contains("pub enum Mode"),
         "missing enum `Mode`: {tokens}"
@@ -5646,12 +5630,10 @@ fn external_ir_codegen_contract_is_frozen() {
         tokens.contains("FAST") && tokens.contains("SLOW"),
         "missing enum variants: {tokens}"
     );
-    // The free function is emitted.
     assert!(
         tokens.contains("fn helper"),
         "missing free function `helper`: {tokens}"
     );
-    // The synthetic universal-base machinery is emitted once when any class exists.
     assert!(
         tokens.contains("trait PyObjectBase"),
         "missing the synthetic universal base trait emitted with any class: {tokens}"
@@ -5988,16 +5970,12 @@ fn malformed_dict_annotation_with_one_arg_returns_err() {
         modules: vec![module],
     };
 
-    // The malformed annotation must surface as Err somewhere in the pipeline (it is
-    // caught while building the model from IR) rather than silently emitting a binding
-    // with unknown types.
     let result = Codegen::new(Config::default())
         .modules_from_ir(ir)
         .and_then(Codegen::generate);
     assert!(
         result.is_err(),
-        "a malformed dict[int] annotation (missing value type) must surface as Err, \
-         not silently emit a binding with unknown types"
+        "dict[int] is missing its value type and must return an error"
     );
 }
 

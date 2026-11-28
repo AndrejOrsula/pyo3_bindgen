@@ -1,9 +1,8 @@
 //! Private accounting for the derived selection model.
 //!
-//! The source graph and the selected closure are derived copies of the already validated
-//! generation model.  They therefore use the operation's existing model-node limit, while
-//! keeping a separate counter so ordinary normalization and selection cannot accidentally share
-//! an observed shape.  This module deliberately has no public budget surface.
+//! The source graph and selected closure copy the validated generation model, so both count
+//! against the operation's model-node limit. A separate counter keeps normalization and selection
+//! counts independent. This module has no public budget API.
 
 use crate::PyBindgenError;
 #[cfg(test)]
@@ -17,7 +16,7 @@ use crate::resource::{
 ///
 /// The two public resource failures are carried losslessly so callers can report the same
 /// native error they would have received at an ordinary generation boundary.  `Other` is only a
-/// defensive carrier for a future tracker error; the current tracker seams return one of the
+/// defensive carrier for a future tracker error; tracker methods currently return one of the
 /// first two variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelectionResourceError {

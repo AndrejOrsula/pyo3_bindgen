@@ -33,9 +33,7 @@ ROOT_FILES = (
     "worker.js",
     "zip.js",
 )
-# The portfolio's demo kit v1 (`static/demo-kit/v1/MANIFEST.json` in the
-# AndrejOrsula.github.io repository) and the Inter font that `tokens.css` loads. The
-# playground keeps byte-identical copies, so a drifted copy fails here.
+# Expected sizes and SHA-256 values for the vendored demo-kit v1 assets.
 DEMO_KIT_V1 = {
     "theme.js": (3858, "f4fbec7f0ac721f498451ed395ae8d8d553711e0731e99313b750146879bbc3f"),
     "tokens.css": (4639, "ce241c3377d7c6803a9489c1c2b035af7e855caabfdb69a70b0d5bae2688d5d2"),
@@ -537,8 +535,6 @@ class DemoKitParityTests(unittest.TestCase):
             with self.subTest(asset=name):
                 data = (PLAYGROUND / "site" / name).read_bytes()
                 self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), expected)
-
-
 
 class VmBuildEnvironmentTests(unittest.TestCase):
     def test_kernel_config_and_image_ignore_the_host_rust_compiler(self) -> None:

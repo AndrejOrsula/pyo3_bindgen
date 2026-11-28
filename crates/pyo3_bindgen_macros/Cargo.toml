@@ -2,7 +2,7 @@
 name = "pyo3_bindgen_macros"
 authors.workspace = true
 categories.workspace = true
-description = "Procedural macros for automatic generation of Rust bindings to Python modules"
+description = "Generate Rust bindings for Python modules with a procedural macro"
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true

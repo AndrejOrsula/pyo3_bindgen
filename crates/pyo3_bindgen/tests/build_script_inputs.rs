@@ -285,11 +285,17 @@ fn documented_builder_consumer_omits_and_supplies_python_defaults() {
     let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
     let live = section(&usage, "Option 1: Build script");
     let builders = section(&usage, "### Omitting Python default arguments");
+    let anchor = "Codegen::new(config)";
+    let (before, after) = snippet(live, "rs", 0)
+        .split_once(anchor)
+        .expect("Option 1 must contain the documented insertion point");
+    let options = snippet(builders, "rs", 0);
+    let build = format!("{before}{anchor}\n{options}{after}");
     let mut consumer = consumer(
         &root,
         "documented_builder_consumer",
         snippet(live, "toml", 0),
-        snippet(builders, "rs", 0),
+        &build,
         snippet(builders, "rs", 1),
     );
     fs::write(

@@ -289,7 +289,7 @@ impl PyEnum {
         });
         let (variants, aliases) = Self::classify_variants(&name, items)?;
 
-        // Second gate on the flag bits (the first is `classify`, on the live values): the
+        // Check flag bits again after `classify` checks the live values: the
         // newtype mirror stores `u64`, so a value repr that does not parse as one must
         // fall back to the owning wrapper instead of reaching emission.
         if requested.is_none()
@@ -325,13 +325,11 @@ impl PyEnum {
         ))
     }
 
-    /// Construct a [`PyEnum`] from the generic IR with zero `pyo3` usage.
+    /// Build a [`PyEnum`] from IR without running Python.
     ///
-    /// Builds the same enum representation as [`Self::parse_with_values`] but from strings: no
-    /// `py.import("enum")`, no `__members__`. Reuses the shared (pyo3-free)
-    /// [`Self::classify_variants`] so output matches the live path. The schema validator establishes
-    /// the required strict per-enum opt-in (or global leniency) before flag/open IR reaches this seam;
-    /// this constructor then emits the documented plain-mirror lowering.
+    /// Like [`Self::parse_with_values`], this uses [`Self::classify_variants`].
+    /// The schema validator checks whether flag or open enums can use a plain mirror
+    /// under the per-enum or global policy.
     pub(crate) fn from_ir(cfg: &Config, ir: &EnumIr) -> Result<Self> {
         let name = Path::from_py(&ir.name);
         let kind: PyEnumKind = ir.kind.into();
@@ -1152,9 +1150,8 @@ impl PyEnum {
     }
 }
 
-/// The `u64` bits of every canonical flag member, or [`None`] when any value repr is not a
-/// plain non-negative integer fitting `u64`. Aliases are omitted deliberately: an alias
-/// reuses its canonical member's value repr, so gating the canonical members covers both.
+/// Parse each flag member's value as `u64`, returning [`None`] if any fails.
+/// Aliases share their member's value and need no separate check.
 fn flag_bits(variants: &[PyEnumVariant]) -> Option<Vec<u64>> {
     variants
         .iter()

@@ -471,7 +471,7 @@ fn monitor(
             return Err(Interrupted::Failed(diagnostic(
                 "probe_timeout",
                 format!(
-                    "The Python probe exceeded its {}-second deadline.",
+                    "The Python probe timed out after {} seconds.",
                     timeout.as_secs()
                 ),
             )));

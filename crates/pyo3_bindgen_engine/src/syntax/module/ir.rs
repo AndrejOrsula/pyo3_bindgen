@@ -479,12 +479,9 @@ impl Module {
         local_annotation_types
     }
 
-    /// Construct a [`Module`] from the generic IR with zero `pyo3` usage.
-    ///
-    /// Builds the same struct as [`Self::parse`] but from strings, recursing for
-    /// submodules. The IR `Vec` order is preserved exactly. `ir_input_hash` is set
-    /// to a content-derived hash of the source [`crate::schema::ModuleIr`], making
-    /// the drift gate deterministic and independent of any Python interpreter.
+    /// Build the same [`Module`] as [`Self::parse`] from IR strings, including submodules.
+    /// Preserve `Vec` order and hash the source [`crate::schema::ModuleIr`] in
+    /// `ir_input_hash` so tests can compare results without Python.
     #[cfg(test)]
     pub(crate) fn from_ir(cfg: &Config, ir: &ModuleIr) -> Result<Self> {
         let all_modules = slice::from_ref(ir);
@@ -638,8 +635,7 @@ impl Module {
                             properties: Vec::new(),
                         });
                     }
-                    // Flag off (the default): the loud abort is
-                    // preserved exactly -- identical to the previous `collect::<Result<_>>()?`.
+                    // With this flag off (the default), preserve the existing error unchanged.
                     Err(err) => return Err(err),
                 }
             }

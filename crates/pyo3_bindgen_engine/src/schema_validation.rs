@@ -802,7 +802,7 @@ fn scan_root_support(
 }
 
 /// Whether the crate needs the root trait + type marker: any emitted class or any used
-/// collection. Matches `Codegen`'s `has_any_class() || has_any_collection()` gate.
+/// collection. Matches `Codegen`'s `has_any_class() || has_any_collection()` condition.
 fn schema_requires_root_support(
     modules: &[ModuleIr],
     schema_annotations: &IrSchemaAnnotations<'_>,

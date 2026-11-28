@@ -1,6 +1,4 @@
-//! Example demonstrating the use of the `import_python!` macro for the "random" module.
-//!
-//! Python equivalent:
+//! Generate bindings for `random.random()` with `import_python!`.
 //!
 //! ```py
 //! import random

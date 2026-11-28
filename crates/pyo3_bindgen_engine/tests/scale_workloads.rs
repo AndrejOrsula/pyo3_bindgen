@@ -635,7 +635,7 @@ fn isolated_scale_child() {
 }
 
 #[test]
-#[ignore = "isolated scale/RSS matrix; run explicitly for resource measurements"]
+#[ignore = "isolated scale/RSS matrix; run explicitly"]
 fn isolated_scale_resource_matrix() {
     const CHILD_TEST: &str = "isolated_scale_child";
     for case in ScaleCase::ALL {

@@ -127,9 +127,9 @@ pub trait PyTypeMarker: ::core::marker::Sized + PyObjectBase {
 )]
 ///Resolve a dotted Python class path to its runtime type object.
 ///
-///Imports the module prefix (everything before the final `.`) and
-///`getattr`s the final segment. Generic helper emitted once per
-///generation; powers the checked downcasts on [`PyObjectBase`].
+///Checked downcasts on [`PyObjectBase`] share one helper per generation. It imports the
+///module prefix (everything before the final `.`) and looks up the last
+///segment with `getattr`.
 pub fn __pyo3_bindgen_resolve_py_type<'py>(
     py: ::pyo3::marker::Python<'py>,
     py_class: &::core::primitive::str,

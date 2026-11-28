@@ -297,18 +297,14 @@ exit 0
     }
 
     let rejected = [
-        ("wrong owner", "https://example.invalid/owner/project"),
+        ("wrong owner", "https://github.com/example-org/pyo3_bindgen"),
         (
             "wrong repository",
-            "https://github.com/AndrejOrsula/other_repository",
+            "https://github.com/AndrejOrsula/example_project",
         ),
         (
-            "private repository",
-            "https://example.invalid/owner/project",
-        ),
-        (
-            "temporary test repository",
-            "https://example.invalid/owner/project",
+            "non-public repository identity",
+            "https://github.com/example-org/private_project",
         ),
         (
             "wrong scheme",

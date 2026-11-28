@@ -18,25 +18,22 @@ usage() {
     cat <<'EOF'
 Usage: scripts/compile-sweep.sh [--tier stdlib|heavy|all] [--require-heavy]
 
-Generate real Python modules with pyo3_bindgen and assert the output compiles. This is a
-thin wrapper around `crates/pyo3_bindgen_engine/tests/compile_sweep.rs`, which owns the target
-matrix, so the script and CI can never drift apart.
+Generate bindings for Python modules and check that they compile.
+Targets are listed in `crates/pyo3_bindgen_engine/tests/compile_sweep.rs`.
 
-  --tier stdlib    stdlib targets only (hermetic: no third-party package required)
-  --tier heavy     heavy third-party targets only
-                   (numpy/pandas/scipy/yaml/requests/gymnasium)
+  --tier stdlib    stdlib only; needs no third-party packages
+  --tier heavy     third-party targets only (numpy/pandas/scipy/yaml/requests/gymnasium)
   --tier all       both (default)
   --require-heavy  fail instead of skipping when a heavy package is not importable
   -h, --help       Show this help.
 
-The heavy tier needs the packages in scripts/compile-sweep-requirements.txt:
+Install heavy-tier packages with:
   python -m pip install -r scripts/compile-sweep-requirements.txt
 
 Environment:
   CARGO_BIN                      cargo binary (default: cargo)
-  PYO3_BINDGEN_SWEEP_TARGET_DIR  target directory shared by the throwaway crates
-                                 (default: target/compile-sweep). It is kept between runs
-                                 on purpose -- a cold directory rebuilds pyo3.
+  PYO3_BINDGEN_SWEEP_TARGET_DIR  shared target directory (default: target/compile-sweep).
+                                 Kept between runs to reuse PyO3 builds.
 EOF
 }
 

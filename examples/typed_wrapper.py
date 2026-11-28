@@ -1,5 +1,5 @@
 class Wallet:
-    """Example wallet; Rust validates positive amounts and Python guards overdrafts."""
+    """Wallet used by the Rust wrapper example."""
 
     def __init__(self, owner: str) -> None:
         self._owner = owner
@@ -16,7 +16,7 @@ class Wallet:
         return self._balance
 
     def withdraw(self, amount: int) -> int:
-        """Reject a withdrawal that exceeds the current balance."""
+        """Withdraw funds or reject an overdraft."""
         if amount > self._balance:
             raise ValueError("insufficient funds")
         self._balance -= amount
@@ -24,11 +24,11 @@ class Wallet:
 
 
 def deposit_and_return(wallet: Wallet, amount: int) -> Wallet:
-    """Deposit into an existing wallet and return that same Python object."""
+    """Deposit funds and return the same wallet."""
     wallet.deposit(amount)
     return wallet
 
 
 def empty_owner_wallet() -> Wallet:
-    """Return an invalid wallet to demonstrate application-side validation."""
+    """Return a wallet with a blank owner."""
     return Wallet("")

@@ -36,14 +36,12 @@ impl Module {
         let py = module.py();
         let mut facts = facts;
 
-        // Extract the paths of the module
         let module_paths = module
             .getattr(pyo3::intern!(py, "__path__"))?
             .try_iter()?
             .map(|x| Ok(x?.to_string()))
             .collect::<Result<Vec<_>>>()?;
 
-        // Extract the names of all submodules via `pkgutil.iter_modules`
         let iter_modules = runtime_sentinels::attr(py, StdlibModule::Pkgutil, "iter_modules")?;
         let discovered_modules = iter_modules.call1((module_paths,))?.try_iter()?;
         let mut submodules = HashSet::default();
@@ -264,7 +262,6 @@ impl Module {
             return proc_macro2::TokenStream::new();
         }
 
-        // Generate the prelude content (re-export all prelude items)
         let export_idents = self
             .prelude
             .iter()
@@ -284,7 +281,6 @@ impl Module {
             })
             .collect::<proc_macro2::TokenStream>();
 
-        // Return empty prelude if there are no exports
         if exports.is_empty() {
             return proc_macro2::TokenStream::new();
         }

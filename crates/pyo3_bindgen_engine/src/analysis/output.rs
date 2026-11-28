@@ -5,7 +5,7 @@ use crate::{GeneratedArtifactFailure, GenerationReport, PyBindgenError, TextArti
 use std::fmt::{Display, Formatter};
 use std::{error, fmt};
 
-/// Options for producing an analysis sidecar in memory.
+/// Options for producing analysis JSON in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisOutputOptions {
     max_bytes: usize,
@@ -23,7 +23,7 @@ impl Default for AnalysisOutputOptions {
 
 impl AnalysisOutputOptions {
     /// Replace the inclusive JSON byte limit, including its final newline.
-    /// Zero rejects every nonempty sidecar. This does not limit canonical Rust bytes.
+    /// Zero rejects every nonempty JSON artifact. This does not limit canonical Rust bytes.
     #[must_use]
     pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
@@ -50,9 +50,7 @@ impl AnalysisOutputOptions {
     }
 }
 
-/// Canonical Rust with its bounded JSON sidecar, before filesystem delivery.
-///
-/// The sidecar records type families when any are present.
+/// Canonical Rust with bounded analysis JSON bytes, before filesystem delivery.
 #[derive(Debug, Clone)]
 pub struct AnalysisOutput {
     analyzed: AnalyzedArtifact,
@@ -82,7 +80,7 @@ impl AnalysisOutput {
     pub const fn assessment(&self) -> Option<&PrecisionAssessment> {
         self.assessment.as_ref()
     }
-    /// Canonical UTF-8 JSON conforming to `analysis.json`, including one newline.
+    /// Canonical UTF-8 JSON for the analysis schema, including one newline.
     #[must_use]
     pub const fn sidecar(&self) -> &TextArtifact {
         &self.sidecar
@@ -132,7 +130,7 @@ pub enum AnalysisOutputFailureKind {
 
 /// A failed analysis-output operation with its correlated report.
 ///
-/// A sidecar-byte-limit failure retains the generated artifact for callers that
+/// An analysis JSON byte-limit failure retains the generated artifact for callers that
 /// explicitly fall back to Rust-only output. It does not retain partial JSON or
 /// publish either artifact.
 #[derive(Debug)]
@@ -203,7 +201,7 @@ impl AnalysisOutputFailure {
             FailureData::ByteLimit(failure) => &failure.generated.report,
         }
     }
-    /// Generated Rust and its report, retained only when sidecar serialization
+    /// Generated Rust and its report, retained only when analysis JSON serialization
     /// exceeded its byte limit. Other failures do not return an artifact.
     #[must_use]
     pub const fn generated_artifact(&self) -> Option<&crate::GeneratedArtifact> {

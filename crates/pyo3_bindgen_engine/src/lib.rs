@@ -1,6 +1,5 @@
-//! Engine for automatic generation of Rust FFI bindings to Python modules.
+//! Generate Rust bindings for Python modules.
 
-// Google Rust Style Guide: every public API item has a doc comment.
 #![warn(missing_docs)]
 #![warn(clippy::panic, clippy::unreachable)]
 
@@ -93,13 +92,11 @@ pub use publication::{
     RunOutcome, RunState,
 };
 
-/// Publication fault injection and lock-owner instrumentation for this workspace's own tests.
+/// Publication fault injection and lock-owner instrumentation for workspace tests.
 ///
-/// These items are deliberately absent from a default build: exporting them would let any
-/// downstream caller fail a real publication. The CLI enables `__internal-test-hooks` as a
-/// dev-dependency feature, keeping them out of its normal binary. Explicitly enabling that
-/// feature (including through `--all-features`) also exposes them in a downstream build;
-/// this is unsupported for consumers.
+/// The CLI enables `__internal-test-hooks` only as a dev-dependency. Enabling it in a
+/// consumer build, including with `--all-features`, exposes hooks that can fail real
+/// publications and is unsupported.
 #[cfg(feature = "__internal-test-hooks")]
 #[doc(hidden)]
 pub use publication::{

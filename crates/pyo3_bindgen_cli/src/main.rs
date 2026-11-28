@@ -1,5 +1,4 @@
-//! Command-line interface of `pyo3_bindgen`: generates Rust bindings for Python modules and
-//! provides the `capture`, `compare`, `doctor`, `name-plan` and `stub` subcommands.
+//! Command-line interface for generating Rust bindings and related tools.
 
 #![warn(clippy::panic, clippy::unreachable)]
 use clap::error::ErrorKind;
@@ -11,18 +10,14 @@ use std::{env, io, iter};
 
 const NAME_PLAN_HELP: &str = concat!(
     "Usage: pyo3_bindgen name-plan [--help | -h]\n\n",
-    "Read one JSON request from stdin and write one JSON response to stdout.\n",
-    "The request has a python_names array of strings.\n",
-    "The response has a variants array.\n",
-    "Each variant has python_name and rust_name strings.\n",
-    "Example request: {\"python_names\":[\"Example\"]}\n",
-    "No Python interpreter is started.\n",
+    "Read one JSON request from stdin. Write one JSON response to stdout.\n",
+    "Request: python_names (string array).\n",
+    "Response: variants (python_name and rust_name strings).\n",
+    "Example: {\"python_names\":[\"Example\"]}\n",
+    "Does not start Python.\n",
 );
 
-// Process command line: the generation options, or one subcommand named by the first
-// argument. Each subcommand parses, documents, and reports its own arguments, so this
-// parser only routes them. Root options before a subcommand name keep their meaning:
-// `--check capture` is rejected as an unexpected argument.
+// Route root generation options and subcommands. `--check capture` is invalid.
 #[derive(Debug, Parser)]
 #[command(
     args_conflicts_with_subcommands = true,
@@ -36,37 +31,30 @@ struct RootCommand {
     command: Option<Command>,
 }
 
-// Subcommands listed in root help; each summary matches the command's own help.
+// Keep root summaries consistent with command help.
 #[derive(Debug, Subcommand)]
 enum Command {
-    #[command(about = "Compare observed semantic APIs without executing Python")]
+    #[command(about = "Compare semantic manifests")]
     Compare(Forwarded),
-    #[command(about = "Capture trusted Python modules as a portable external-IR envelope")]
+    #[command(about = "Capture trusted Python modules as external IR")]
     Capture(Forwarded),
-    #[command(
-        about = "Inspect build and linked Python facts; optionally start trusted Python for inspection"
-    )]
+    #[command(about = "Inspect Python build and runtime. Optionally run trusted Python")]
     Doctor(Forwarded),
     #[cfg_attr(
         feature = "stubs",
-        command(
-            about = "Produce external IR from Python interface stubs without importing Python"
-        )
+        command(about = "Generate external IR from Python stubs without running Python")
     )]
     #[cfg_attr(
         not(feature = "stubs"),
-        command(
-            about = "Produce external IR from Python interface stubs (requires the `stubs` feature)"
-        )
+        command(about = "Generate external IR from Python stubs (requires the `stubs` feature)")
     )]
     Stub(Forwarded),
-    #[command(about = "Write the canonical enum-variant name plan for a JSON batch on stdin")]
+    #[command(about = "Plan enum variant names from JSON on stdin")]
     NamePlan(Forwarded),
 }
 
-// Accepts any arguments after a subcommand name, help and version flags included. The
-// subcommand receives the raw process arguments instead of these, because clap consumes a
-// leading `--` that the subcommand's own parser must see.
+// Accept subcommand arguments, including help flags. Parse the raw arguments below so clap
+// does not consume a leading `--` before the subcommand parser sees it.
 #[derive(Debug, clap::Args)]
 #[command(disable_help_flag = true)]
 struct Forwarded {
@@ -78,8 +66,7 @@ struct Forwarded {
     _arguments: Vec<OsString>,
 }
 
-/// The subcommand's argument vector: `program`, then every process argument after the
-/// subcommand name, which `args_conflicts_with_subcommands` keeps in first position.
+/// Build the subcommand arguments from the program name and raw arguments after the command.
 fn forwarded(program: &str, raw: &[OsString]) -> impl Iterator<Item = OsString> {
     iter::once(OsString::from(program)).chain(raw.iter().skip(2).cloned())
 }
@@ -134,7 +121,7 @@ fn main() -> ExitCode {
     })
 }
 
-/// Runs `name-plan`, which accepts only a sole help flag on its command line.
+/// Run name-plan; only a sole help flag is accepted.
 fn run_name_plan(args: &[OsString]) -> u8 {
     if args.len() == 1
         && (args[0].as_os_str() == OsStr::new("--help") || args[0].as_os_str() == OsStr::new("-h"))
@@ -179,7 +166,7 @@ fn run_name_plan(args: &[OsString]) -> u8 {
     }
 }
 
-/// Runs the root generation command and reports its failures.
+/// Run root generation and report failures.
 fn run_generation(args: CliArgs) -> ExitCode {
     let outcome = pyo3_bindgen_cli::run_cli_outcome(args);
     if let Some(failure) = outcome.failure() {

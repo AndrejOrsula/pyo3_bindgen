@@ -1,4 +1,4 @@
-"""Colours as enums, which become Rust enums."""
+"""Python enums exposed as Rust enums."""
 
 import enum
 
@@ -26,10 +26,10 @@ MIXES = {
 
 
 def mix(first: Colour, second: Colour) -> str:
-    """Names the colour that two primaries of light make together."""
+    """Return the colour made by two primary colours of light."""
     return MIXES.get(frozenset({first, second}), first.name.lower())
 
 
 def paint(colour: Colour, finish: Finish = Finish.MATTE) -> str:
-    """Describes a coat of paint."""
+    """Describe a painted colour and finish."""
     return f"{finish.value} {colour.name.lower()}"

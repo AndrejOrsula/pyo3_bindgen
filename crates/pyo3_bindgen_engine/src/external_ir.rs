@@ -1,4 +1,4 @@
-//! External-IR validation and lowering seam.
+//! Validation and lowering for external IR.
 //!
 //! Serialized [`SchemaIr`] values stop at this module. The rest of generation consumes
 //! the private [`Module`] domain model, so wire compatibility can evolve without leaking

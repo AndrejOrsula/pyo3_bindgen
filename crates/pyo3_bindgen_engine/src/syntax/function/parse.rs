@@ -299,7 +299,6 @@ impl Function {
             None
         };
 
-        // Extract the docstring of the function
         let docstring = {
             let docstring = function.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
             if docstring.is_empty() || docstring == "None" {
@@ -356,7 +355,6 @@ impl Function {
         let parsed: Result<Self> = match Self::inspect_signature(&inspect, function) {
             Ok(function_signature) => {
                 let mut observations = Vec::new();
-                // Extract the parameters of the function
                 let mut parameters = Vec::new();
                 let signature_parameters = function_signature
                     .getattr(pyo3::intern!(py, "parameters"))?
@@ -442,7 +440,6 @@ impl Function {
                     });
                 }
 
-                // Extract the return annotation of the function
                 let (return_annotation, return_observation) = if returns_async_handle {
                     if facts.async_normalization()
                         && !matches!(

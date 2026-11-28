@@ -137,7 +137,6 @@ impl Module {
     pub(crate) fn empty(py: Python<'_>, name: Path) -> Result<Self> {
         let module = py.import(name.to_py().as_str())?;
 
-        // Extract the docstring of the module
         let docstring = {
             let docstring = module.getattr(pyo3::intern!(py, "__doc__"))?.to_string();
             if docstring.is_empty() || docstring == "None" {
@@ -278,7 +277,6 @@ impl Module {
 
         let diagnostics = RefCell::new(Vec::new());
 
-        // Extract the index of the module as prelude (if enabled)
         let prelude = if cfg.generate_preludes {
             Self::extract_prelude(
                 cfg,
@@ -294,7 +292,6 @@ impl Module {
         // Determine if the module is a package that contains submodules
         let is_package = module.hasattr(pyo3::intern!(py, "__path__"))?;
 
-        // Extract the list of all submodules for packages
         let (submodules_to_process, discovery_facts) =
             discover_module_submodules(cfg, module, &name, facts, &diagnostics, is_package);
 

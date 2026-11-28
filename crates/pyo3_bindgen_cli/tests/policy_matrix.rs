@@ -704,7 +704,7 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     if !cfg!(feature = "numpy") {
         assert!(
             cli_rows.contains_key("--typed-numpy"),
-            "the policy matrix must retain the feature-gated --typed-numpy row"
+            "the matrix must list --typed-numpy even without the numpy feature"
         );
         matrix_flags.remove("--typed-numpy");
     }
@@ -809,7 +809,7 @@ fn policy_matrix_covers_public_config_and_cli_help() {
     assert!(
         TYPE_EMISSION_SOURCE.contains("#[cfg(feature = \"numpy\")]\n            \"numpy.ndarray\"")
             && TYPE_EMISSION_SOURCE.contains("#[cfg(feature = \"num-complex\")]"),
-        "optional generated type mappings must remain feature-gated"
+        "NumPy and complex type mappings must require their Cargo features"
     );
     assert!(TYPE_EMISSION_SOURCE.contains("::numpy::PyUntypedArray"));
     assert!(TYPE_EMISSION_SOURCE.contains("::num_complex::Complex64"));

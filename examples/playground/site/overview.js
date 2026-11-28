@@ -463,11 +463,11 @@ export function renderOverview(modules, api, { onJump, file, sources = null, sou
       add(loose, row(pythonCode('', bare(item.name), '', 'type'), rustCode(item.signature), item.line, { doc: item.doc, tag: 'type', source: sourceLine(module.path, bare(item.name)) }));
     }
     if (loose.childElementCount) section.append(loose);
-    if (!section.querySelector('.api-card')) section.append(element('p', 'api-muted', 'Nothing to bind in this module.'));
+    if (!section.querySelector('.api-card')) section.append(element('p', 'api-muted', 'Nothing to bind.'));
     wrap.append(section);
   }
   wrap.addEventListener('pointerleave', () => onSource(null));
-  if (hidden) wrap.append(element('p', 'view-intro', `… and ${hidden.toLocaleString('en')} more items, which the code view lists.`));
+  if (hidden) wrap.append(element('p', 'view-intro', `… ${hidden.toLocaleString('en')} more in the code view.`));
   return wrap;
 }
 

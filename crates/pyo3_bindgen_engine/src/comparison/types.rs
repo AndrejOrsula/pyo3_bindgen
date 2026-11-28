@@ -118,18 +118,18 @@ impl Manifest {
     }
 }
 
-/// Compatibility impact on one independently assessed caller surface.
+/// Compatibility impact for Rust or Python callers. JSON uses lowercase names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Impact {
-    /// Records no compatibility impact on this caller surface and serializes as "none".
+    /// No effect on callers.
     None,
-    /// Records a compatible change on this surface (serialized as "compatible").
+    /// Existing calls still work.
     Compatible,
-    /// Records a change requiring review on this surface (serialized as "review").
+    /// Callers may need to adapt.
     Review,
-    /// Records a breaking impact on this caller surface (serialized as "breaking").
+    /// Existing calls can break.
     Breaking,
 }
 
@@ -174,7 +174,7 @@ impl Change {
     pub fn detail(&self) -> &str {
         &self.detail
     }
-    /// Returns the impact on the declared Rust caller surface.
+    /// Returns the impact on callers of the declared Rust API.
     #[must_use]
     pub const fn rust_impact(&self) -> Impact {
         self.rust
@@ -201,14 +201,14 @@ impl Change {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FailurePolicy {
-    /// Rejects a comparison with a breaking impact on either surface; serializes as "breaking".
+    /// Reject breaking changes to Rust or Python calls (`"breaking"`).
     #[default]
     Breaking,
-    /// Rejects comparisons with breaking or review impacts; serializes as "review".
+    /// Also reject changes that require review (`"review"`).
     Review,
-    /// Rejects a comparison containing any recorded change and serializes as "any".
+    /// Reject every recorded change (`"any"`).
     Any,
-    /// Never rejects a comparison based on impacts and serializes as "none".
+    /// Accept every comparison (`"none"`).
     None,
 }
 
@@ -223,11 +223,7 @@ impl FailurePolicy {
             Self::None => "none",
         }
     }
-    /// Whether this policy rejects the comparison based on its recorded impacts.
-    ///
-    /// `Breaking` rejects when either surface has a breaking impact. `Review` rejects
-    /// when either surface has a breaking or review impact. `Any` rejects every
-    /// comparison containing at least one change, and `None` never rejects.
+    /// Whether any recorded Rust or Python change meets the rejection policy.
     #[must_use]
     pub fn rejects(self, result: &Comparison) -> bool {
         result.changes.iter().any(|change| match self {

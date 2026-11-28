@@ -168,7 +168,7 @@ describe('normal', () => {
     );
     assert.match(
       errorOf(() => generateSource('VALUE = 3\n', 'pasted_owner')),
-      /^ValueError: pasted_owner is already a Python module here/,
+      /^ValueError: Module name pasted_owner is in use\. Choose another name\.$/,
     );
     assert.equal(
       pyodide.runPython("sys.modules['pasted_owner'].review_marker"),
@@ -184,7 +184,7 @@ describe('normal', () => {
     try {
       assert.match(
         errorOf(() => generateSource('VALUE = 6\n', 'late_importable')),
-        /^ValueError: late_importable is already a Python module here/,
+        /^ValueError: Module name late_importable is in use\. Choose another name\.$/,
       );
       assert.equal(pyodide.runPython("sys.modules['late_importable'].VALUE"), 5);
     } finally {
@@ -201,7 +201,7 @@ describe('normal', () => {
     try {
       assert.match(
         errorOf(() => generateSource('VALUE = 1\n', blockedName)),
-        /^ValueError: none_cache_collision is already a Python module here/,
+        new RegExp(`^ValueError: Module name ${blockedName} is in use\\. Choose another name\\.$`),
       );
       assert.equal(pyodide.runPython(`'${blockedName}' in sys.modules and sys.modules['${blockedName}'] is None`), true);
     } finally {
@@ -285,7 +285,7 @@ class Outer:
     assert.match(result.files['README.md'], /part of the Python standard library/);
     assert.match(
       result.files['README.md'],
-      /\n## Regenerate\n\nWith the command-line tool at the same version:\n\n```sh\ncargo install --locked pyo3_bindgen_cli@\d+\.\d+\.\d+\npyo3_bindgen -m math -o src\/bindings\.rs\n```\n/,
+      /\n## Regenerate\n\nSame-version CLI:\n\n```sh\ncargo install --locked pyo3_bindgen_cli@\d+\.\d+\.\d+\npyo3_bindgen -m math -o src\/bindings\.rs\n```\n/,
     );
     assert.equal(result.analysis, undefined, 'the analysis is only made on request');
     assert.match(result.files['src/main.rs'], /\/\/ let value = math::\w+\(py/);
@@ -523,15 +523,15 @@ describe('options', () => {
     assert.doesNotMatch(unpinned, /rev = /);
     assert.match(
       unpinned,
-      /Use these regeneration steps when version \d+\.\d+\.\d+ is available on crates\.io\./,
+      /Regeneration needs version \d+\.\d+\.\d+ on crates\.io\./,
     );
     assert.match(
       unpinned,
-      /If it is not available yet, regenerate in the browser and download a fresh starter\./,
+      /Until then, regenerate in the browser and download a new crate\./,
     );
     assert.match(
       unpinned,
-      /The included `src\/bindings\.rs` builds without installing the generator\./,
+      /`src\/bindings\.rs` builds without the generator\./,
     );
     playground.configure('not a commit');
     assert.doesNotMatch(generateModules(['math']).files['README.md'], /rev = /);
@@ -668,11 +668,11 @@ describe('invalid', () => {
     ['a Rust keyword', () => generateSource('x = 1\n', 'type'), /uses the keyword 'type', which Rust cannot name$/],
     ['the Rust type keyword Self', () => generateSource('x = 1\n', 'Self'), /uses the keyword 'Self', which Rust cannot name$/],
     ['an underscore name', () => generateSource('x = 1\n', '_'), /uses the keyword '_', which Rust cannot name$/],
-    ['a dotted name for pasted code', () => generateSource('x = 1\n', 'a.b'), /^ValueError: Name pasted code as a top-level module/],
-    ['a name that shadows a module', () => generateSource('x = 1\n', 'json'), /^ValueError: json is already a Python module here/],
-    ['a name that shadows an unimported standard module', () => generateSource('x = 1\n', 'colorsys'), /^ValueError: colorsys is already a Python module here/],
-    ['a skipped name that is not a Python name', () => generateModules(['math'], { blocklist_names: ['$(x)'] }), /^ValueError: '\$\(x\)' is not a Python name/],
-    ['no module', () => generateModules([' ']), /^ValueError: Name at least one module/],
+    ['a dotted name for pasted code', () => generateSource('x = 1\n', 'a.b'), /^ValueError: Pasted code needs a top-level module name, such as orbit\.$/],
+    ['a name that shadows a module', () => generateSource('x = 1\n', 'json'), /^ValueError: Module name json is in use\. Choose another name\.$/],
+    ['a name that shadows an unimported standard module', () => generateSource('x = 1\n', 'colorsys'), /^ValueError: Module name colorsys is in use\. Choose another name\.$/],
+    ['a skipped name that is not a Python name', () => generateModules(['math'], { blocklist_names: ['$(x)'] }), /^ValueError: '\$\(x\)' is not a Python name and cannot name an attribute$/],
+    ['no module', () => generateModules([' ']), /^ValueError: Enter at least one importable module, such as math\.$/],
     ['an unknown option', () => generateModules(['math'], { bogus: true }), /^ValueError: unknown option: bogus$/],
     ['a wrongly typed option', () => generateModules(['math'], { generate_docs: 'yes' }), /^TypeError: /],
   ];
@@ -792,8 +792,11 @@ describe('PyPI', { skip: process.env.PLAYGROUND_OFFLINE === '1' }, () => {
     assert.match(shownLine(error), /^ValueError: Can't find a pure Python 3 wheel for 'pyyaml-include==0\.0\.0'\.$/);
   });
 
-  it('rejects a requirement that is not a package name', async () => {
-    await assert.rejects(playground.install('attrs; rm -rf /'), /is not a package name/);
+  it('rejects a requirement that is not a package requirement', async () => {
+    await assert.rejects(
+      playground.install('attrs; rm -rf /'),
+      /'attrs; rm -rf \/' is not a valid package requirement, such as attrs or attrs==25\.3\.0/,
+    );
   });
 });
 

@@ -31,7 +31,6 @@ impl TypeVar {
                 if TryInto::<syn::Ident>::try_into(name).is_ok() {
                     ident
                 } else {
-                    // Sanitize the type variable name
                     let new_name = Ident::from_rs(&ident.to_string());
                     report::warn(
                         diagnostics,

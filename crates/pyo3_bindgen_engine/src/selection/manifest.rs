@@ -1,10 +1,8 @@
-//! Versioned semantic projection of one selected, finalized emission.
+//! Semantic manifest for the selected bindings.
 //!
-//! This module is deliberately downstream of token generation.  It never resolves a Python
-//! annotation, rebuilds a namespace, or uses formatted Rust as an input to lowering.  Source
-//! identity and Python calling facts come from the acquired graph/annotation table; the Rust
-//! surface comes from the already-finalized token AST.  The latter is a contract collector only:
-//! method bodies are discarded, except that public constant expressions are retained as values.
+//! The source graph and annotations describe Python calls and identify their source.
+//! The generated syntax tree supplies Rust declarations, including public constant
+//! expressions. Method bodies and formatted Rust do not enter the manifest.
 
 use crate::Config;
 use crate::emission::EmittedBindings;

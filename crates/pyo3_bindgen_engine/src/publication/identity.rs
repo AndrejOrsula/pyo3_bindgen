@@ -927,8 +927,8 @@ pub fn artifact_identity_key(path: &Path) -> Vec<u8> {
 /// collision, which is the direction that matters for a key guarding artifact writes.
 ///
 /// It stays compiled on every target rather than behind `cfg(windows)` so that the tests which pin
-/// those properties run in the ordinary local suite. The previous implementation asked the
-/// operating system, which meant no local gate could observe its behavior at all.
+/// those properties run in the ordinary local suite. The previous implementation called the
+/// operating system, so local tests could not exercise this behavior.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn utf16_uppercase_fold(input: &[u16]) -> Vec<u16> {
     let mut output = Vec::with_capacity(input.len());

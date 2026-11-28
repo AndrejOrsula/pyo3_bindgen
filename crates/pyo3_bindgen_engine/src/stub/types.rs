@@ -375,7 +375,7 @@ impl StubOutput {
         &self.target
     }
 
-    /// Return whether the producer represented the requested stub surface completely.
+    /// Return whether the requested stub modules were represented completely.
     #[must_use]
     pub const fn complete(&self) -> bool {
         self.complete

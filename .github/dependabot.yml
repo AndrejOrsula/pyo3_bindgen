@@ -15,7 +15,8 @@ updates:
       - "/examples/playground/compiler"
     schedule:
       interval: "weekly"
-    # Keep ignored dependency versions compatible with the declared MSRV.
+    # Ignore majors that require a newer Rust than the workspace's declared
+    # MSRV. Remove each entry when that MSRV allows the release.
     ignore:
       # 0.23 uses `let` chains, which Rust 1.85 rejects.
       - dependency-name: "typed-builder"

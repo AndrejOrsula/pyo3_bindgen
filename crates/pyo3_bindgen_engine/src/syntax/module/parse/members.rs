@@ -178,15 +178,13 @@ impl DirectMemberParseContext<'_, '_> {
         // import when the submodule will actually be emitted: with
         // traversal disabled no `mod` is generated for it, so a same-named
         // re-export whose origin is resolvable (e.g. an in-module alias) is
-        // valid and must not be silently dropped by the traversal-gated
-        // conflict handling below.
+        // valid and must not be silently dropped by the conflict handling below,
+        // which runs only during traversal.
         let import_overwrites_submodule =
             cfg.traverse_submodules && submodules_to_process.contains(&attr_name);
 
-        // Generate the import
         let import = Import::new(origin, attr_name_full);
 
-        // Add the import to the appropriate list
         if import_overwrites_submodule {
             conflicting_imports.push(import);
         } else {
@@ -458,9 +456,8 @@ impl DirectMemberParseContext<'_, '_> {
             return Ok(());
         }
         let header = self.parse_enum_header(class_type, &attr_name_full)?;
-        // `generate_enums` owns every enum-derived output. Classify while the
-        // gate is disabled so an enum cannot fall through to the owning class
-        // fallback; ordinary classes continue through `Class::parse` below.
+        // `generate_enums` owns all enum output. If disabled, return for enums
+        // before class fallback; ordinary classes still use `Class::parse`.
         if !cfg.generate_enums && !matches!(header.enum_parse, PyEnumParse::NotEnum) {
             return Ok(());
         }

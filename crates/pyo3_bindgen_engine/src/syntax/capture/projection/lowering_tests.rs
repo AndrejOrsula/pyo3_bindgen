@@ -135,7 +135,7 @@ fn class_backed_string_enums_keep_their_transport_with_open_string_sidefacts() {
 #[test]
 fn getter_derived_setter_preserves_annotation_losses() {
     // The IR adapter allows an omitted setter annotation to inherit the getter.
-    // Public capture accepts only live input, so exercise this at projection's seam.
+    // Public capture accepts only live input, so test this through the projection helper.
     let ir: ModuleIr = serde_json::from_value(json!({
         "name": "pkg", "is_package": false,
         "properties": [{"name": "pkg.value", "py_type": "typing.Callable[[int], str]", "readonly": false}]

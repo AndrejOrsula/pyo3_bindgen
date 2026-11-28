@@ -46,6 +46,9 @@ async function submitKnownValid(page) {
   await page.focus('#ir-input');
   await page.keyboard.press('ControlOrMeta+Enter');
   await page.waitForFunction(() => document.querySelector('#status').dataset.state === 'success', null, { timeout: 30_000 });
+  assert.equal(await page.getByRole('button', { name: 'Download Rust' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: 'Download analysis' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: 'Download report' }).count(), 1);
   assert.match(await page.textContent('#rust-output'), /pub mod sample/);
   assert.equal(await page.locator('#analysis-output').textContent().then((text) => JSON.parse(text) !== null), true);
   assert.equal(await page.locator('#report-output').textContent().then((text) => JSON.parse(text) !== null), true);
@@ -71,6 +74,9 @@ after(async () => {
 
 test('generates with the native local service, stays readable on desktop and mobile', async () => {
   const { context, page, problems } = await pageAt();
+  assert.equal(await page.locator('.lede').textContent(), 'Python and the generated Rust code never run.');
+  assert.equal(await page.locator('#empty').textContent().then((text) => text.replace(/\s+/g, ' ').trim()), '{ } Generate to see the results.');
+  assert.match(await page.textContent('#byte-count'), /\d+ bytes \/ 1 MiB/);
   assert.equal(await page.inputValue('#ir-input').then((value) => Array.isArray(JSON.parse(value).schema?.modules)), true);
   await submitKnownValid(page);
   const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);

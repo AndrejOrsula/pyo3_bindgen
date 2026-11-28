@@ -40,8 +40,7 @@ source "${SCRIPT_DIR}/release-common.sh"
 release_common_require_privileged_mode || die "privileged Bash mode is required"
 release_common_sanitize_environment "${SCRIPT_DIR}/${SCRIPT_SOURCE##*/}" "$@" || die "could not sanitize inherited Bash environment"
 
-# Keep only whether a non-empty token was supplied. The actual credential must
-# never reach helper subprocesses such as metadata, Python, or package gates.
+# Remember whether the token was nonempty. Child processes must never receive it.
 unset BASH_ENV
 unset RELEASE_REGISTRY_TOKEN
 unset REGISTRY_TOKEN_WAS_PRESENT
@@ -68,25 +67,20 @@ usage() {
     cat <<'EOF'
 Usage: scripts/release-preflight.sh [--check] [--tag vX.Y.Z] [--checksums FILE]
 
-Fail-closed release preflight for the pyo3_bindgen workspace. Normal mode
-builds every packaged crate, which runs dependency build scripts and proc
-macros, so it refuses to start while CARGO_REGISTRY_TOKEN is set: package
-verification happens before any registry credential exists.
+Verify every packaged crate before publishing. Dependency build scripts and
+proc macros run during verification. Normal mode refuses to run with CARGO_REGISTRY_TOKEN set.
 
-  --check       Validate local configuration and print the release plan only.
-                This mode validates the local Rust toolchain inventory before
-                Cargo and does not require a token, network access, or a build.
-  --tag TAG     Require TAG to equal v<workspace version>. Normal mode also
-                requires HEAD and the advertised public GitHub tag to resolve
-                to the exact same commit.
+  --check       Check the installed Rust toolchain and local configuration,
+                then print the plan. Runs offline without a token or build.
+  --tag TAG     Require v<workspace version>. In normal mode, the local and
+                public tags must both point to HEAD.
   --checksums FILE
-                After every gate passes, write the SHA-256 of each verified
-                archive to the absolute path FILE. The publisher requires
-                this record. Not available with --check.
+                Write each verified archive checksum (SHA-256) to an absolute path.
+                The publisher needs this file. Incompatible with --check.
   -h, --help    Show this help.
 
-Normal releases require the checked-in Rust 1.100.0 and shared CPython 3.10.22
-pins. --check accepts exact-version overrides for local structural validation.
+Releases require Rust 1.100.0 and shared CPython 3.10.22.
+Only --check accepts other exact versions.
 EOF
 }
 
@@ -121,8 +115,7 @@ done
 if [[ "$CHECK_ONLY" == true && -n "$CHECKSUMS_FILE" ]]; then
     die "--checksums is not available with --check"
 fi
-# Verification compiles the packaged crates, which runs dependency build scripts
-# and proc macros. Refuse to do that in a process tree that holds the credential.
+# Reject a supplied token before compiling any dependencies.
 if [[ "$CHECK_ONLY" == false && "$REGISTRY_TOKEN_WAS_PRESENT" == true ]]; then
     die "package verification must run before a registry credential exists; run it without CARGO_REGISTRY_TOKEN"
 fi
@@ -153,7 +146,7 @@ readonly public_remote="${repository_url}.git"
 
 if [[ "$CHECK_ONLY" == true ]]; then
     note "check OK: version=${workspace_version} tag=${expected_tag} repository=${repository_url} Rust=${RUST_TOOLCHAIN} Python=${PYTHON_VERSION}"
-    note "normal mode will verify a clean tagged tree, token absence, public tag parity, and locked packages"
+    note "normal mode checks the working tree, both tags and token absence, then builds locked packages"
     exit 0
 fi
 
@@ -167,7 +160,7 @@ tag_commit="$(release_common_resolve_local_tag_commit "$GIT_BIN" "$expected_tag"
 remote_commit="$(release_common_resolve_remote_tag_commit "$GIT_BIN" "$public_remote" "$expected_tag" "public tag")"
 [[ "$remote_commit" == "$head_commit" ]] || die "public tag ${expected_tag} resolves to ${remote_commit}, expected ${head_commit}"
 
-note "public tag parity OK: ${expected_tag} -> ${head_commit}"
+note "public tag ${expected_tag} matches ${head_commit}"
 mkdir -p -- "$target_directory" || die "could not prepare Cargo target directory ${target_directory}"
 PACKAGE_TARGET_ROOT="$(mktemp -d "${target_directory}/pyo3-bindgen-release-packages.XXXXXX")" || die "could not create private package target directory"
 readonly PACKAGE_TARGET_ROOT
@@ -175,10 +168,10 @@ trap 'rm -rf -- "$PACKAGE_TARGET_ROOT"' EXIT
 DEFAULT_TARGET_DIR="${PACKAGE_TARGET_ROOT}/default"
 ALL_FEATURES_TARGET_DIR="${PACKAGE_TARGET_ROOT}/all-features"
 readonly DEFAULT_TARGET_DIR ALL_FEATURES_TARGET_DIR
-note "running locked Rust ${RUST_TOOLCHAIN} package gate (default features)"
+note "building locked packages with Rust ${RUST_TOOLCHAIN} (default features)"
 CARGO_TARGET_DIR="$DEFAULT_TARGET_DIR" "$CARGO_BIN" "+${RUST_TOOLCHAIN}" \
     package --workspace --exclude pyo3_bindgen_examples --locked
-note "running locked Rust ${RUST_TOOLCHAIN} package gate (all features)"
+note "building locked packages with Rust ${RUST_TOOLCHAIN} (all features)"
 CARGO_TARGET_DIR="$ALL_FEATURES_TARGET_DIR" "$CARGO_BIN" "+${RUST_TOOLCHAIN}" \
     package --workspace --exclude pyo3_bindgen_examples --all-features --locked
 final_head_commit="$("$GIT_BIN" rev-parse --verify "HEAD^{commit}")" || die "could not re-resolve HEAD"
@@ -196,4 +189,4 @@ release_common_write_archive_checksums "$PYTHON_BIN" "$CHECKSUMS_FILE" \
 if [[ -n "$CHECKSUMS_FILE" ]]; then
     note "recorded verified archive checksums in ${CHECKSUMS_FILE}"
 fi
-note "all release preflight gates passed"
+note "release checks passed"

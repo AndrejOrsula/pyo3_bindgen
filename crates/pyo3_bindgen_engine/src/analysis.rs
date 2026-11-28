@@ -1,11 +1,11 @@
-//! Observed explanations of the selected generated Rust surface.
+//! Explain source positions represented in generated Rust.
 //!
-//! Analysis consumes observations already made by acquisition and emission. It does not
-//! inspect Python again or resolve annotations a second time. Precision rejection is a
-//! separate opt-in operation over the same selected observations.
-//! Positions cover source parameters, results, properties and aliases. Generated Python
-//! tokens, receivers, result shells, storage and support helpers are not source positions.
-//! Public enums are extensible; this in-memory API has no serialization contract.
+//! Analysis and opt-in precision checks reuse acquisition and emission facts, without
+//! re-inspecting Python or resolving annotations again.
+//!
+//! Positions cover source parameters, results, properties, and aliases. Generated Python tokens,
+//! receivers, result shells, storage, and support helpers are excluded. Public enums may grow.
+//! This in-memory API has no serialization contract.
 
 mod model;
 mod output;

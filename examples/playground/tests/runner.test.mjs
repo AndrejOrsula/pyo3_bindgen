@@ -319,12 +319,12 @@ after(async () => {
 });
 
 describe('real browser Rust runner', () => {
-  const skip = !enabled && 'set PLAYGROUND_REQUIRE_COMPILER=1 to require compiler qualification';
-  const catalogSkip = skip || (errorOnly && 'error smoke runs only the PyResult error and recovery case');
-  const smokeSkip = skip || (smokeOnly && 'smoke mode selects only the first real compile');
+  const skip = !enabled && 'set PLAYGROUND_REQUIRE_COMPILER=1 to require the compiler checks';
+  const catalogSkip = skip || (errorOnly && 'error-only runs cover the PyResult error and recovery case');
+  const smokeSkip = skip || (smokeOnly && 'quick runs compile only the first example');
 
   it(smokeOnly
-    ? 'smoke-compiles the Greeting default starter against generated bindings'
+    ? 'compiles the Greeting starter against generated bindings'
     : 'compiles and executes all ten default and experiment starters against generated bindings', {
     timeout: 3_600_000,
     skip: catalogSkip,
@@ -372,7 +372,7 @@ describe('real browser Rust runner', () => {
     console.log(`runner request failures: ${JSON.stringify(runner.requestFailures)}`);
   });
 
-  it('compiles edited main output and a plain unit-returning Rust main', { timeout: 1_800_000, skip: smokeSkip || (errorOnly && 'error smoke runs only the PyResult error and recovery case') }, async () => {
+  it('compiles edited main output and a plain unit-returning Rust main', { timeout: 1_800_000, skip: smokeSkip || (errorOnly && 'error-only runs cover the PyResult error and recovery case') }, async () => {
     assert.ok(runner, 'catalog runner test opened the real page first');
     const { page } = runner;
     await selectExample(page, 'greeting');
@@ -388,7 +388,7 @@ describe('real browser Rust runner', () => {
     assert.deepEqual(runner.errors, [], 'browser had no page or console errors');
   });
 
-  it('shows invalid Rust diagnostics and clears prior executable output', { timeout: 900_000, skip: smokeSkip || (errorOnly && 'error smoke runs only the PyResult error and recovery case') }, async () => {
+  it('shows invalid Rust diagnostics and clears prior executable output', { timeout: 900_000, skip: smokeSkip || (errorOnly && 'error-only runs cover the PyResult error and recovery case') }, async () => {
     assert.ok(runner, 'catalog runner test opened the real page first');
     const { page } = runner;
     assert.equal(await page.locator('#stdout-section').isVisible(), true, 'a previous successful run produced visible output');
@@ -448,7 +448,7 @@ describe('real browser Rust runner', () => {
 
   it('reuses cached compiled Rust with fresh module state and current source', {
     timeout: 1_800_000,
-    skip: smokeSkip || (errorOnly && 'error smoke runs only the PyResult error and recovery case'),
+    skip: smokeSkip || (errorOnly && 'error-only runs cover the PyResult error and recovery case'),
   }, async () => {
     await runner?.context.close();
     runner = await openPage();

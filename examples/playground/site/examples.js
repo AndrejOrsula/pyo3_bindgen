@@ -4,9 +4,9 @@ export const EXAMPLES = {
   greeting: {
     title: 'Greeting',
     label: 'Greeting: optional arguments',
-    description: 'Change a greeting and see optional Python arguments become a Rust call builder.',
+    description: 'Call Python with optional arguments.',
     concepts: ['Functions', 'Optional arguments', 'Call builders'],
-    note: 'This example turns on call builders, which let Rust leave out optional arguments: see greet_builder in the bindings.',
+    note: 'Call builders like greet_builder omit optional arguments.',
     options: { call_builders: true, traverse_submodules: false },
     starter: {
       body: `let greeting = greeting::greet_builder(py, "Ada")?.call()?;
@@ -19,7 +19,7 @@ println!("greeting: {}", greetings.join(" | "));`,
     },
     experiment: {
       label: 'Add greet_many',
-      description: 'Inspect the generated API for a function with typed list input and output.',
+      description: 'Pass and return typed lists.',
       append: `def greet_many(names: list[str]) -> list[str]:
     """Greet each person in order."""
     return [greet(name) for name in names]
@@ -30,7 +30,7 @@ println!("greeting: {}", greetings.join(" | "));`,
   shapes: {
     title: 'Shapes',
     label: 'Shapes: inheritance',
-    description: 'Add a shape that inherits the shared description behavior.',
+    description: 'Call inherited Shape methods.',
     concepts: ['Classes', 'Inheritance', 'Methods'],
     options: { call_builders: false, traverse_submodules: false },
     starter: {
@@ -49,7 +49,7 @@ println!("shapes: {description}");`,
     },
     experiment: {
       label: 'Add Rectangle',
-      description: 'Inspect the Rectangle wrapper and inherited Shape methods.',
+      description: 'Call inherited methods on Rectangle.',
       append: `class Rectangle(Shape):
     """A rectangle given by its width and height."""
 
@@ -67,7 +67,7 @@ println!("shapes: {description}");`,
   palette: {
     title: 'Palette',
     label: 'Palette: enums',
-    description: 'Add a function that accepts the existing Colour enum.',
+    description: 'Pass a Colour enum to Python.',
     concepts: ['Enums', 'Typed arguments', 'Functions'],
     options: { call_builders: false, traverse_submodules: false },
     starter: {
@@ -83,7 +83,7 @@ println!("palette: {}", if warm { "warm" } else { "cool" });`,
     },
     experiment: {
       label: 'Add is_warm',
-      description: 'Inspect a function that takes Colour and returns bool.',
+      description: 'Check whether a Colour is warm.',
       append: `def is_warm(colour: Colour) -> bool:
     """Whether a colour is warm."""
     return colour is Colour.RED
@@ -94,7 +94,7 @@ println!("palette: {}", if warm { "warm" } else { "cool" });`,
   inventory: {
     title: 'Inventory',
     label: 'Inventory: dataclasses',
-    description: 'Explore dataclass fields and functions over typed containers.',
+    description: 'Use dataclass fields and typed containers.',
     concepts: ['Dataclasses', 'Lists', 'Typed functions'],
     options: { call_builders: false, traverse_submodules: false },
     starter: {
@@ -120,7 +120,7 @@ println!("inventory: {} (total {total:.2})", names.join(", "));`,
     },
     experiment: {
       label: 'Add affordable',
-      description: 'Inspect a function that filters a typed Item list.',
+      description: 'Filter Item objects by price.',
       append: `def affordable(items: list[Item], ceiling: float) -> list[Item]:
     """Return items priced at or below the ceiling."""
     return [item for item in items if item.price <= ceiling]
@@ -131,7 +131,7 @@ println!("inventory: {} (total {total:.2})", names.join(", "));`,
   orbit: {
     title: 'Orbit',
     label: 'Orbit: functions and classes',
-    description: 'Explore a physical constant, a function, a class, and a property.',
+    description: 'Find the Rust bindings for a constant, function, class, and property.',
     concepts: ['Constants', 'Classes', 'Properties'],
     options: { call_builders: false, traverse_submodules: false },
     starter: {
@@ -152,7 +152,7 @@ println!("orbit: LEO apoapsis {:.0} m; period {:.0} s", apoapsis, period);`,
     },
     experiment: {
       label: 'Add low_earth_orbit',
-      description: 'Inspect a function that returns an Orbit.',
+      description: 'Return an Orbit from Python.',
       append: `def low_earth_orbit(altitude: float) -> Orbit:
     """Create a circular orbit at altitude above Earth's mean radius."""
     return Orbit(6_371_000.0 + altitude)

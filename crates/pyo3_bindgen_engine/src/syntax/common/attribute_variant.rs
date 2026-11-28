@@ -75,7 +75,7 @@ impl AttributeVariant {
         let mut method_flag: Option<bool> = None;
 
         // Import classification (module path only), ordered cheapest-first: the module
-        // comparison and the C-level flags gate the `inspect` calls, and `str(attr)` --
+        // comparison and the C-level flags decide whether to call `inspect`, and `str(attr)` --
         // which can be arbitrarily expensive for a heavy `__repr__` and is never consulted
         // off the import path -- is evaluated last, only once everything else has matched.
         // Boolean `&&`/`||` are commutative in value, so this yields exactly the original

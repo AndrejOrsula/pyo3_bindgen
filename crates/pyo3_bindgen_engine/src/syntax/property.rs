@@ -421,13 +421,11 @@ impl Property {
         let mut used_declared_annotation = false;
         let mut observations = PropertyObservations::new(name.to_py());
 
-        // Extract the type of the property
         let property_type = property.get_type();
 
-        // Do not extract the docstring of the property, because it would point to the docstring of the type/class itself, not this property
+        // The type's `__doc__` describes the property type, not this property.
         let mut docstring = None;
 
-        // Determine the mutability and type of the property
         let (has_getter, is_mutable, annotation, setter_annotation);
         let mut setter_docstring = None;
         match owner {
@@ -448,7 +446,6 @@ impl Property {
                 if is_python_property {
                     let getter = property.getattr(pyo3::intern!(py, "fget"))?;
                     has_getter = !getter.is_none();
-                    // Extract the annotation from the return of the function (if available)
                     if has_getter {
                         let signature_chain = super::Function::signature_annotation_chain(
                             &inspect,
@@ -593,7 +590,6 @@ impl Property {
                             }
                         }
 
-                        // Update the docstring if it is empty
                         if docstring.is_none() {
                             docstring = {
                                 let docstring =
@@ -663,8 +659,6 @@ impl Property {
                         } else {
                             is_mutable = true;
 
-                            // Extract the annotation from the parameter of the function (if
-                            // available), keeping failed introspection alive through fallback.
                             #[expect(
                                 clippy::single_match_else,
                                 reason = "a `match` keeps the failed introspection error alive through the fallback"
@@ -756,10 +750,8 @@ impl Property {
                             };
 
                             if docstring.is_none() {
-                                // Update the getter docstring to match setter docstring if it is still empty
                                 docstring.clone_from(&setter_docstring);
                             } else if setter_docstring.is_none() {
-                                // Otherwise, update the setter docstring to match the getter docstring if it is still empty
                                 setter_docstring.clone_from(&docstring);
                             }
                         }

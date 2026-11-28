@@ -36,32 +36,30 @@ impl From<Policy> for FailurePolicy {
 }
 
 #[derive(Debug, Parser)]
-#[command(
-    name = "pyo3_bindgen compare",
-    about = "Compare observed semantic APIs without executing Python"
-)]
+#[command(name = "pyo3_bindgen compare", about = "Compare semantic manifests")]
 struct Args {
-    /// Previous semantic manifest; must be a regular file.
+    /// Previous manifest. Must be a regular file.
     #[arg(value_parser = crate::args::FilePath)]
     old: PathBuf,
-    /// New semantic manifest with the same generation policy.
+    /// New manifest with the same generation policy.
     #[arg(value_parser = crate::args::FilePath)]
     new: PathBuf,
     #[arg(long, value_enum, default_value_t = Format::Human)]
     format: Format,
-    /// Reject breaking changes, review concerns, any change, or no valid changes.
+    /// Reject breaking changes by default. `review` also rejects changes needing review.
+    /// `any` rejects all changes. `none` allows all.
     #[arg(long, value_enum, default_value_t = Policy::Breaking)]
     fail_on: Policy,
-    /// Lower the inclusive per-input byte cap (maximum 64 MiB)
+    /// Per-input byte limit (max 64 MiB).
     #[arg(long, default_value_t = comparison::MAX_BYTES)]
     max_input_bytes: usize,
-    /// Lower the per-input JSON node cap, including object keys.
+    /// JSON nodes per file, including keys (max 1,000,000).
     #[arg(long, default_value_t = 1_000_000)]
     max_nodes: usize,
-    /// Lower the number of retained changes (maximum 100000)
+    /// Retained changes (max 100,000).
     #[arg(long, default_value_t = 100_000)]
     max_changes: usize,
-    /// Lower the encoded output cap (maximum 64 MiB)
+    /// Encoded output limit (max 64 MiB).
     #[arg(long, default_value_t = comparison::MAX_BYTES)]
     max_output_bytes: usize,
 }

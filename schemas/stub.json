@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/AndrejOrsula/pyo3_bindgen/schemas/stub.json",
   "title": "pyo3_bindgen static stub producer envelope",
-  "description": "Structural wire oracle. Runtime metadata readers separately enforce UTF-8 byte budgets for strings and total input.",
+  "description": "Readers also limit UTF-8 bytes per string and across the entire input.",
   "type": "object",
   "additionalProperties": false,
   "required": [

@@ -2,25 +2,15 @@
 
 ## Supported versions
 
-Security fixes are made on the latest published minor release. Development
-branches and older minors do not receive a guaranteed backport. Before the first
-0.6 release is published, the repository has no supported release line.
+Security fixes target the latest published minor. Older versions and development branches
+may not receive backports. Until 0.6 is published, no release line is supported.
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a suspected vulnerability. Use GitHub's private
-vulnerability-reporting form for this repository:
+Report through the [private advisory form](https://github.com/AndrejOrsula/pyo3_bindgen/security/advisories/new). Do not open a public issue. If the form is unavailable, email the [maintainer listed in Cargo.toml](Cargo.toml) with subject `pyo3_bindgen security`.
 
-<https://github.com/AndrejOrsula/pyo3_bindgen/security/advisories/new>
+Include the affected version or commit, platform, Python and Rust versions, impact,
+reproduction steps, and any suggested fix. For generated code, include a minimal safe
+Python or external IR example. Omit credentials, keys, tokens, and unrelated personal data.
 
-If that form is unavailable, contact the maintainer using the address in the
-workspace package metadata and include `pyo3_bindgen security` in the subject.
-Do not send credentials, tokens, private keys, or unrelated personal data.
-
-Include the affected version or commit, platform and Python/Rust versions,
-impact, reproduction steps, and any proposed mitigation. Reports about generated
-code should include the smallest safe Python surface or external IR that
-reproduces the issue.
-
-Please allow time for validation and a coordinated fix before public disclosure.
-The project does not offer a bug bounty or a guaranteed response-time SLA.
+Allow time to coordinate a fix before disclosure. No bounty or response time is guaranteed.

@@ -241,8 +241,7 @@ pub fn with_suppressed_python_output<T>(
     }
 
     // Run the function, then explicitly finish the guard to restore the streams
-    // before returning the result. A callback failure and a cleanup failure are
-    // both actionable, so retain both messages when they occur together.
+    // before returning the result. Keep both errors when the callback and cleanup both fail.
     let callback_result = f();
     let cleanup_result = guard.finish();
     match (callback_result, cleanup_result) {

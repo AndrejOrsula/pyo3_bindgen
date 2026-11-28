@@ -195,7 +195,7 @@ pub struct LinkedPythonMetadata {
     pub initialized: bool,
 }
 
-/// Internal compile-gated C API adapter, not a supported public API.
+/// Unsupported internal adapter for the CPython C API.
 ///
 /// No initialization, attachment or import occurs. Non-`CPython` builds return None
 /// without referencing symbols they may not export or assuming startup safety.

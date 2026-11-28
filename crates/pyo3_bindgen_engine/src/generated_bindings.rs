@@ -1,16 +1,13 @@
-//! Shared token/report result, independent of generation orchestration.
+//! Token-based generation results.
 
 use crate::report::GenerationReport;
 
-/// Rust bindings and the report describing the selected generated output.
-///
-/// The token stream is the canonical generated source before formatting. The report
-/// records generation diagnostics, provenance, output identity, and selected policy.
+/// Generated Rust tokens and their report.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GeneratedBindings {
-    /// Generated Rust tokens. Use [`crate::GeneratedArtifact`] when canonical source text is needed.
+    /// Canonical Rust before formatting. Use [`crate::GeneratedArtifact`] for source text.
     pub tokens: proc_macro2::TokenStream,
-    /// Structured facts and diagnostics for these generated tokens.
+    /// Diagnostics, provenance, output identity, and selected policy.
     pub report: GenerationReport,
 }

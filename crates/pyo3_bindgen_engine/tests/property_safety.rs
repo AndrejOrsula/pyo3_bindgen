@@ -1806,7 +1806,7 @@ mod tests {{
         });
     assert!(
         output.status.success(),
-        "generated annotation bindings failed compile/runtime smoke\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{generated}",
+        "generated annotation bindings failed compilation or runtime checks\nstatus: {}\nstdout:\n{}\nstderr:\n{}\n\n--- generated lib.rs ---\n{generated}",
         output.status,
         output.stdout,
         output.stderr,

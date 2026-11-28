@@ -48,7 +48,6 @@ button, textarea { font: inherit; }
 .eyebrow { margin: 0 0 5px; color: var(--blue); font-size: 0.75rem; font-weight: 750; letter-spacing: 0.08em; text-transform: uppercase; }
 h1 { margin: 0; font-size: clamp(1.65rem, 3vw, 2.15rem); letter-spacing: -0.035em; line-height: 1.2; }
 .lede { margin: 8px 0 4px; color: #344257; font-size: 1rem; }
-.boundary { margin: 0; color: var(--muted); font-size: 0.85rem; }
 
 .workspace {
   display: grid;
@@ -122,8 +121,6 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 h3 { margin: 0; font-size: 0.84rem; }
 .download { min-height: 27px; padding: 4px 8px; font-size: 0.72rem; }
 pre { flex: 1; min-width: 0; min-height: 70px; max-height: 295px; margin: 7px 0 0; overflow: auto; padding: 11px; border: 1px solid var(--border); border-radius: 7px; background: #f8fafc; color: #263448; font: 0.73rem/1.5 var(--mono); tab-size: 2; white-space: pre; }
-footer { padding: 14px 2px 0; color: var(--muted); font-size: 0.76rem; }
-footer p { margin: 0; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
 @media (max-width: 760px) {

@@ -17,74 +17,74 @@ use tracing::field::Empty;
 #[command(
     name = "pyo3_bindgen capture",
     version,
-    about = "Capture trusted Python modules as a portable external-IR envelope",
-    after_help = "Imports and introspection execute Python code. Use only trusted modules and environments. Replay the saved envelope with pyo3_bindgen --ir FILE."
+    about = "Capture trusted Python modules as external IR",
+    after_help = "Imports and introspection run Python. Use trusted modules and environments. Replay with `pyo3_bindgen --ir FILE`."
 )]
 struct CaptureArgs {
-    /// Trusted Python modules to import and capture (at most 256)
+    /// Trusted modules to capture (max 256).
     #[arg(short = 'm', long = "module-name", required = true, num_args = 1.., value_parser = module_name)]
     module_names: Vec<String>,
-    /// Write the capture envelope to this file [default: STDOUT]
+    /// Write the envelope here [default: STDOUT]
     #[arg(short, long, value_parser = crate::args::FilePath)]
     output: Option<PathBuf>,
-    /// Require the output file to contain exactly the captured bytes, without replacement.
+    /// Fail if the existing file differs.
     #[arg(long, requires = "output", conflicts_with = "write_if_changed")]
     check: bool,
-    /// Synchronize byte-identical file contents without replacing them.
+    /// Sync output. Keep identical files unchanged.
     #[arg(long, requires = "output", conflicts_with = "check")]
     write_if_changed: bool,
-    /// Accept a validated subset with explicit source uncertainty and representation losses.
+    /// Keep valid data. Report missing information and unsupported representations.
     #[arg(long)]
     allow_partial: bool,
-    /// Inclusive envelope-byte limit, including its final newline.
+    /// Maximum envelope bytes, including newline.
     #[arg(long, default_value_t = CaptureOptions::default().max_bytes())]
     max_capture_bytes: usize,
-    /// Explicit distribution name whose optional version should be recorded; repeat as needed.
+    /// Record distribution versions. Repeat as needed.
     #[arg(long = "distribution")]
     distributions: Vec<String>,
-    /// Explicit caller provenance as KEY=VALUE; repeat with distinct keys.
+    /// Add provenance as KEY=VALUE. Keys must be unique.
     #[arg(long, value_name = "KEY=VALUE")]
     provenance: Vec<String>,
-    /// Include private Python attributes during acquisition.
+    /// Include private Python attributes.
     #[arg(long)]
     include_private: bool,
-    /// Do not recursively acquire submodules.
+    /// Skip recursive submodule capture.
     #[arg(long)]
     no_traverse_submodules: bool,
-    /// Replace the default blocked attribute names; repeat as needed.
+    /// Replace blocked attribute names. Repeat to add names.
     #[arg(long = "blocklist-name")]
     blocklist_names: Vec<String>,
-    /// Attempt the existing one-pass dependency acquisition.
+    /// Try capturing dependencies in one pass.
     #[arg(long)]
     generate_dependencies: bool,
-    /// Omit Python docstrings from the captured schema.
+    /// Omit Python docstrings.
     #[arg(long)]
     no_docstrings: bool,
-    /// Retain supported typed `NumPy` annotation facts during acquisition.
+    /// Capture supported `NumPy` dtypes and fixed-rank annotations.
     #[cfg(feature = "numpy")]
     #[arg(long)]
     typed_numpy: bool,
-    /// Retain bounded Literal and scalar-union facts during acquisition.
+    /// Record supported finite `Literal` and scalar unions.
     #[arg(long)]
     literal_unions: bool,
-    /// Retain supported overload signatures during acquisition.
+    /// Capture supported overload signatures for generation.
     #[arg(long)]
     overloads: bool,
-    /// Retain supported awaited-return metadata during acquisition.
+    /// Capture awaited-result metadata for `Task` helpers.
     #[arg(long)]
     async_adapters: bool,
-    /// Retain supported flag enum values during acquisition.
+    /// Capture supported `Flag` enum values.
     #[arg(long)]
     flag_enum_values: bool,
-    /// Retain supported open integer enum values during live acquisition.
+    /// Capture supported open integer enum values.
     ///
-    /// Open string enum mappings are selected only during external-IR generation.
+    /// External-IR generation can map open string enums.
     #[arg(long)]
     open_enum_values: bool,
-    /// Retain canonical identity for imported enum aliases during acquisition.
+    /// Record which enum each imported alias names.
     #[arg(long)]
     enum_alias_identity: bool,
-    /// Retain nested class ownership metadata during acquisition.
+    /// Capture nested-class ownership.
     #[arg(long)]
     nested_classes: bool,
 }
@@ -153,8 +153,9 @@ fn failure_message(failure: &CaptureFailure) -> String {
         );
     }
     if failure.code() == "capture_incomplete" {
-        message
-            .push_str(". Use --allow-partial to retain the supported schema and its assessment.");
+        message.push_str(
+            ". Pass --allow-partial to save the captured subset and its completeness details.",
+        );
     }
     message
 }

@@ -235,7 +235,7 @@ fn workspace_dependencies_follow_the_recorded_architecture() {
     assert_eq!(actual, expected, "workspace dependency direction changed");
 }
 
-/// A source-responsibility gate, not a restriction on public direct-writer capabilities.
+/// The public direct writers remain available to callers.
 #[test]
 fn artifact_values_and_production_delivery_keep_separate_responsibilities() {
     let root = workspace_root();
@@ -334,14 +334,12 @@ fn production_cli_leaves_delivery_state_inside_the_facade_session() {
     ] {
         let source = fs::read_to_string(root.join(relative))
             .expect("delivery contract file must be readable");
-        // The generation module keeps a test-only import for its unit tests; the ownership gate
-        // applies to production code.
+        // Exclude the unit tests' import.
         let source = source.replace(
             "#[cfg(test)]\nuse pyo3_bindgen::{PublicationPlan, PublicationPolicy};\n",
             "",
         );
-        // Compatibility root reexports remain public. Check command orchestration,
-        // including the opt-in adapter; read-only outcome conversion is a separate module.
+        // Include the opt-in adapter. Outcome conversion lives in another module.
         let operations = source
             .split_once("pub fn run(")
             .map_or(source.as_str(), |(_, rest)| rest);
@@ -845,10 +843,10 @@ fn test_events_executable_selects_exactly_one_library_test_binary() {
             "/target/debug/deps/engine-1",
         ),
         artifact(
-            "gymnasium_dogfood",
+            "gymnasium_bindings",
             "test",
             true,
-            "/target/debug/deps/dogfood-2",
+            "/target/debug/deps/gymnasium_bindings-2",
         ),
         artifact("pyo3_bindgen", "lib", true, "/target/debug/deps/facade-3"),
         r#"{ "reason": "build-finished", "success": true }"#.to_owned() + "\n",
@@ -1334,7 +1332,7 @@ fn ir_service_ci_checks_ui_syntax_without_claiming_runtime_coverage() {
             && workflow_run_strings(&workflow)
                 .iter()
                 .all(|run| !run.contains("npm run")),
-        "IR service CI should use the Node 26 LTS major and limit this UI gate to syntax while preserving protocol tests"
+        "IR service CI needs Node 26 LTS, a UI syntax check, and backend protocol tests"
     );
 }
 
@@ -1384,7 +1382,7 @@ fn ci_uses_the_fail_closed_compile_sweep_wrapper() {
             .iter()
             .filter_map(|step| step["run"].as_str())
             .any(|run| run.contains("gymnasium==1.3.0")),
-        "the qualification smoke must retain the exact Gymnasium 1.3.0 surface"
+        "the compatibility test must install Gymnasium 1.3.0"
     );
 }
 
@@ -1438,7 +1436,7 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
             && python_runs.iter().any(|run| {
                 run.contains("cargo test --workspace --lib --bins --tests --examples --all-features --locked --verbose")
             }),
-        "Cargo and Python compatibility matrices must own the Linux CPython 3.10 and CPython/free-threaded runtime lanes"
+        "the CI matrices must test Linux CPython 3.10 and free-threaded CPython"
     );
     for job_name in [
         "windows-msrv-cross-check",
@@ -1481,7 +1479,7 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
                         && run.contains("cargo run --locked -p pyo3_bindgen_cli --")
                 })
         }),
-        "PyPy coverage should remain the scoped Python-free external-IR lane"
+        "the PyPy job must test external IR without embedding Python"
     );
     assert!(
         workflow_job_steps(pypy_external_ir).iter().all(|step| {
@@ -1489,7 +1487,7 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
                 .and_then(Yaml::as_str)
                 .is_none_or(|run| !run.contains("cargo test --workspace"))
         }),
-        "the PyPy external-IR lane must not run embedded/full workspace tests"
+        "the PyPy job must skip embedded and full workspace tests"
     );
 }
 
@@ -1828,9 +1826,7 @@ mod unix {
     }
 }
 
-/// Every `--exclude <package>` in CI, release scripts, and the release procedure must name a real
-/// workspace member. A silently stale name is not a cargo error: the exclusion simply stops
-/// applying, so a package the release gate believes it skipped is built, tested, and packaged.
+/// Cargo can build a package that a stale `--exclude` was meant to skip.
 #[test]
 fn excluded_package_names_exist_in_the_workspace() {
     let root = workspace_root();
@@ -1886,8 +1882,7 @@ fn excluded_package_names_exist_in_the_workspace() {
     }
 }
 
-/// Collect the names re-exported by `#[doc(hidden)] pub use` blocks in one crate root, skipping
-/// blocks gated behind `__internal-test-hooks`. Platform-gated source blocks remain in the inventory.
+/// List hidden re-exports on every platform, except those requiring `__internal-test-hooks`.
 fn non_test_hidden_exports(source: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = source;
@@ -1971,8 +1966,8 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         "read_stub_manifest",
     ];
     // Hidden items the facade defines itself rather than re-exporting from the engine. The
-    // there, is reachable only as `pyo3_bindgen::publication::ExitClass`, and must not
-    // reappear in the engine.
+    // facade owns exit classification, so `ExitClass` lives there, is reachable only as
+    // `pyo3_bindgen::publication::ExitClass`, and must not reappear in the engine.
     const FACADE_OWNED: [&str; 1] = ["ExitClass"];
     const FACADE_TEST_ONLY: [&str; 3] =
         ["PublicationPlan", "PublicationPolicy", "PublicationSession"];
@@ -2047,8 +2042,7 @@ fn hidden_public_surface_is_pinned_and_excludes_test_hooks() {
         );
     }
 
-    // Apart from its own items, the facade omits the engine-only publication target types and
-    // the test-gated plan and session types, and adds no other engine re-exports.
+    // Only the facade-owned names may be absent from the engine.
     let facade_only: Vec<_> = facade_hidden
         .iter()
         .filter(|name| !engine_hidden.contains(name) && !FACADE_OWNED.contains(&name.as_str()))

@@ -1,4 +1,4 @@
-//! Paired Rust/analysis orchestration over the ordinary facade session.
+//! Coordinate Rust output and analysis JSON delivery in one session.
 
 use super::{
     AnalysisDeliveryState, AnalysisOperationFailure, ArtifactStatus, ArtifactUpdate, ExitClass,
@@ -38,7 +38,7 @@ impl AnalysisRequest {
         )
     }
 
-    /// Freeze all four target roles and acquire one ordered engine lock set.
+    /// Validate the request, secure its four destinations, and start a session.
     ///
     /// # Errors
     ///
@@ -75,7 +75,7 @@ impl AnalysisRequest {
         }
     }
 
-    /// Reject without writing, retaining provisional target spellings.
+    /// Reject without writing and retain the requested targets.
     pub fn reject(self, primary: AnalysisOperationFailure) -> AnalysisOutcome {
         AnalysisOutcome::failed(
             primary,
@@ -150,15 +150,15 @@ impl AnalysisCheck {
     pub const fn output(&self) -> ArtifactStatus {
         self.output
     }
-    /// Status of the analysis sidecar.
+    /// Status of the generated analysis JSON file.
     #[must_use]
     pub const fn analysis(&self) -> ArtifactStatus {
         self.analysis
     }
 }
 
-/// A single paired delivery/check attempt, with the engine's full lock set held.
-/// Failed actual attempts are retained automatically; wrong-mode/repeated calls preserve them.
+/// Holds the engine lock set for a paired delivery or check. Repeated calls and wrong-mode
+/// calls preserve the last failed attempt.
 #[derive(Debug)]
 pub struct AnalysisSession {
     base: Session,
@@ -187,7 +187,7 @@ impl AnalysisSession {
     pub fn output_path(&self) -> Option<PathBuf> {
         self.base.output_path()
     }
-    /// Copy the frozen analysis sidecar path.
+    /// Copy the frozen destination path for the analysis JSON file.
     pub fn analysis_path(&self) -> Option<PathBuf> {
         self.base.inner.targets().analysis().map(Path::to_owned)
     }
@@ -256,8 +256,8 @@ impl AnalysisSession {
         self.remember(failure.map_or(Ok(()), Err))
     }
 
-    /// Deliver canonical Rust first, using the requested replacement/unchanged policy, then analysis.
-    /// Any primary failure prevents sidecar publication; reports remain independently recoverable.
+    /// Deliver canonical Rust first, using the requested replacement/unchanged policy, then the analysis JSON file.
+    /// Any primary failure prevents writing the analysis JSON file; reports remain independently recoverable.
     ///
     /// # Errors
     ///
@@ -506,7 +506,7 @@ impl AnalysisOutcome {
         }
     }
 
-    /// Stable command exit classification, including partial sidecar publication.
+    /// Stable command exit classification, including partial delivery of the analysis JSON file.
     #[must_use]
     pub fn exit_class(&self) -> ExitClass {
         if self.inner.failure.is_some()
@@ -536,7 +536,7 @@ impl AnalysisOutcome {
     pub fn output_update(&self) -> Option<ArtifactUpdate> {
         self.inner.legacy.output_update()
     }
-    /// Final delivery evidence for the analysis sidecar.
+    /// Delivery state of the requested analysis JSON file.
     #[must_use]
     pub fn analysis_delivery(&self) -> &AnalysisDeliveryState {
         &self.inner.analysis

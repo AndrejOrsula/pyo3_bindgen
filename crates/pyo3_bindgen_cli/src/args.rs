@@ -14,59 +14,59 @@ pub(crate) const DEFAULT_MAX_IR_BYTES: usize = 64 * 1024 * 1024;
 #[command(
     author,
     version,
-    about,
-    before_help = "Example:\n  pyo3_bindgen -m math --root math.sqrt -o bindings.rs\n\nLive generation imports and executes trusted Python modules."
+    about = "Generate Rust bindings for Python modules",
+    before_help = "Example:\n  pyo3_bindgen -m math --root math.sqrt -o bindings.rs\n\nLive mode runs Python. Use trusted modules only. `--ir` runs no Python."
 )]
 pub struct CliArgs {
     #[command(flatten)]
     args: Args,
     #[arg(long, default_value_t = DEFAULT_MAX_IR_BYTES, help_heading = "Input")]
-    /// Maximum raw external-IR input size in bytes.
+    /// Maximum external-IR bytes.
     max_ir_bytes: usize,
     #[arg(long, conflicts_with = "ir", help_heading = "Validation")]
-    /// Fail when optional live submodule or dependency discovery is incomplete.
+    /// Fail on incomplete live submodule or dependency discovery.
     strict_completeness: bool,
     #[arg(long, conflicts_with = "check", help_heading = "Output")]
-    /// Retain and synchronize byte-identical output files instead of replacing them.
+    /// Sync without replacing identical Rust output.
     write_if_changed: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Add typed call builders whose unused optional arguments keep Python defaults.
+    /// Generate typed builders. Omitted arguments use Python defaults.
     call_builders: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Map explicitly declared Python None to checked Rust unit.
+    /// Map explicit Python `None` annotations to checked Rust `()`.
     explicit_none: bool,
     #[cfg(feature = "numpy")]
     #[arg(long, help_heading = "Generation")]
-    /// Lower supported `NumPy` dtype and fixed-rank annotations when the numpy feature is enabled.
+    /// Map supported `NumPy` dtypes and fixed-rank annotations.
     typed_numpy: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Lower supported finite Literal and scalar-union annotations.
+    /// Map supported finite `Literal` and scalar unions.
     literal_unions: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Emit explicitly named entries for retained correlated overload signatures.
+    /// Give retained correlated overloads separate Rust names.
     overloads: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Emit task helpers for retained awaited-return metadata.
+    /// Generate typed `Task` helpers for retained awaits. Requires a running event loop.
     async_adapters: bool,
     #[arg(long, help_heading = "Generation")]
     /// Map retained `Flag` enum values.
     flag_enum_values: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Map retained values for open integer and external-IR string enums
+    /// Map open integer enums. External IR also supports open string enums.
     ///
-    /// Live `StrEnum` declarations retain class identity and use the ordinary fallback
+    /// Live `StrEnum` keeps class identity and uses the ordinary fallback.
     open_enum_values: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Resolve imported enum aliases to their canonical definition identity.
+    /// Resolve imported enum aliases to the enums they name.
     enum_alias_identity: bool,
     #[arg(long, help_heading = "Generation")]
-    /// Emit nested Python classes under their canonical owner hierarchy.
+    /// Emit nested classes under their defining Python classes.
     nested_classes: bool,
     #[arg(long, action = clap::ArgAction::Append, help_heading = "Selection")]
-    /// Select an exact qualified Python symbol; repeat for more roots (after full acquisition)
+    /// Select by exact Python path after loading the source. Repeat for each root.
     root: Vec<String>,
     #[arg(long, requires = "root", value_enum, help_heading = "Selection")]
-    /// Handle referenced local types by inclusion (default) or explained dynamic fallback.
+    /// Include local referenced types (default). `dynamic` uses Python objects and reports each fallback.
     referenced_types: Option<ReferencedTypeArg>,
     #[command(flatten)]
     analysis: AnalysisArgs,
@@ -132,22 +132,22 @@ enum ReferencedTypeArg {
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct AnalysisArgs {
     #[arg(long, requires = "root", value_parser = crate::args::FilePath, help_heading = "Analysis")]
-    /// Write the semantic manifest to this file; may accompany analysis output.
+    /// Write a semantic manifest. Can be combined with `--analysis`.
     pub(crate) semantic_manifest: Option<PathBuf>,
     #[arg(long, value_parser = crate::args::FilePath, help_heading = "Analysis")]
-    /// Write the version-1 analysis sidecar to this file; stdout remains Rust only.
+    /// Write type analysis as JSON. Stdout stays Rust.
     pub(crate) analysis: Option<PathBuf>,
     #[arg(long, requires = "analysis", help_heading = "Analysis")]
-    /// Inclusive sidecar byte limit, including its newline [default: 67108864]
+    /// Maximum file bytes, including final newline [default: 67108864]
     pub(crate) max_analysis_bytes: Option<usize>,
     #[arg(long, help_heading = "Validation")]
-    /// Maximum canonical positions bearing selected fallback reasons; zero permits none.
+    /// Maximum fallback positions. Zero allows none.
     pub(crate) precision_budget: Option<usize>,
     #[arg(long, requires = "precision_budget", help_heading = "Validation")]
-    /// Select an exact stable reason code; repeat to replace the default fallback set.
+    /// Stable reason codes. Repeat to replace the defaults.
     pub(crate) precision_reason: Vec<String>,
     #[arg(long, requires = "precision_budget", help_heading = "Validation")]
-    /// Select a canonical symbol, prefix.*, or *; repeat, and every pattern must match.
+    /// Match canonical symbols, `prefix.*` descendants, or `*` for all. Each pattern must match a symbol.
     pub(crate) precision_symbol: Vec<String>,
 }
 
@@ -214,88 +214,74 @@ impl AnalysisArgs {
 #[command(author, version, about)]
 pub struct Args {
     #[arg(short='m', long="module-name", required_unless_present="ir", num_args=1.., help_heading = "Input")]
-    /// Name of the Python module for which to generate the bindings.
+    /// Python modules to generate.
     pub module_names: Vec<String>,
     #[arg(long, conflicts_with = "module_names", value_parser = crate::args::FilePath, help_heading = "Input")]
-    /// Path to a JSON `SchemaIr` file to drive generation instead of live introspection.
+    /// Generate from a JSON `SchemaIr` file without Python.
     pub ir: Option<PathBuf>,
     #[arg(short, long, conflicts_with = "output_dir", value_parser = crate::args::FilePath, help_heading = "Output")]
-    /// Name of the output file to which to write the bindings [default: STDOUT]
+    /// Write bindings here [default: STDOUT]
     pub output: Option<PathBuf>,
     #[arg(long, conflicts_with = "output", value_parser = crate::args::FilePath, help_heading = "Output")]
-    /// Directory in which to write bindings.rs.
+    /// Write `bindings.rs` here.
     pub output_dir: Option<PathBuf>,
     #[arg(long, value_parser = crate::args::FilePath, help_heading = "Output")]
-    /// Name of the JSON report file to write.
+    /// Write a JSON report.
     pub report: Option<PathBuf>,
     #[arg(long, help_heading = "Validation")]
-    /// Fail if generated output differs from the existing output file.
+    /// Fail if the existing file differs.
     pub check: bool,
     #[arg(long, help_heading = "Validation")]
-    /// Fail if generation emits any warning.
+    /// Fail on any generation warning.
     pub deny_warnings: bool,
     #[arg(long, help_heading = "Validation")]
-    /// Fail if generation emits more warnings than this budget.
+    /// Fail if warnings exceed this budget.
     pub warning_budget: Option<usize>,
     #[arg(long, conflicts_with = "ir", help_heading = "Selection")]
-    /// Include private Python attributes during introspection (live-introspection only;
-    /// the --ir path emits exactly the members present in the schema)
+    /// Include private Python attributes.
     pub include_private: bool,
     #[arg(long = "no-traverse-submodules", help_heading = "Selection")]
-    /// Do not recursively traverse Python submodules.
+    /// Skip recursive submodule inspection.
     pub no_traverse_submodules: bool,
     #[arg(
         long = "blocklist-name",
         conflicts_with = "ir",
         help_heading = "Selection"
     )]
-    /// Replace the default blocklisted Python attribute names (live-introspection only;
-    /// the --ir path emits exactly the members present in the schema)
+    /// Replace blocked attribute names. Repeat to add names.
     pub blocklist_names: Vec<String>,
     #[arg(
         long = "no-deduplicate-inherited-members",
         conflicts_with = "ir",
         help_heading = "Generation"
     )]
-    /// Disable deduplication of inherited members: redeclare every inherited member on
-    /// each subclass (the historical, larger output). By default, inherited members are
-    /// shared through `*Methods` supertrait bounds wherever that shrinks the output
-    /// (live-introspection only; the --ir path always emits the deduplicated model)
+    /// Redeclare inherited members in each subclass. External IR stays deduplicated.
     pub no_deduplicate_inherited_members: bool,
     #[arg(long = "no-inherent-forwarders", help_heading = "Generation")]
-    /// Omit the inherent `pub fn` forwarders on deduplicated-model newtypes: own and
-    /// inherited members are then reached only through the `*Methods` traits (bring the
-    /// trait into scope and call `obj.name(py)`). A large size reduction for wide
-    /// hierarchies; applies to the --ir path and the deduplicated live-introspection path.
+    /// Omit inherent `pub fn` forwarders on deduplicated newtypes. Import `*Methods` and call `obj.name(py)`.
+    /// Smaller output for wide hierarchies.
     pub no_inherent_forwarders: bool,
     #[arg(
         long = "lenient-ir",
         conflicts_with = "module_names",
         help_heading = "Generation"
     )]
-    /// Accept flag/open external-IR enums without a per-enum `plain_mirror` opt-in,
-    /// emitting plain mirror enums with the flag/open semantics dropped. External-IR path only.
+    /// Accept external flag/open enums without `plain_mirror`. Their semantics are lost.
     pub lenient_ir: bool,
     #[arg(
         long = "enum-class-fallback",
         conflicts_with = "module_names",
         help_heading = "Generation"
     )]
-    /// Emit an owning Python object wrapper for any external-IR enum that cannot be
-    /// represented as a Rust mirror enum (colliding/unrepresentable member idents, a
-    /// dangling alias target, or no members), instead of aborting generation. References
-    /// to the enum then lower to the owning newtype and `set[E]` lowers to `Bound<PySet>`
-    /// rather than `HashSet<E>`. External-IR path only.
+    /// Wrap external enums with invalid or colliding names, dangling aliases, or no members.
+    /// References use newtypes. `set[E]` uses `Bound<PySet>`.
     pub enum_class_fallback: bool,
     #[arg(
         long = "enum-string-backed",
         conflicts_with = "module_names",
         help_heading = "Generation"
     )]
-    /// Treat external-IR mirror enums as string-backed: their Python representation is the
-    /// member string (e.g. Blender RNA enum properties like `obj.rotation_mode == 'XYZ'`),
-    /// not a Python `enum.Enum` class. Enums then round-trip via their string value instead
-    /// of importing a Python enum class that does not exist. External-IR path only.
+    /// Use string-backed external mirror enums. Values round-trip without a Python class.
     pub enum_string_backed: bool,
 }
 
@@ -448,13 +434,22 @@ mod tests {
     }
 
     #[test]
-    fn typed_numpy_appears_in_process_help() {
+    fn help_lists_supported_type_options() {
         let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
-            .expect_err("help request returns a rendered Clap error");
-        assert_eq!(
-            help.to_string().contains("--typed-numpy"),
-            cfg!(feature = "numpy")
-        );
+            .unwrap_err()
+            .to_string();
+        for flag in [
+            "--literal-unions",
+            "--overloads",
+            "--async-adapters",
+            "--flag-enum-values",
+            "--open-enum-values",
+            "--enum-alias-identity",
+            "--nested-classes",
+        ] {
+            assert!(help.contains(flag), "missing {flag} in {help}");
+        }
+        assert_eq!(help.contains("--typed-numpy"), cfg!(feature = "numpy"));
     }
 
     #[test]
@@ -470,13 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn literal_unions_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
-            .expect_err("help request returns a rendered Clap error");
-        assert!(help.to_string().contains("--literal-unions"));
-    }
-
-    #[test]
     fn overloads_is_a_private_process_opt_in() {
         let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
             .expect("default external IR arguments parse");
@@ -486,13 +474,6 @@ mod tests {
             CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json", "--overloads"])
                 .expect("overload policy parses for external IR");
         assert!(explicit.overloads);
-    }
-
-    #[test]
-    fn overloads_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
-            .expect_err("help request returns a rendered Clap error");
-        assert!(help.to_string().contains("--overloads"));
     }
 
     #[test]
@@ -507,13 +488,6 @@ mod tests {
         assert!(explicit.async_adapters);
         let parts = explicit.into_parts();
         assert!(parts.generation_options.async_adapters());
-    }
-
-    #[test]
-    fn async_adapters_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
-            .expect_err("help request returns a rendered Clap error");
-        assert!(help.to_string().contains("--async-adapters"));
     }
 
     #[test]
@@ -560,16 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn enum_value_family_flags_appear_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
-            .expect_err("help request returns a rendered Clap error");
-        let help = help.to_string();
-        assert!(help.contains("--flag-enum-values"));
-        assert!(help.contains("--open-enum-values"));
-        assert!(help.contains("--enum-alias-identity"));
-    }
-
-    #[test]
     fn nested_classes_is_a_private_process_opt_in() {
         let default = CliArgs::try_parse_from(["pyo3_bindgen", "--ir", "schema.json"])
             .expect("default external IR arguments parse");
@@ -588,13 +552,6 @@ mod tests {
             ])
             .is_ok()
         );
-    }
-
-    #[test]
-    fn nested_classes_appears_in_process_help() {
-        let help = CliArgs::try_parse_from(["pyo3_bindgen", "--help"])
-            .expect_err("help request returns a rendered Clap error");
-        assert!(help.to_string().contains("--nested-classes"));
     }
 
     #[test]

@@ -17,18 +17,18 @@ const errorBox = document.getElementById('load-error');
 function fail(message) {
   loading.hidden = true;
   examples.hidden = true;
-  errorBox.textContent = `The curated examples are unavailable right now. Reload the page to try again. ${message}`;
+  errorBox.textContent = `Could not load examples: ${message} Reload to try again.`;
   errorBox.hidden = false;
 }
 
 function validateManifest(manifest) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-    throw new Error('The curated examples file has an unsupported format.');
+    throw new Error('The curated examples file uses an unsupported format.');
   }
   if (!manifest.generator || typeof manifest.generator.version !== 'string' ||
       typeof manifest.generator.pyo3 !== 'string' || typeof manifest.generator.source_sha256 !== 'string' ||
       !/^[a-f0-9]{64}$/.test(manifest.generator.source_sha256) || typeof manifest.python !== 'string') {
-    throw new Error('The curated examples file is missing generator provenance.');
+    throw new Error('The curated examples file is missing generator, Python, or source hash details.');
   }
   if (!Array.isArray(manifest.examples) || manifest.examples.length !== EXPECTED_IDS.length ||
       manifest.examples.some((example, index) => !example || example.id !== EXPECTED_IDS[index])) {
@@ -100,7 +100,7 @@ function renderExample(example, manifest) {
   const liveLink = document.createElement('a');
   liveLink.className = 'curated-live-link';
   liveLink.href = `../#example=${encodeURIComponent(example.id)}`;
-  liveLink.textContent = `Try ${example.title} live`;
+  liveLink.textContent = `Open ${example.title} in the editor`;
   const metadata = document.createElement('div');
   metadata.className = 'metadata';
   for (const [label, value] of [
@@ -119,10 +119,7 @@ function renderExample(example, manifest) {
   download.className = 'download';
   download.href = ARCHIVES[example.id];
   download.download = `${example.id}.zip`;
-  download.textContent = 'Download pinned starter';
-  const optionTitle = document.createElement('p');
-  optionTitle.className = 'metadata';
-  optionTitle.textContent = 'Generation options';
+  download.textContent = 'Download crate';
   const optionList = document.createElement('ul');
   optionList.className = 'option-list';
   for (const option of example.options) {
@@ -133,13 +130,13 @@ function renderExample(example, manifest) {
   const details = document.createElement('details');
   details.className = 'generation-details';
   const detailsLabel = document.createElement('summary');
-  detailsLabel.textContent = 'Provenance and generation options';
-  details.append(detailsLabel, metadata, optionTitle, optionList);
+  detailsLabel.textContent = 'Provenance and options';
+  details.append(detailsLabel, metadata, optionList);
   const result = document.createElement('div');
   result.className = 'result';
   const resultItem = document.createElement('div');
   const resultTitle = document.createElement('h4');
-  resultTitle.textContent = 'Expected result';
+  resultTitle.textContent = 'Output';
   const resultValue = document.createElement('pre');
   resultValue.textContent = example.expected_output;
   resultItem.append(resultTitle, resultValue);
@@ -150,13 +147,13 @@ function renderExample(example, manifest) {
   columns.className = 'columns';
   const left = document.createElement('div');
   left.className = 'column';
-  left.append(codeCard('Python input', example.python, 'python'));
+  left.append(codeCard('Python', example.python, 'python'));
   const limits = document.createElement('section');
   limits.className = 'card';
   const limitsHeader = document.createElement('div');
   limitsHeader.className = 'card-head';
   const limitsTitle = document.createElement('h3');
-  limitsTitle.textContent = 'Limitations';
+  limitsTitle.textContent = 'Limits';
   limitsHeader.append(limitsTitle);
   const list = document.createElement('ul');
   list.className = 'limitations';
@@ -170,16 +167,14 @@ function renderExample(example, manifest) {
 
   const right = document.createElement('div');
   right.className = 'column';
-  right.append(codeCard('Complete generated Rust', example.rust, 'rust', 'generated-rust'));
+  right.append(codeCard('Rust bindings', example.rust, 'rust', 'generated-rust'));
   const callCard = document.createElement('section');
   callCard.className = 'card';
   const callHead = document.createElement('div');
   callHead.className = 'card-head';
   const callTitle = document.createElement('h3');
-  callTitle.textContent = 'Runnable Rust call';
-  const callLanguage = document.createElement('span');
-  callLanguage.textContent = 'Consumer example';
-  callHead.append(callTitle, callLanguage);
+  callTitle.textContent = 'Rust example';
+  callHead.append(callTitle);
   const call = document.createElement('pre');
   call.className = 'code call-code';
   call.tabIndex = 0;

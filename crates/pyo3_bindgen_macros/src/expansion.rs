@@ -13,17 +13,11 @@ use pyo3::types::{PyAnyMethods, PyDict, PyString};
 /// Introspect the requested module and generate its bindings, mapping any engine error
 /// to a call-site-spanned [`syn::Error`].
 pub(crate) fn expand(args: &Args) -> syn::Result<proc_macro2::TokenStream> {
-    // On Unix, best-effort: (re)load libpython's symbols globally so C-extension modules
-    // can resolve them. A failure here is NOT fatal — many modules (builtins, pure-Python
-    // packages) need no global libpython symbols; if the requested module genuinely needs
-    // them, the introspection below fails with its own call-site-located error. Surface
-    // the preload failure as a warning rather than swallowing it silently or aborting.
+    // Unix C extensions may need global libpython symbols. Pure Python modules
+    // can still load after a preload warning. Failed imports report their own errors.
     #[cfg(unix)]
     if let Err(err) = utils::try_load_libpython_symbols() {
-        // On PyPy/GraalPy this global-symbol preload is inapplicable and fails on every
-        // call, so a warning there is pure noise on every macro expansion rather than a
-        // signal of a real problem. Surface it only on interpreters where it is
-        // meaningful (CPython).
+        // PyPy and GraalPy always reject this CPython-specific preload.
         #[cfg(not(any(PyPy, GraalPy)))]
         eprintln!("warning: pyo3_bindgen: failed to preload libpython symbols: {err}");
         #[cfg(any(PyPy, GraalPy))]

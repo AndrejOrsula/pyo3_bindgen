@@ -59,8 +59,8 @@ impl SymbolKind {
 
 /// Convert one Python identifier into the canonical Rust identifier for its role.
 ///
-/// Definitions, references, and collision validation must all cross this seam so a
-/// fallback rename cannot drift between them.
+/// Use the same spelling for definitions, references, and collision checks so a fallback
+/// rename stays consistent.
 #[must_use]
 pub(crate) fn rust_ident(name: &Ident, kind: SymbolKind) -> Option<syn::Ident> {
     if let Ok(ident) = name.try_into() {
@@ -78,9 +78,8 @@ pub(crate) fn rust_ident(name: &Ident, kind: SymbolKind) -> Option<syn::Ident> {
 /// Resolve a Python path to the path emitted in Rust.
 ///
 /// Every prefix segment names a generated module; only the final segment uses the
-/// caller-provided item kind. Keeping definition and reference lowering behind this
-/// seam prevents a sanitized definition (for example, `pkg.Self` -> `pkg::s_Self`)
-/// from being referenced under its raw, invalid Python spelling.
+/// caller-provided item kind. This also maps references to a sanitized definition (for
+/// example, `pkg.Self` -> `pkg::s_Self`) instead of its invalid Python spelling.
 #[must_use]
 pub(crate) fn rust_path(path: &Path, final_kind: SymbolKind) -> Option<Path> {
     let final_index = path.len().checked_sub(1)?;

@@ -72,8 +72,6 @@ impl DocumentationFixture {
             fixture.0.join("scripts/check-docs.sh"),
         )
         .unwrap();
-        fixture.write("public-fixture.md", "# Plan\n");
-        fixture.write("public-fixture.md", "# Fixture guide\n");
         fixture.write(
             "Cargo.toml",
             "[workspace.package]\nversion = \"0.6.0\"\nrepository = \"https://github.com/AndrejOrsula/pyo3_bindgen\"\n",
@@ -82,7 +80,7 @@ impl DocumentationFixture {
         fixture.write("docs/nested/contract.md", "# Contract\n");
         fixture.write(
             "docs/README.md",
-            "[Plan](../public-fixture.md)\n[Guide](../public-fixture.md)\n[Overview](../README.md)\n[Contract](nested/contract.md)\n",
+            "[Overview](../README.md)\n[Contract](nested/contract.md)\n",
         );
         fixture
     }
@@ -178,7 +176,7 @@ fn documentation_contract_covers_nested_new_files_and_root_links() {
     );
     fs::remove_file(fixture.0.join("docs/nested/unfinished.md")).unwrap();
 
-    fixture.write("README.md", "[Missing](deleted-public-fixture.md)\n");
+    fixture.write("README.md", "[Missing](deleted-guide.md)\n");
     let broken = fixture.check();
     assert!(
         !broken.status.success(),
@@ -203,11 +201,47 @@ fn documentation_contract_covers_nested_new_files_and_root_links() {
         "documentation error should report a repository escape\nstderr:\n{}",
         String::from_utf8_lossy(&escaped.stderr)
     );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = fixture.0.with_extension("md");
+        fs::write(&outside, "# Outside\n").unwrap();
+        let link = fixture.0.join("external-link");
+        symlink(&outside, &link).unwrap();
+        fixture.write("README.md", "[Outside](external-link)\n");
+        let symlink_escaped = fixture.check();
+        fs::remove_file(link).unwrap();
+        fs::remove_file(outside).unwrap();
+        assert!(
+            !symlink_escaped.status.success(),
+            "a README symlink target outside the repository should fail validation\nstderr:\n{}",
+            String::from_utf8_lossy(&symlink_escaped.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&symlink_escaped.stderr)
+                .contains("local link escapes repository"),
+            "documentation error should report a symlink escape\nstderr:\n{}",
+            String::from_utf8_lossy(&symlink_escaped.stderr)
+        );
+    }
 }
 
 #[test]
-fn workspace_source_links_use_the_current_release_tag_and_existing_paths() {
+fn readme_links_resolve_in_the_checkout_and_versioned_urls_keep_release_tag() {
     let fixture = DocumentationFixture::new();
+    fixture.write(
+        "README.md",
+        "[Contract](docs/nested/contract.md#contract)\n",
+    );
+    let relative = fixture.check();
+    assert!(
+        relative.status.success(),
+        "a relative README link to a same-checkout file and heading should pass\nstderr:\n{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+
     fixture.write(
         "README.md",
         "[Contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0/docs/nested/contract.md#contract)\n",
@@ -265,15 +299,48 @@ fn workspace_source_links_use_the_current_release_tag_and_existing_paths() {
             "[Malformed](https://github.com/AndrejOrsula/pyo3_bindgen/blob/v0.6.0)\n",
             "incomplete workspace source URL",
         ),
-        (
-            "published relative workspace path",
-            "[Contract](docs/nested/contract.md#contract)\n",
-            "published README workspace paths must use a versioned repository URL",
-        ),
     ];
     for (case, markdown, diagnostic) in invalid_links {
         assert_readme_link_fails_with(&fixture, markdown, diagnostic, case);
     }
+}
+
+#[test]
+fn repository_root_links_resolve_from_nested_markdown() {
+    let fixture = DocumentationFixture::new();
+    fixture.write(
+        "docs/nested/contract.md",
+        "# Contract\n\n[Relative](contract.md#contract)\n[Repository root](/docs/nested/contract.md#contract)\n",
+    );
+    let valid = fixture.check();
+    assert!(
+        valid.status.success(),
+        "relative and repository-root links from nested Markdown should resolve\nstderr:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    fixture.write(
+        "docs/nested/contract.md",
+        "[Missing heading](/docs/nested/contract.md#missing)\n",
+    );
+    let missing_heading = fixture.check();
+    assert!(
+        !missing_heading.status.success()
+            && String::from_utf8_lossy(&missing_heading.stderr)
+                .contains("missing Markdown heading anchor"),
+        "repository-root links should validate heading anchors\nstderr:\n{}",
+        String::from_utf8_lossy(&missing_heading.stderr)
+    );
+
+    fixture.write("docs/nested/contract.md", "[Escaped](%2F%2Foutside.md)\n");
+    let authority = fixture.check();
+    assert!(
+        !authority.status.success()
+            && String::from_utf8_lossy(&authority.stderr)
+                .contains("repository-root link must not use a network-path authority"),
+        "decoded multiple leading slashes should be rejected\nstderr:\n{}",
+        String::from_utf8_lossy(&authority.stderr)
+    );
 }
 
 #[test]
@@ -286,7 +353,7 @@ fn explicit_html_anchors_work_but_code_examples_do_not_define_anchors_or_links()
     );
     fixture.write(
         "docs/README.md",
-        "[Plan](../public-fixture.md)\n[Guide](../public-fixture.md)\n[Overview](../README.md)\n[Contract](nested/contract.md)\n[Usage](USAGE.md)\n",
+        "[Overview](../README.md)\n[Contract](nested/contract.md)\n[Usage](USAGE.md)\n",
     );
     fixture.write(
         "README.md",

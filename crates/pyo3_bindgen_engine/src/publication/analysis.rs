@@ -218,7 +218,7 @@ impl PublicationPlan {
 }
 
 impl PublicationSession {
-    /// Check the sidecar under all session locks and identity checks.
+    /// Check the analysis JSON under all session locks and identity checks.
     /// Retain a verified receipt only when current bytes also satisfy caller policy.
     ///
     /// # Errors
@@ -248,7 +248,7 @@ impl PublicationSession {
         Ok((status, state))
     }
 
-    /// Publish the sidecar using the session's complete lock and identity set.
+    /// Publish the analysis JSON using the session's complete lock and identity set.
     /// Higher-level facade sessions enforce ordering and pairing with the Rust artifact.
     pub fn publish_analysis(&self, artifact: &TextArtifact) -> AnalysisPublicationAttempt {
         let span = tracing::info_span!(

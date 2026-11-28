@@ -1,8 +1,5 @@
-//! Base command request, publication session, and outcome implementation.
-//!
-//! The engine retains path identity, ordered locks, revalidation, atomic replacement, and
-//! durability policy. Callers retain generation, diagnostics, and command policy. This interface
-//! uses CLI durability semantics; it does not change direct artifact writers or `Codegen::build`.
+//! Build generation requests and apply CLI publication policy. Direct writers and
+//! `Codegen::build` keep their behavior.
 
 use super::engine;
 use std::fs::File;
@@ -16,7 +13,7 @@ use super::{
 use engine::{ArtifactStatus, ArtifactUpdate, GenerationReport, RustArtifact, TextArtifact};
 use std::path::Path;
 
-/// An owned command request, before path validation or lock acquisition.
+/// A command request for generation and output delivery.
 #[derive(Debug)]
 pub struct Request {
     pub(super) ir: Option<PathBuf>,
@@ -53,7 +50,7 @@ impl Request {
         self
     }
 
-    /// Add coordinated delivery of the checked analysis sidecar through an additive session.
+    /// Add coordinated delivery of the checked analysis JSON file through an analysis session.
     /// Select any conditional Rust-file policy before calling this method.
     pub fn with_analysis(self, path: impl Into<PathBuf>) -> AnalysisRequest {
         AnalysisRequest::new(self, path.into())
@@ -80,7 +77,7 @@ impl Request {
         Ok(())
     }
 
-    /// Validate the request, freeze target identities, and acquire the engine's ordered locks.
+    /// Validate the request, secure its output paths, and start a publication session.
     ///
     /// # Errors
     ///
@@ -112,7 +109,7 @@ impl Request {
         }
     }
 
-    /// Reject a request without filesystem effects, preserving provisional target spellings.
+    /// Reject a request without filesystem effects and retain its requested targets.
     pub fn reject(self, primary: OperationFailure) -> Outcome {
         Outcome::failed(primary, self.provisional_state())
     }

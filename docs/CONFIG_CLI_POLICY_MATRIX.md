@@ -1,14 +1,14 @@
 <!-- policy-matrix: format=markdown-table; row-identity=Index; one-control-per-row=true -->
 
-# Configuration, CLI, Macro, and Consumer Policy Matrix
+<a id="configuration-cli-macro-and-consumer-policy-matrix"></a>
 
-This is the indexed policy source for the public `Config` fields, the CLI, the
-procedural macro, names that generated code requires from its consumer, and
-workspace-internal controls that are published but unsupported for consumers.
-Each row has one control and one exact behavior statement. `Source-mode applicability` is `live`, `external-ir`, `both`, or `n/a`; `none` is an
-explicit empty conflict or dependency entry.
+# Configuration and CLI options
 
-## Indexed policy rows
+`live` runs Python. `external-ir` reads JSON. `both` supports either source.
+
+<a id="indexed-policy-rows"></a>
+
+## Options and defaults
 
 | Index | Kind | Control | Aliases | Behavior | Owner | Default | Source-mode applicability | Conflicts | Generated consumer dependency |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -73,56 +73,48 @@ explicit empty conflict or dependency entry.
 | CLI-037 | cli-flag | `--open-enum-values` | none | Map supported open integer or string enum values with checked conversion. | `pyo3_bindgen_cli::args::CliArgs` | `false` | both | none | none |
 | CLI-038 | cli-flag | `--enum-alias-identity` | none | Resolve imported enum lookup names to their canonical definition before mapping containers and selection. | `pyo3_bindgen_cli::args::CliArgs` | `false` | both | none | none |
 | CLI-039 | cli-flag | `--nested-classes` | none | Preserve nested Python owners and emit wrappers in a companion Rust namespace. | `pyo3_bindgen_cli::args::CliArgs` | `false` | both | none | none |
-| MACRO-001 | macro-policy | `feature:macros` | none | When enabled, re-export `import_python!` from the facade; the feature does not expose any `Config` controls through the macro. | `pyo3_bindgen::Cargo.toml` | disabled | n/a | none | none |
-| MACRO-002 | macro-policy | `import_python!("module")` | none | Accept exactly one string literal and introspect that module at compile time with `Codegen::default`; this executes trusted Python imports and introspection with compiler-process privileges, so use it only for trusted environments; failures become a call-site `compile_error!`, and the invocation has no external-IR mode or Config override. Cargo reruns the expansion when an imported `.py` file of the requested top-level package or the compile-time `PYTHONPATH`/`PYTHONHOME` changes; other inputs are untracked. With `PYO3_BUILD_EXTENSION_MODULE` set, even to an empty value, the macro reports a call-site `compile_error!`. | `pyo3_bindgen_macros::import_python` | not invoked | live | requires `feature:macros` | generated output still requires the consumer dependency rows below |
-| DEP-001 | consumer-dependency | `generated ::pyo3` | none | Generated bindings always reference the consumer's `pyo3` crate directly, so the consumer declares the compatible `pyo3` dependency itself. | `pyo3_bindgen_engine::syntax` | required | both | none | `pyo3 = "0.30"` directly in the consumer |
+| MACRO-001 | macro-policy | `feature:macros` | none | Re-export `import_python!` from the facade; the macro exposes no `Config` controls. | `pyo3_bindgen::Cargo.toml` | disabled | n/a | none | none |
+| MACRO-002 | macro-policy | `import_python!("module")` | none | Takes one string literal and inspects it at compile time with `Codegen::default`. Imports trusted Python with compiler privileges; use only in trusted environments. Failures become call-site `compile_error!`; there is no external-IR mode or `Config` override. Cargo reruns for requested package `.py` files and compile-time `PYTHONPATH`/`PYTHONHOME` changes; other inputs are untracked. If `PYO3_BUILD_EXTENSION_MODULE` is set, even empty, expansion fails. | `pyo3_bindgen_macros::import_python` | not invoked | live | requires `feature:macros` | generated output still requires the consumer dependency rows below |
+| DEP-001 | consumer-dependency | `generated ::pyo3` | none | Bindings reference the consumer's `pyo3` crate; declare a compatible dependency. | `pyo3_bindgen_engine::syntax` | required | both | none | `pyo3 = "0.30"` directly in the consumer |
 | DEP-002 | consumer-dependency | `feature:numpy -> ::numpy::PyUntypedArray` | none | With generator feature `numpy`, map unknown-dtype `numpy.ndarray` annotations to `::numpy::PyUntypedArray`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `numpy = "0.30"` directly in the consumer |
 | DEP-003 | consumer-dependency | `feature:num-complex -> ::num_complex::Complex64` | none | With generator feature `num-complex`, map Python `complex` annotations to `::num_complex::Complex64`. | `pyo3_bindgen_engine::typing::into_rs` | feature disabled | both | none | `num-complex = "0.4"` directly in the consumer and PyO3 feature `num-complex` |
-| INT-001 | workspace-internal | `feature:__internal-test-hooks` | none | Workspace-internal only, and unsupported for consumers; the leading underscores follow the Cargo convention for a private feature: it exposes publication fault injection and the lock-owner counter, so enabling it lets a caller fail the next real publication on its thread. A default build compiles neither the hooks nor their state. The CLI requests it through a dev-dependency on the facade, which keeps it out of the binary the CLI publishes. | `pyo3_bindgen_engine::publication`; re-exported by `pyo3_bindgen` | feature disabled | both | none | none; never enable it in a consumer |
+| INT-001 | workspace-internal | `feature:__internal-test-hooks` | none | Reserved for workspace tests; unsupported for consumers. | `pyo3_bindgen_engine::publication`; re-exported by `pyo3_bindgen` | feature disabled | both | none | never enable it in a consumer |
 
 ## Symbol selection and semantic manifest
 
-The engine and facade expose `selection::SelectionOptions::new(roots)` and
-`ReferencedTypes::{Include, Dynamic}`. `with_referenced_types(policy)` replaces the
-inclusion default; `roots()` and `referenced_types()` inspect the requested values.
-`Codegen::with_selection(options)` must precede **all** source registration,
-including external IR. Replacing options before registration is allowed; late
-activation fails. `capture()` rejects configured selection before acquisition,
-because capture retains the acquired interface rather than applying selection.
-Root validation and metering occur during terminal generation.
-The process CLI uses repeatable `--root` and `--referenced-types include|dynamic`.
-Macros always generate the full surface.
+Use `selection::SelectionOptions::new(roots)` and call
+`Codegen::with_selection` before registering input; later changes fail.
+`ReferencedTypes::{Include, Dynamic}` configures optional local types;
+`roots()` and `referenced_types()` report the selection. The CLI accepts repeated `--root` and
+`--referenced-types include|dynamic`. `capture()` always captures the full
+interface; macros always generate every available binding. Validation and limits
+apply during generation.
 
-Roots are exact qualified Python lookup names. Duplicates and permutations have
-the same canonical selection identity. An explicitly empty set is an error;
-absence of selection options keeps full generation. Supported roots are modules,
-classes, functions, methods, properties, resolvable in-tree aliases and enums.
-Type variables are not valid roots, but can be retained through aliases or modules.
-A module/class requests its available surface under configuration; properties and
-enums are atomic. Constructors/callable objects use `__init__` and
-`__call__`. Wildcards, Rust `new`/`call`, builder helpers and individual enum members
-are not independent roots. Missing, disabled, unsupported and unacquired roots or
-required dependencies fail; missing refers to the acquired inventory.
+Roots are exact qualified Python names; duplicates and order do not change their
+identity. Omit roots for full generation; an empty set is invalid. Roots can be
+modules, classes, functions, methods, properties, resolvable in-tree aliases, or
+enums. Type variables can enter through aliases or modules but cannot be roots.
+Modules and classes select configured contents; properties and enums are whole.
+Constructors and callable objects use `__init__` and `__call__`. Wildcards,
+Rust `new`/`call`, builder helpers, and individual enum members are not roots.
+Each root and required dependency must be acquired, enabled, and supported.
 
-Owners, ancestors, exports, alias targets and required own shadows remain in the
-closure. Inclusion follows local type dependencies retained by the actual lowering.
-Dynamic policy preserves already-retained targets and explains omitted/disabled
-local targets; it cannot replace required structural dependencies. Configuration
-always governs availability. Selection follows full acquisition and validation;
-it does not avoid live imports, suppress omitted-source diagnostics or prove
-complete discovery. External IR does not initialize or execute Python.
-Unproven named live property-accessor scopes fail explicitly. The selected projection
-preserves original declaring scopes and actual dispatch. Full namespaces still reserve
-names. Generation emits one normalized model; model values `single`, `deduplicated`,
-and `flat` remain in existing analysis and semantic wire contracts.
+Selection keeps owners, ancestors, exports, alias targets, required shadowing
+members, and lowering types. `Dynamic` also explains omitted or disabled local
+targets. Neither policy removes structural dependencies or overrides `Config`.
+Selection still performs full acquisition: live imports run, omitted-source
+diagnostics remain, and discovery is not proven complete. External IR never runs
+Python. Generation fails when a live property-accessor scope is unproven. Selected
+members keep their declaring scope and dispatch; full namespaces reserve names.
+Generation uses one normalized model. `single`, `deduplicated`, and `flat` remain
+analysis and wire values.
 
-All generation, build, analysis and precision terminals honor selection.
-`generate_artifact_with_selection()` and its `_detailed()` variant additionally
-return `SelectedArtifact`, with `generated()`, `manifest()`, `manifest_artifact()`
-and consuming `into_parts()`. They require prior selection activation and return
-no files. The detailed failure retains operation correlation through
-`GeneratedArtifactFailure`. `SemanticManifest` has stable summary accessors;
-complete semantic data is in its JSON artifact. Both result types have private fields.
+Generation, build, analysis, and precision calls honor active selection.
+`generate_artifact_with_selection()` and `_detailed()` return a private-field
+`SelectedArtifact` with `generated()`, `manifest()`, `manifest_artifact()`, and
+consuming `into_parts()`; they write no files. Detailed failures retain the
+operation ID in `GeneratedArtifactFailure`. `SemanticManifest` exposes stable
+summary accessors; its JSON artifact carries the full semantic data.
 
 The closed [semantic-manifest schema](../schemas/semantic_manifest.json)
 defines the wire format. `generator_version` identifies the writer. Key fields:
@@ -186,29 +178,30 @@ analysis bytes, operation identity or policy. The 64 MiB cap and operation
 wall/RSS budget also apply.
 
 `publication::Request::with_semantic_manifest(path)` creates `SemanticRequest`;
-its optional `with_analysis(path)` requests both sidecars. `SemanticSession` accepts
-only the checked bundle with matching requested analysis presence. The engine
-snapshots IR, Rust, report, analysis and semantic paths together, rejects every
-pairwise alias and final symlink write destination, locks the complete set in order
-and revalidates it before each operation. IR input symlinks retain the ordinary
-input policy: their canonical target and file identity are pinned and revalidated,
-including the identity of the opened file. Delivery proceeds through Rust, semantic manifest, optional analysis,
-then report; a failure stops subsequent generated-artifact writes. Recovery reports
-retain complete-set safety checks. There is no multi-file rollback.
+optional `with_analysis(path)` requests both the manifest and analysis file.
+`SemanticSession` accepts a checked bundle only when analysis presence matches the
+request in both directions. The engine snapshots IR, Rust, report,
+analysis, and manifest paths; rejects pairwise aliases and final symlink destinations;
+then locks the set in order and revalidates before each operation. Input symlinks
+follow the usual policy: pin and revalidate their canonical target, file identity
+and opened-file identity. Delivery order is Rust, semantic manifest, optional
+analysis file, then report. Failure stops later artifact writes. Recovery reports check
+the whole set too. There is no multi-file rollback.
 
-`SemanticOutcome` and `CliOutcome` retain both sidecar receipts. Semantic failures
-use `semantic_manifest_check_failed`, `semantic_manifest_write_failed`,
+`SemanticOutcome` and `CliOutcome` keep separate manifest and analysis-file
+delivery records. Semantic
+failures use `semantic_manifest_check_failed`, `semantic_manifest_write_failed`,
 `semantic_manifest_publication_uncertain` or `semantic_manifest_durability_failed`.
-Legacy conversion preserves exit class, operation identity, Rust/report state and
-ordered failures while mapping sidecar codes to legacy output codes and omitting
-the extra receipts. Successful earlier delivery followed by failure is exit 3.
+Legacy conversion keeps exit class, operation identity, Rust/report state and
+ordered failures. It maps manifest and analysis-file failure codes to legacy output
+codes and omits the delivery records.
+Failure after an earlier successful delivery exits 3.
 
-The process flag `--semantic-manifest PATH` requires `--root`, accepts optional
-`--analysis` and precision controls, and leaves stdout as Rust only. With `--check`,
-all requested generated files must be current and policy-accepted before any gets
-a verified receipt. `semantic_manifest_drift` identifies unequal manifest bytes.
-No generated file is written in check mode; the report remains independent.
-`--write-if-changed` retains equal Rust and still delivers the requested sidecars.
+The `--semantic-manifest` row lists dependencies. It accepts analysis and precision
+controls; stdout remains Rust only. Check mode requires all requested artifacts to
+be current and policy-accepted, writes nothing and reports drift as
+`semantic_manifest_drift`. Reports stay independent. `--write-if-changed` keeps
+equal Rust output and writes the requested manifest and analysis file.
 
 ### Semantic comparison
 
@@ -220,34 +213,31 @@ Duplicate JSON keys fail. Identical split `impl` headers
 combine. Different headers stay separate. Set-valued policies ignore order, while
 parameter, field, and inheritance order matters.
 
-Inputs must agree on manifest/selection/lowering versions, requested roots,
-reference policy, complete configuration, builders, effective features and source
-kind. Explicit incomplete acquisition or recognized incomplete producer assessments
-fail. Unknown producer status is retained in result scope; no producer claim is
-authenticated. Generator versions and adaptive winners are informational changes.
-Hashes identify inputs and never substitute for comparing the actual interface.
+Inputs must match roots, reference
+policy, configuration, builders, effective features, and source kind. Incomplete
+acquisition and recognized incomplete producer assessments fail. Unknown producer
+status remains in results. Claims are not authenticated. Generator versions and
+adaptive winners are informational. Hashes identify inputs but do not replace
+interface comparison.
 
-Each change separately classifies Rust source and Python calling impact as `none`,
-`compatible`, `review` or `breaking`. Categories distinguish additions, removals,
+Each change classifies Rust source and Python calling impact independently as
+`none`, `compatible`, `review`, or `breaking`. Categories cover additions/removals,
 renames backed by stable Python identity, signatures/types/layout, trait/inherent
 availability, wrapper inheritance, property access, enum values/representation,
-default presence, required/optional arguments, builders, selection precision and
-documentation. Closed-enum growth affects exhaustive matches. Default removal is
-a Python requirement change even when the direct Rust signature stays the same;
-builder requirements also affect Rust. Uncertain effects require review. The
-observable scope excludes function bodies and Python runtime equivalence.
-Callable signatures that differ only by elidable lifetime parameters, such as
-`fn f<'py>(py: Python<'py>)` and `fn f(py: Python<'_>)`, declare the same
-late-bound lifetime and compare equal. A lifetime parameter is elidable when it
-has no bounds and appears exactly once, in a parameter type.
+defaults, required/optional arguments, builders, selection precision, and
+documentation.
+Closed-enum growth affects exhaustive matches. Removing a default changes Python's
+requirements even if the Rust signature stays the same. Builder requirements also
+affect Rust. Uncertain effects require review. Function bodies and Python runtime
+equivalence are outside comparison scope.
+Callable signatures also compare equal when differing only by a lifetime that has
+no bounds and appears exactly once in a parameter type.
 
-Changing a positional-only parameter to positional-or-keyword broadens Python
-calls compatibly when the old signature has no `**kwargs` parameter. If the old
-signature accepts `**kwargs`, a formerly accepted keyword may instead duplicate
-the positional binding, so this transition remains breaking. The generated Rust
-builder interface is unchanged by this kind transition alone. Other simultaneous
-changes retain their separate impacts, reverse narrowing remains breaking, and
-uncertain Python effects still require review.
+Changing positional-only to positional-or-keyword broadens calls compatibly only
+when the old signature lacks `**kwargs`. Otherwise an accepted keyword may
+duplicate the positional binding, so the change is breaking. This change alone
+does not alter the Rust builder interface. Other impacts remain separate, reverse
+narrowing is breaking, and uncertain Python effects require review.
 
 `pyo3_bindgen compare OLD NEW` reads two regular files and writes a human report to
 stdout. `--format json` selects the closed [comparison schema](../schemas/semantic_comparison.json).
@@ -268,13 +258,12 @@ include input identities, producer statuses and changes ordered by path/category
 Inclusive defaults are 64 MiB per input, one million JSON nodes per input including
 object keys, 100,000 changes, and 64 MiB output including its newline. Options and
 CLI `--max-input-bytes`, `--max-nodes`, `--max-changes`, `--max-output-bytes` may lower
-these caps. Engine options clamp larger limits; CLI rejects them. JSON nesting stays
-within serde_json's bounded parser. `compare()` preflights only the Breaking-policy
-JSON rendering; each renderer (JSON under either policy, and human) enforces the
-output cap itself, so a successful comparison does not imply that every rendering
-fits. Output is fully bounded before stdout delivery;
-if even an error document exceeds the cap, stderr carries `comparison_output_limit`
-and stdout remains empty.
+these caps. Engine options clamp higher values; the CLI rejects them. serde_json
+limits nesting. `compare()` preflights only JSON under the Breaking policy; each
+JSON and human renderer enforces its own output cap, so one successful rendering
+does not guarantee another will fit. Output is size-limited before writing. If even
+an error document exceeds the cap, stderr reports `comparison_output_limit` and
+stdout stays empty.
 
 ### Type-family semantic manifests
 
@@ -299,8 +288,8 @@ With Cargo feature `stubs`, `pyo3_bindgen stub` creates an IR envelope from
 Malformed syntax, ambiguous source identities and resource failures still reject it.
 
 The command accepts `--max-files`, `--max-file-bytes`, `--max-total-bytes`,
-`--max-syntax-nodes`, and `--max-nesting`; defaults and measurement boundaries are
-defined in [resource budgets](RESOURCE_BUDGETS.md#static-stub-acquisition).
+`--max-syntax-nodes` and `--max-nesting`. Defaults and limits are in
+[resource budgets](RESOURCE_BUDGETS.md#static-stub-acquisition).
 `--output` (`-o`) selects a file instead of stdout. `--check` and
 `--write-if-changed` are mutually exclusive and require `--output`; they reuse
 the facade's publication sessions and ordinary delivery exit classes. Clap
@@ -309,9 +298,9 @@ delivery returns 3. Unsupported producer facts and replay warnings follow the
 [stub producer contract](PRODUCER_SUPPORT.md#static-stubs) and
 [IR metadata contract](EXTERNAL_IR_LOWERING_CONTRACT.md#stub-manifest).
 
-Root `--help` lists `stub` in every build. A build without the feature marks it
-as requiring `stubs` and rejects any `stub` command line, including `--help`, with
-exit 2 and one `ERROR[invalid_arguments]` line naming the missing feature.
+Root `--help` always lists `stub`. Without `stubs`, it marks the feature requirement
+and rejects every `stub` command, including `--help`, with exit 2 and one
+`ERROR[invalid_arguments]` line naming the missing feature.
 
 ## Optional type families
 
@@ -322,61 +311,58 @@ format. Family records and locations count against the analysis model budget.
 Each `rust_locations` list sorts and deduplicates emitted locations containing
 `bound_symbol`, `rust_module`, `scope`, and Rust `member`.
 
-Observation-dependent options must be enabled before live source registration.
-Reapplying unchanged `GenerationOptions` after registration is allowed; enabling
-an observation-dependent option only after registration remains an error.
+### Explicit `None`
 
-Only an explicit `None` declaration maps to Rust unit. A unit argument passes
-Python `None`; a declared-`None` result succeeds only when the actual result is
-Python `None`, otherwise returning `PyTypeError`. This check applies to ordinary
-calls, builders, properties, and forwarded calls. Absent or unknown annotations
-retain their dynamic handle. Existing `Optional[T]` semantics remain unchanged;
-container occurrences of explicit `None` must use conversions that preserve and
-check Python `None`, never unchecked unit extraction. Unsupported positions retain
-an explained fallback. Generated Rust continues to depend only on the existing
-runtime dependencies.
+`GenerationOptions::with_explicit_none(true)` enables explicit-`None` mapping;
+`explicit_none()` reads the default-off setting. Enable it before live acquisition
+to retain absent annotations, evaluated `None`, textual `None`, and `NoneType` as
+distinct observations. It adds no `Config`, public CLI `Args`, or IR fields.
+CLI `--explicit-none` applies to generation, builders, analysis, and precision.
 
-Enabled type families participate in operation identity and observed analysis.
-Successful explicit-`None` lowering reports `mapped`; disabled explicit `None`
-retains `none_dynamic`, while absent annotations retain `missing_annotation`.
-Observation collection is internal to this policy and does not enable unrelated
-capture behavior or alter default generation.
+Only a declared `None` maps to Rust unit. Unit arguments pass Python `None`; a
+declared-`None` result returns `PyTypeError` unless Python returns `None`. This
+check covers calls, builders, properties, and forwarders. Absent or unknown
+annotations keep dynamic handles, and existing `Optional[T]` behavior is unchanged.
+Container conversions must preserve and check Python `None`, never extract unit
+unchecked. Unsupported positions keep an explained fallback; generated Rust adds
+no runtime dependency.
 
-`with_literal_unions(true)` independently enables finite scalar mappings under
-family contract `literal_unions: 1`. Supported literals are exact Python strings,
-signed 64-bit integers, and booleans. Supported union branches are these literal
-sets and the broad `str`, `int`, and `bool` types; existing optional wrapping may
-add `None`. Normalize and deduplicate by Python type and value, so `True` and `1`
-remain distinct. Exact runtime type checks prevent Python's bool-as-int subtype
-relation from choosing an integer branch. Overlapping literal/broad branches
-and unsupported types retain a dynamic mapping with an ambiguity or unsupported
-mapping explanation; generation never guesses the caller's intended branch.
-Literal arguments are values, not type expressions; a string such as `"don't"` remains a
-literal string and is not parsed as an annotation name.
+Successful lowering reports `mapped`. Disabled explicit `None` retains
+`none_dynamic`. Absent annotations retain `missing_annotation`. Observation
+collection does not enable unrelated capture behavior.
 
-Each supported normalized mapping has a deterministic generated enum with
-conversion in both directions. Literal variants admit only their fixed values;
-invalid Python values return `PyTypeError`. Broad string payloads own their Rust
-strings. Helpers share the candidate's ordinary-name reservations, are reused
-for equal mappings within each emitted Rust module namespace, and participate in
-generated-size accounting. Class methods share their module's helpers. An annotation
-is eligible only with at most eight normalized union branches and 32 distinct
-literal values; larger forms retain an explained dynamic mapping. Disabled
-generation keeps the existing parsed model, bytes, and identities unchanged.
+### Literal unions
 
-Static parsing also accepts tuple-wrapped subscript arguments, such as
-`Literal[('red', 'blue')]` and `Union[(str, int)]`, which Python treats as the
-same subscription. These retain the same scalar branches as the equivalent
-ordinary spellings without evaluating annotation text. Nested tuple values,
-calls, and other unsupported scalar expressions remain explained fallbacks;
-the existing depth and value limits still apply.
+`with_literal_unions(true)` enables family `literal_unions: 1`. Supported literals
+are exact Python strings, signed 64-bit integers, and booleans. Branches may also
+use broad `str`, `int`, and `bool`, with existing optional wrapping adding `None`.
+Normalization deduplicates by Python type and value, keeping `True` distinct from
+`1`. Exact runtime type checks avoid Python's bool-as-int subtype rule. Overlapping
+literal/broad branches and unsupported types retain a dynamic mapping with an
+ambiguity or unsupported explanation. Literal arguments are values, not type
+expressions, so `"don't"` is not parsed as an annotation name.
 
-Runtime fallback classification recognizes genuine `typing.Literal` and
-`typing.Union` origins across supported interpreter alias classes. Unsupported
-runtime scalar values retain an explained fallback without calling their
-formatting hooks. Capture reports representation loss when the observed value
-cannot be retained; an already available annotation string remains eligible for
-lossless opaque capture even when its mapping is unsupported.
+Each supported mapping gets a deterministic generated enum with bidirectional
+conversion. Literal variants admit only their fixed values. Invalid Python values
+return `PyTypeError`. Broad string payloads own their Rust strings. Helpers share
+ordinary-name reservations, are reused for equal mappings within each emitted Rust
+module, and count toward generated size. Class methods share module helpers.
+Eligibility is limited to eight normalized branches and 32 distinct literal values.
+Larger forms retain an explained dynamic mapping. When disabled, the parsed model,
+bytes, and identities stay unchanged.
+
+Static parsing accepts tuple-wrapped subscript arguments with the same scalar
+branches as ordinary spellings, without evaluating annotation text. Nested tuple
+values, calls, and unsupported scalar expressions remain explained fallbacks under
+the existing depth and value limits.
+
+Runtime classification recognizes genuine `typing.Literal` and `typing.Union`
+origins across supported interpreter alias classes. Unsupported runtime scalars
+fall back without calling formatting hooks. Capture reports representation loss
+when it cannot retain an observed value. An available annotation string remains
+eligible for lossless opaque capture even when mapping is unsupported.
+
+### Typed NumPy
 
 `with_typed_numpy(true)` enables family `numpy_dtype_rank: 1` when the generator's
 existing `numpy` Cargo feature is enabled. It recognizes statically declared
@@ -395,6 +381,8 @@ Wrong dtype or rank returns the dependency's normal Python conversion error.
 Unknown/unsupported facts keep the existing untyped or feature-disabled fallback
 and its analysis explanation. IR uses its existing annotation string fields;
 live observations normalize the same declaration without reading array values.
+
+### Overloads
 
 `with_overloads(true)` enables family `overloads: 1`. Each retained signature has
 one explicitly named entry point, allocated from `NAME_overload_1` in source
@@ -420,20 +408,17 @@ With overloads enabled, analysis type positions retain the signature ordinal, so
 shapes with different return types remain distinct. Defaults are represented only
 by `has_default`, never by serialized values.
 
-When the family is enabled, the document includes an `overloads` array, sorted by
-canonical `symbol` and `symbol_kind`. Each group has those two fields and
-`signatures` in source order. A signature records its one-based `ordinal`, ordered
-`parameters`, nullable `return_annotation`, and sorted, deduplicated
-`rust_locations`. Each parameter records `name`, lower-snake-case IR parameter
-`kind`, nullable `annotation`, and `has_default`; absent declarations become null,
-while explicit `Any` remains a declaration. Locations record `bound_symbol`,
-`rust_module`, the existing Rust `scope` shape, and final `member` name. Only
-actually emitted locations contribute. Overload type-position identities add
+When enabled, `overloads` is sorted by canonical `symbol` and `symbol_kind`; each
+group holds signatures in source order. A signature records its one-based
+`ordinal`, ordered `parameters`, nullable `return_annotation`, and `rust_locations`
+(see the [shared family rule](#optional-type-families)). Each parameter records
+`name`, lower-snake-case IR parameter `kind`, nullable `annotation`, and
+`has_default`; absent declarations become null, while explicit `Any` remains a
+declaration. Overload type-position identities add
 `signature_ordinal`; ordinary identities omit it. Neither added field appears
-when overloads are disabled. Runtime annotation
-objects and default values are never serialized through invented representations.
-Groups, signatures, declarations, and locations count against the analysis model
-budget.
+when overloads are disabled.
+
+### Async adapters
 
 `with_async_adapters(true)` enables family `async_tasks: 1` and keeps the raw
 coroutine-returning entries. A `NAME_task` helper schedules on an explicitly
@@ -445,9 +430,9 @@ exception, attaching a close failure as its cause when necessary.
 The wrapper exposes its actual Task, cancellation, completion state, and a typed
 `result()` returning `None` while pending or `Some(value)` after success. Task
 exceptions and `CancelledError` remain Python errors; an enabled explicit-`None`
-result uses that family's runtime check. The caller owns awaiting, cancellation progress, retained
-pending tasks, and loop shutdown. Helpers never drive or drain the loop, perform
-cross-thread submission, or claim bounded cancellation. Only coroutine functions
+result uses that family's runtime check. The caller handles awaiting, cancellation, pending tasks and loop shutdown. Helpers
+do not run or drain the loop, submit across threads, or guarantee cancellation within
+a time limit. Only coroutine functions
 and property getters with retained awaited-return metadata are eligible; async
 generators and async setters keep their existing behavior. Constructors retain
 their existing `Self`-returning ABI and have no Task helper: that ABI cannot expose
@@ -464,9 +449,8 @@ absent when `async_tasks` is disabled.
 Overload signatures keep their raw entries: the async metadata contract has no
 signature ordinal and cannot manufacture correlated awaited results for them.
 
-Awaited declarations acquired as runtime annotation objects use the existing
-safe capture spelling rules. Unrepresentable declarations retain an explained
-capture loss; they never become an absent declaration or arbitrary `repr` text.
+Awaited declarations follow the shared
+[runtime annotation capture rule](#observed-generation-analysis).
 Retained signature globals determine the declaring module when that provenance
 can be proved. Inherited and wrapped callables resolve awaited type names in
 that scope; placing a helper in another Rust namespace does not change it.
@@ -476,6 +460,8 @@ async status and awaited declaration.
 Instance helpers keep a Rust receiver first, followed by the Python token,
 explicit event loop, and ordinary caller arguments. Other helpers take the token
 and loop before their ordinary arguments.
+
+### Enum values and aliases
 
 `with_flag_enum_values(true)`, `with_open_enum_values(true)`, and
 `with_enum_alias_identity(true)` independently enable `flag_enum_values: 1`,
@@ -487,31 +473,29 @@ Python class permits them. Conversion uses the actual Python class constructor
 and checks its result; unsupported signed flags and conform/eject boundary policies
 keep the existing fallback. Rust bit operations do not include complement.
 
-For these three independent enum policies, replacing generation options after
-live registration with the policy disabled clears a transient late request.
-The final disabled policy needs no enum observations. A final enabled policy
-set after registration still fails the timing check; acquisition is not repeated.
-Nested-class policy retains its separate owner-graph restriction below.
+After live registration, replacing these enum options with a disabled policy clears
+a transient late request and needs no enum observations. A final enabled policy
+still fails the timing check without reacquisition. Nested classes have the separate
+owner-graph restriction below.
 
-Open integer values use `i64` or `u64`. Open string wrappers own unknown values;
-named constants may retain their static string literals without allocating.
-Rich wrappers expose named value constants and `from_value`/`value` accessors;
-string wrappers also expose `into_value() -> String`. Checked Python conversion
-uses `from_py`/`into_py` and the normal owned/borrowed PyO3 conversion traits.
-Unknown domain values remain representable in Rust, while construction of a
-class-backed Python enum may still fail under the runtime class's policy.
-String-backed IR enum sets retain their string transport; they never become
-numeric flag sets. Alias identity resolves declaring-scope lookup names to one
-canonical definition before container hashability and selection decisions, so
-imported or inherited aliases do not create duplicate mirrors or change owners.
+Open integer values use `i64` or `u64`. Open string wrappers own unknown values,
+while named constants may use static strings without allocating. Rich wrappers
+expose named constants and `from_value`/`value`. String wrappers also expose
+`into_value() -> String`.
+Checked conversion uses `from_py`/`into_py` and standard owned/borrowed PyO3 traits.
+Unknown values remain representable in Rust, though the Python class may reject
+construction. String-backed IR sets keep string transport and never become numeric
+flags. Alias identity resolves declaring-scope lookup names to one canonical
+definition before hashability and selection, avoiding duplicate mirrors or owner
+changes for imported and inherited aliases.
 
 When either value family is enabled, analysis includes `enum_mappings` for
 enum definitions considered by the final emission candidate. Each record has
 canonical `symbol`, `family` (`flag_bits`, `open_integer`, or `open_string`),
-`outcome` (`mapped`, `fallback`, or `omitted`), `reason`, and sorted, deduplicated
-`rust_locations`. A location contains `bound_symbol`, `rust_module`, the existing
-`scope` shape, and the actual type or alias `member`. Reasons are `mapped`,
-`metadata_absent`, `metadata_unavailable`, `unsupported_policy`,
+`outcome` (`mapped`, `fallback`, or `omitted`), `reason`, and `rust_locations`
+(see the [shared family rule](#optional-type-families); `member` is the actual type
+or alias). Reasons are `mapped`, `metadata_absent`, `metadata_unavailable`,
+`unsupported_policy`,
 `unsupported_value`, `configuration_disabled`, `class_fallback`, or
 `mirror_fallback`. Omitted definitions have no invented Rust locations; rejected
 or unselected candidates contribute no records. Exact member values and alias
@@ -522,9 +506,9 @@ references adds a sorted, deduplicated `enum_references` array. Each record has
 the type-component `path`, actual lookup `bound_symbol`, and canonical enum
 `symbol`. These records come from finalized resolution; analysis does not resolve
 annotations again. Ordinary type positions retain their existing locations and
-mapping reasons. Both additions are absent when their respective policies are
-disabled. Records and locations use the analysis model
-budget.
+mapping reasons.
+
+### Nested classes
 
 `with_nested_classes(true)` enables `nested_classes: 1` before live acquisition.
 Options may change before registration. Once acquisition starts with this policy,
@@ -554,56 +538,47 @@ before new Literal helpers are emitted.
 
 ## Optional call builders
 
-`GenerationOptions::new()` and `default()` disable call builders.
-`with_call_builders(true)` enables them; `call_builders()` reads the flag.
-`Codegen::with_generation_options(options)` selects this emission policy without
-changing `Config` or reacquiring inputs. Reapplying the effective options after
-live registration is allowed; newly enabling an observation-dependent option
-after registration is an error. The engine and facade expose the same
-option type; the macro cannot enable builders.
+Call builders default off (`GenerationOptions::new()`/`default()`);
+`with_call_builders(true)` enables them and `call_builders()` reads the setting.
+`Codegen::with_generation_options(options)` changes emission without changing
+`Config` or reacquiring input. Live registration permits unchanged options but
+rejects late observation-dependent options. The engine and facade share the option.
+The macro cannot enable it. CLI `--call-builders` applies to generation, analysis,
+and precision, and composes with output, check, and unchanged-write policy. Enabled
+builders change generated bytes and identities. External IR stays Python-free.
 
-CLI `--call-builders` selects the same option for generation, analysis and
-precision workflows and composes with output, check and unchanged-write policy.
-Enabled bytes and identities are their own surface. External IR stays Python-free.
+`<member>_builder(py, required_arguments...)` returns `PyResult<Builder<'py>>`.
+Instance entries also take `&self`. Required keyword-only arguments are entry
+parameters. Defaulted and variadic arguments become typed consuming
+`with_<parameter>` setters returning `PyResult<Self>`. Consuming `call` returns
+`PyResult<Return>`. Helpers use lowered types and live beside declarations. They
+follow ordinary-name reservations, gain deterministic numeric suffixes on collision,
+and leave imports/preludes unchanged. Disabled builders reserve no names. Class
+allocation reserves ordinary candidate member names and shares entries per final
+Rust/Python member, including overrides. Module allocation is local. Setter names
+omit generated `p_`. Inherent diamond builders use the nearest callable. Trait-only
+diamond calls require explicit UFCS.
 
-A generated `<member>_builder(py, required_arguments...)` returns
-`PyResult<Builder<'py>>`; instance entry points also take `&self`. Typed consuming
-`with_<parameter>` setters return `PyResult<Self>`, and consuming `call` returns
-the callable's `PyResult<Return>`. Required keyword-only arguments are entry
-arguments; defaulted and variadic arguments are setters. The names are allocated
-after all ordinary names and gain deterministic numeric suffixes on collision.
-Helper types use the containing module and the actual lowered types. No extra
-names are reserved when disabled. Entries and helper types live beside their
-generated declarations; import and prelude re-exports keep the ordinary symbol
-surface. Class entry allocation reserves ordinary member names across the candidate
-and shares one entry per final Rust/Python member pair, including overrides; module
-entry allocation stays local. Setter names omit the parameter binding's generated
-`p_` prefix. Inherent diamond builders use the nearest callable winner; trait-only
-diamond calls still require explicit UFCS.
+Unused setters omit their arguments; Rust `None` for an Optional passes Python
+`None`, and later setters replace earlier values. Entry/setter conversion may run
+Python; failure prevents dispatch. Owned handles retain converted values and method
+receivers without borrowing Rust inputs. The builder stays within its Python
+attachment and resolves the callable/defaults at `call`.
 
-An unused setter omits that argument. Supplying Rust `None` for an Optional passes
-Python `None`. Setters replace earlier supplied values. Conversions happen at entry
-or setter time and can execute Python before `call`; conversion failure never
-dispatches the target. Owned Python handles keep converted values and a method
-receiver alive without borrowing the caller's Rust inputs. The builder stays
-within its Python attachment and resolves the callable/defaults at call time.
-
-Generated method-trait calls with a required argument lowered to argument-position
-`impl Trait` have `where Self: Sized`; the same applies to a builder entry whose required
-arguments include such a type. These bounds keep the containing method trait dyn-compatible, but
-the sized-only methods cannot be called through `dyn`. Methods with concrete typed arguments or
-lifetime-only generics remain callable through `dyn`. Optional setters live on the builder as
-inherent methods, so an opaque optional type does not make the method-trait entry sized-only. The
-sized-only method itself remains available on concrete wrappers.
+Method-trait calls with a required argument lowered to argument-position
+`impl Trait` gain `where Self: Sized`. Builder entries gain it when a required
+argument has that type. The trait remains dyn-compatible, but those methods cannot
+be called through `dyn`. Concrete arguments and lifetime-only generics remain
+callable there. Optional setters are inherent methods, so opaque optional types add
+no bound. Sized-only methods remain available on concrete wrappers.
 
 Without nonempty `*args`, positional-only values form a contiguous prefix and
-other supplied named values are passed by keyword. Nonempty `*args` require all
-preceding positional slots. Omission holes and raw-kwargs collisions with supplied
-named slots return `PyTypeError` before dispatch. Raw kwargs may use a
-positional-only parameter's spelling. These restrictions apply only to builders,
-not the ordinary direct API or dynamic escape hatch. The synthetic `**kwargs`
-parameter keeps its optional-dictionary mapping: supplying its `None` value means
-an empty keyword dictionary, not a named Python `None` argument.
+other named values pass by keyword. Nonempty `*args` require every preceding
+positional slot. Omission holes and raw-kwargs collisions with supplied named
+slots raise `PyTypeError` before dispatch. Raw kwargs may use a positional-only
+name. These limits affect builders only, not direct calls or the dynamic escape
+hatch. Synthetic `**kwargs` retains optional-dictionary mapping: `None` means an
+empty dictionary, not named Python `None`.
 
 Analysis counts canonical source positions in ordinary signatures and reuses their
 lowered types. Builder storage/control methods add no positions or source
@@ -612,9 +587,9 @@ bytes and identity distinguish builder output.
 
 ## Trusted live capture
 
-`Codegen::with_capture(capture::CaptureOptions)` must precede source registration;
-the `Codegen::capture` terminal returns a checked SchemaIr plus one bounded
-version-1 envelope, emitting no Rust and publishing no files. Options:
+Call `Codegen::with_capture(capture::CaptureOptions)` before source registration.
+`Codegen::capture` returns a checked `SchemaIr` and size-limited envelope;
+it emits no Rust and writes no files. Options:
 `with_allow_partial` (strict default rejects any loss), `with_max_bytes` (inclusive,
 default 67,108,864), `with_distributions` and `with_provenance`. `GenerationBudget`
 also applies; recorded Config is provenance, never replay configuration. Wire format:
@@ -622,16 +597,15 @@ also applies; recorded Config is provenance, never replay configuration. Wire fo
 
 ## Observed generation analysis
 
-`Codegen::generate_artifact_with_analysis` and its `_detailed` variant work in both
-source modes and return `analysis::AnalyzedArtifact`, whose `generated()`,
-`analysis()` and `into_parts()` expose the ordinary artifact and an immutable
-`GenerationAnalysis`. Terminal generation performs no extra Python introspection.
-Live input registered with `deduplicate_inherited_members=false` requires
-`Codegen::with_analysis` before any source registration (a late call fails) to
-acquire ownership; the opt-in stores only analysis ownership, so flat Rust and
-default hashes are unaffected. Default adaptive registration and external IR need
-no opt-in. An unavailable owner stays unproven in `declaring_member()`; its source
-position is retained conservatively instead of inferring alias equivalence.
+`Codegen::generate_artifact_with_analysis` and `_detailed` support both source
+modes and return `analysis::AnalyzedArtifact`. Its `generated()`, `analysis()`,
+and `into_parts()` expose the ordinary artifact and immutable `GenerationAnalysis`.
+Generation adds no Python introspection. For live flat input
+(`deduplicate_inherited_members=false`), call `Codegen::with_analysis` before
+registration to acquire ownership. Late calls fail. This opt-in changes ownership
+analysis only, not flat Rust or default hashes. Adaptive registration and external
+IR need no opt-in. If ownership is unavailable, `declaring_member()` stays unproven,
+the source position remains separate, and analysis does not infer alias equivalence.
 
 Analysis records operation ID, selected model, effective features, canonical type
 positions, contextual Rust mappings, explicit exports, and node count. Position
@@ -641,29 +615,29 @@ identity. Inheritance uses the observed declaring owner, preserving overrides.
 Positions may have multiple Rust locations and bound contexts. Export edges use
 final absolute Rust paths and are not recursively expanded, including aliases.
 
-Coverage includes emitted callable parameters/results, getter results, setter
-values/unit results, and dynamic type aliases; constructors explain their `Self`
-result. Python tokens, receivers, lifetimes, `PyResult` shells, wrapper storage,
-conversion/helper methods, support traits, suppressed members and other non-emitted
-source members contribute no positions. Explanations describe generated
-conversions, not enforcement of all Python runtime constraints.
+Positions cover emitted callable parameters/results, getter results, setter
+values/unit results, and dynamic type aliases. Constructors explain their `Self`
+result. Excluded are Python tokens, receivers, lifetimes, `PyResult` shells, wrapper
+storage, conversion/helper methods, support traits, suppressed members, and other
+non-emitted members. Explanations describe generated conversions, not all Python
+runtime constraints.
 
-Each contextual mapping retains owned, parameter and emitted Rust type spellings,
-Rust module and locations, direct annotation status and effective type origin.
-Class-declaration and getter fallback preserve both the direct input and the
-observation used; runtime objects have no invented repr. Parser causes
+Each contextual mapping records owned, parameter, and emitted Rust type spellings,
+Rust module and locations, direct annotation status, and effective type origin.
+Class-declaration and getter fallbacks keep input and observation. Runtime
+annotation objects use safe capture spellings. If unavailable, record unknown/loss
+rather than infer absence or call `repr`. Parser causes
 (`explicit_any`, `mapping`, `sequence`, `iterable`, `iterator`, `callable`,
 `forbidden_name`) apply to the whole annotation. An Any component is intentional
-only when retained flags distinguish it from other dynamic parser branches; mixed
-ambiguous branches use `dynamic_annotation`.
+only when retained flags distinguish it from other dynamic branches; mixed ambiguous
+branches use `dynamic_annotation`.
 
-Component paths are zero-based child indices in the retained lowering tree; the
-empty path names its root, and erased container children have no invented
-decisions. Container children use owned element mappings in both directions, so
-IPv4/IPv6 widen to `IpAddr` for owned extraction while direct parameters keep the
-precise address type. A declared nominal type is `known_type_unavailable` only when
-its retained exact source declaration matches an unresolved input name; analysis
-performs no additional name lookup.
+Component paths are zero-based child indices in the lowering tree. The empty path
+names the root; erased container children have no decisions. Container children use
+owned element mappings both ways. IPv4/IPv6 widen to `IpAddr` for owned extraction,
+while direct parameters retain the precise address type. A nominal type is
+`known_type_unavailable` only when its exact declaration matches an unresolved
+input name. Analysis does no further lookup.
 
 Stable `Reason::code()` values are:
 
@@ -686,9 +660,8 @@ alternatives remain inspectable. Public analysis enums are non-exhaustive.
 ### Precision policy contract
 
 `analysis::PrecisionPolicy` and `Codegen::generate_artifact_with_precision(policy)`
-return a private-field `PrecisionArtifact` exposing its `AnalyzedArtifact` and
-`PrecisionAssessment` in memory. Explicitly flat live acquisition still requires
-the `with_analysis` opt-in.
+return a private-field `PrecisionArtifact` with its `AnalyzedArtifact` and
+`PrecisionAssessment`. Flat live acquisition still requires `with_analysis`.
 
 `PrecisionPolicy::new(maximum)` checks all canonical positions for fallback reasons.
 By default it uses the base reason set. Enabling
@@ -703,52 +676,49 @@ Zero permits none. Assessment reports the effective policy and independent count
 for total selected, fallback, and explicit-Any positions. The latter categories may
 overlap.
 
-The configured default policy and an explicit reason set are distinct values,
-even when their current reason lists match: only the default resolves against
-enabled type families. Operation identity contains the effective reason set, not
-the configured-default marker.
+Configured default and explicit reason sets differ even when their lists match:
+only the default resolves against enabled families. Operation identity contains
+the effective reasons, not the configured-default marker.
 
-`with_symbols` replaces the canonical source-symbol filter set. Supported patterns
-are an exact dotted member path, `prefix.*` for descendants across one or more dot
-boundaries, and `*` for all symbols. Nonempty literal path segments are required;
-whitespace, control characters, backslashes and other glob syntax (`?`, `[` or
-`]`, or a misplaced `*`) are invalid. Literal Unicode and punctuation otherwise
-remain literal. Patterns are sorted/deduplicated. An explicitly empty filter list
-is invalid; omitting filters means all positions. Every explicit pattern must
-match at least one emitted canonical source symbol, even when another pattern
-already covers it. Unmatched patterns are configuration failures.
+`with_symbols` replaces the canonical source-symbol filters. Patterns are an exact
+dotted path, `prefix.*` for descendants across one or more dots, or `*` for all
+symbols. Segments must be nonempty. Whitespace, controls, backslashes, and glob
+syntax (`?`, `[`, `]`, misplaced `*`) are invalid. Other Unicode and punctuation
+are literal. Patterns sort and deduplicate. An explicit empty list is invalid.
+Omitting filters selects all positions. Every pattern must match an emitted
+canonical source symbol, even if another pattern covers it. Unmatched patterns
+are configuration failures.
 
-Filters use `PositionIdentity::symbol()`, not final Rust names, bound aliases or
-recursive export expansion. Selecting a member includes all of its source slots
-and contextual mappings. Explanations omit unselected positions but retain the
-finite explicit export graph; generated Rust is unchanged. This is explanation
-scope, separate from `--root` selection. Filter matching occurs after final
-candidate selection and strict-completeness checks.
+Filters use `PositionIdentity::symbol()`, not Rust names, bound aliases, or
+recursive export expansion. A selected member includes all source slots and
+contextual mappings. Explanations omit other positions but retain the finite export
+graph. Rust is unchanged. This explanation scope differs from `--root` selection.
+Filters apply after candidate selection and strict-completeness checks.
 
-Invalid policy construction or feature-dependent policy resolution returns
-`PrecisionConfigError` with stable code `invalid_precision_policy`. Terminal
-`PrecisionFailure` distinguishes `invalid_precision_policy`, `generation_failed`,
-`precision_empty_selection` and `precision_limit_exceeded`. A configuration
-failure has no assessment or derived operation ID because it is rejected before
-the terminal runs; its ordinary report uses the stable `unavailable` identity.
-The CLI rejects an explicitly disabled literal-union reason before
-source acquisition. A `Codegen` may already own acquired source when its terminal
-resolves the policy; this validation does not reverse earlier acquisition effects.
-An underlying generation error remains available in its typed form. A policy
-failure after generation retains scoped analysis, assessment and the ordinary
-generation report with its operation ID and truthful discovery completeness; it
-returns no publishable artifact. Empty selection takes precedence over the
-numeric limit. Effective reasons, limits and filters are semantic identity
-inputs; the configured-default marker is not.
+Invalid construction or feature-dependent resolution returns `PrecisionConfigError`
+with stable code `invalid_precision_policy`. `PrecisionFailure` distinguishes this,
+`generation_failed`, `precision_empty_selection`, and `precision_limit_exceeded`.
+Pre-generation configuration failures have no assessment or operation ID and use
+the report identity `unavailable`. The CLI rejects an explicitly disabled
+literal-union reason before acquisition. `Codegen` may already own input when
+generation resolves the policy, and validation does not undo acquisition effects.
+Typed generation errors remain available. Post-generation policy failures retain
+scoped analysis, assessment, and the ordinary report with its operation ID and
+discovery completeness, but return no publishable artifact. Empty selection takes
+precedence over the limit. Effective reasons, limits, and filters affect identity.
+The default marker does not.
 
-### Analysis sidecar serialization contract
+<a id="analysis-sidecar-serialization-contract"></a>
 
-`Codegen::generate_artifact_with_analysis_output(options)` is the terminal API.
+### Analysis file serialization contract
+
+`Codegen::generate_artifact_with_analysis_output(options)` produces an in-memory
+analysis document.
 `AnalysisOutputOptions::default()` selects observed analysis without precision
-rejection and a 64 MiB serialized-byte maximum. `with_precision` selects an already
+rejection and a 64 MiB serialized-byte maximum. `with_precision` selects a
 validated `PrecisionPolicy`; `with_max_bytes` replaces the inclusive byte maximum.
-Zero permits no nonempty sidecar. Explicitly flat live registration requires
-`with_analysis` before source acquisition.
+Zero permits no nonempty analysis file. Flat live registration follows the
+[analysis opt-in](#observed-generation-analysis).
 
 `AnalysisOutput` has private fields and exposes the `AnalyzedArtifact`, optional
 accepted `PrecisionAssessment`, and canonical JSON `TextArtifact`. It writes no
@@ -771,13 +741,12 @@ and `bytes`. `precision` is null or contains the validated policy and four count
 Delivery paths, timestamps, diagnostic prose, and the byte cap are excluded.
 
 Positions retain canonical identity, contextual mappings, input/effective
-annotation observations, owned/parameter/emitted type strings, component paths
-and actual Rust locations. Wire enums use explicit snake-case strings; structured
-position/scope variants use a `kind` discriminator and their documented fields.
-Reasons use their `Reason::code()` values. Optional observations remain null;
-unavailable provenance is never filled by inference. Position, mapping, location,
-component and export order follows the in-memory contract. All finite export edges
-remain present under precision filters.
+observations, owned/parameter/emitted type strings, component paths, and actual Rust
+locations. Enums use explicit snake-case strings. Structured position/scope variants
+use a `kind` discriminator and documented fields. Reasons use `Reason::code()`.
+Missing observations stay null and provenance is never inferred. Position, mapping,
+location, component, and export order follows the in-memory contract. Precision
+filters retain all finite export edges.
 
 The document is compact UTF-8 JSON with a trailing newline. Borrowed-view
 serialization checks the inclusive cap before appending and generation wall/RSS
@@ -797,37 +766,37 @@ independently and sets it to `false`.
 
 ### Text primary delivery
 
-`publication::Session` delivers exact `TextArtifact` bytes (for example `RustArtifact::as_text`) through `check_text_output`,
-`publish_text_output`, `publish_text_output_if_changed` and `write_text_stdout`, sharing the Rust delivery core (request modes, locks, revalidation, one primary attempt per session, typed receipts) without reformatting.
+`publication::Session` delivers exact `TextArtifact` bytes, such as
+`RustArtifact::as_text`, through `check_text_output`, `publish_text_output`,
+`publish_text_output_if_changed`, and `write_text_stdout`. It shares Rust delivery
+modes, locks, revalidation, one primary attempt per session, and typed delivery
+records without reformatting.
 
 ### Capture process controls
 
 `pyo3_bindgen capture -m MODULE [MODULE ...]` captures trusted installed modules.
-The private parser accepts `--module-name`/`-m`, `--output`/`-o`, `--check`,
+Its private parser accepts `--module-name`/`-m`, `--output`/`-o`, `--check`,
 `--write-if-changed`, `--allow-partial`, `--max-capture-bytes`, repeated
-`--distribution NAME`, repeated `--provenance KEY=VALUE`, `--include-private`,
+`--distribution NAME` and `--provenance KEY=VALUE`, `--include-private`,
 `--no-traverse-submodules`, repeated `--blocklist-name NAME`,
-`--generate-dependencies`, `--no-docstrings`, `--typed-numpy` (only in builds with
-the `numpy` feature), `--literal-unions`,
-`--overloads`, `--async-adapters`, `--flag-enum-values`, `--open-enum-values`,
-`--enum-alias-identity`, and `--nested-classes`, plus help/version. Each of the last
-eight retains the matching annotation or ownership fact during acquisition, as the
-top-level flag of the same name does; `--open-enum-values` retains only open integer
-enum values, because open string enum mappings are selected during external-IR
-generation. Check and conditional modes require an explicit output file and conflict
-with each other.
-No output means JSON on stdout. Generation/report/analysis flags do not belong
-to this command. Ordinary generation remains the top-level invocation.
+`--generate-dependencies`, `--no-docstrings`, `--typed-numpy` (only with the
+`numpy` feature), `--literal-unions`, `--overloads`, `--async-adapters`,
+`--flag-enum-values`, `--open-enum-values`, `--enum-alias-identity`, and
+`--nested-classes`, plus help/version. Family flags retain the same annotation or
+ownership fact as their generation counterparts. Capture keeps only open integer
+values for `--open-enum-values`. External-IR generation selects open string
+mappings. `--check` and `--write-if-changed` conflict and require `--output`.
+Otherwise JSON goes to stdout. Capture accepts no generation, report, or analysis
+flags. Use the root command for ordinary generation.
 
-Capture is strict by default. `--allow-partial` records every retained loss and
-source uncertainty in the validated subset. The inclusive capture-byte limit
-defaults to 67108864; zero rejects every envelope before delivery. Distribution
-names follow the engine's normalization and bounds. Provenance splits at the
-first `=`; duplicate keys are rejected, and empty values are allowed. Keys/values
-and counts use the engine's byte limits. Accept at most 256 module names, each
-1–4096 UTF-8 bytes. Blocklist entries replace the default set when supplied.
-Other acquisition defaults are `Config::default()`; both ordinary Python output
-streams remain suppressed.
+Capture is strict by default. `--allow-partial` records retained losses and source
+uncertainty in the validated subset. The inclusive byte limit defaults to 67108864.
+Zero rejects every envelope. Distribution names follow engine normalization and
+bounds. Provenance splits at the first `=`. Duplicate keys fail and empty values
+are allowed. Keys, values, and counts use engine byte limits. At most 256 module
+names are accepted, each 1–4096 UTF-8 bytes. Supplied blocklist entries replace
+the default. Other acquisition defaults follow `Config::default()`, and both
+ordinary Python output streams stay suppressed.
 
 Argument/metadata errors return `invalid_arguments` (exit 2) before locks or Python
 startup. Capture failures exit 1 with available completeness counts on stderr and
@@ -843,83 +812,59 @@ Replay of a capture through `--ir`: see the
 
 `publication::Request::with_analysis(path)` consumes the ordinary request and
 returns `AnalysisRequest`; starting it returns `AnalysisSession` or
-`AnalysisOutcome`. The session takes a checked `AnalysisOutput` for file
-publication, standard-output delivery or check mode. It does not accept
-independently supplied Rust and analysis bytes, and generation/policy rejection
-can finish through the recovery-report mechanism before any primary write.
+`AnalysisOutcome`. A session accepts checked `AnalysisOutput` for file, stdout, or
+check delivery. It rejects independently supplied Rust/analysis bytes. Generation
+or policy rejection can use recovery-report delivery before any primary write.
 
-All four requested artifact identities must be distinct. The engine locks Rust,
-report and analysis targets together and revalidates the complete set before
-each delivery/check. Normal file delivery and standard output attempt Rust first;
-only a successful primary attempt proceeds to analysis. `--write-if-changed`'s
-library policy applies only to Rust: equal Rust is synchronized and retained,
-while the requested sidecar is written. Check mode requires a Rust file and checks
-both canonical artifacts, retaining separate statuses; acceptance requires both
-current. Check mode never rewrites either artifact. Reports keep their independent
-normal/recovery behavior.
+The four requested artifact identities must differ. The engine locks Rust, report,
+and analysis targets together, then revalidates all before each delivery/check.
+File and stdout delivery attempt Rust first and proceed to analysis only on primary
+success. `--write-if-changed` applies only to Rust: equal Rust is synchronized and
+retained, while the analysis file is written. Check mode requires a Rust file,
+checks both canonical artifacts with separate statuses, and accepts only when both
+are current. It rewrites neither. Reports retain independent normal/recovery behavior.
 
-The failure surface adds `analysis_check_failed`, `analysis_write_failed`,
-`analysis_publication_uncertain` and `analysis_durability_failed`; revalidation
-uses `artifact_revalidation_failed`. Analysis receipts retain path, byte count,
-artifact hash and durability; the JSON's `rust.sha256` remains the separate
-canonical Rust association. Sidecar failure after a successful Rust delivery is
-partial publication. Unsupported or failed directory synchronization keeps a
-visible receipt and CLI exit 3. Repeated or wrong-mode attempts cannot erase an
-earlier receipt/failure, and finalization rejects requested deliveries that were
-never completed.
+Failures use `analysis_check_failed`, `analysis_write_failed`,
+`analysis_publication_uncertain`, or `analysis_durability_failed`. Revalidation uses
+`artifact_revalidation_failed`. Analysis delivery records retain path, byte count,
+hash, and durability. JSON `rust.sha256` remains the canonical Rust association.
+Analysis failure after Rust succeeds is partial publication. Unsupported or failed
+directory synchronization retains a visible record and exits 3. Repeated or
+wrong-mode attempts cannot erase prior records/failures, and finalization rejects
+incomplete requested deliveries.
 
 `AnalysisOutcome::into_legacy_outcome` is an explicit compatibility conversion.
-It keeps the exit class, operation ID, Rust/report state and ordered messages;
-analysis failure codes become the corresponding legacy output categories, and
-analysis receipts are omitted because the old type cannot represent them.
+It keeps the exit class, operation ID, Rust/report state and ordered messages.
+Analysis failure codes become legacy output categories; the old type cannot
+represent the delivery records.
 
 ### Process analysis controls
 
-The process controls are `--analysis PATH`, `--max-analysis-bytes N`,
-`--precision-budget N`, repeated `--precision-reason CODE` and repeated
-`--precision-symbol PATTERN`. They are private `CliArgs` fields, not additions to
-`Args` or `Config`. `--analysis` writes the version-1 sidecar to that explicit
-file; it can accompany file output or Rust-only stdout. `--max-analysis-bytes`
-requires `--analysis`, defaults to 67108864 when omitted, and includes the final
-newline in its inclusive cap. Zero rejects every sidecar before publication.
+These controls belong to `CliArgs`, not `Args` or `Config`; the indexed rows list
+their defaults and dependencies. `--analysis` writes beside file output and leaves
+stdout for Rust. Its size cap includes the final newline; zero rejects every
+nonempty document. `--precision-budget` also works without analysis. Repeated
+reason and symbol values replace defaults. CLI values are not comma-split; symbol
+patterns follow the [precision contract](#precision-policy-contract).
 
-`--precision-budget` selects the inclusive canonical-position limit and works
-with or without a sidecar. Reason and symbol flags require that budget. Repeated
-values replace the default reason/filter sets and follow the engine's validated,
-sorted/deduplicated semantics above. Codes are exact, case-sensitive stable
-`Reason::code()` values; structural/direct reasons are rejected. Selecting a
-`literal_union_*` reason requires `--literal-unions`; otherwise the CLI rejects
-the precision policy before source acquisition. Explicit Any remains excluded
-unless selected. Filters do not change generated Rust. Every explicit pattern
-must match, including when another pattern already covers it. No comma splitting
-or alternative glob syntax is supported.
+Malformed values, missing dependencies, mode conflicts, `invalid_precision_policy`,
+and unmatched-pattern `precision_empty_selection` exit 2. `precision_limit_exceeded`
+and `analysis_byte_limit_exceeded` exit 1. Strict discovery precedes precision and
+serialization. Warning policy applies to the accepted report before delivery.
+Policy rejection publishes no generated artifacts, and reports retain its code.
 
-Malformed values, missing dependencies and mode conflicts are usage errors (exit 2).
-Policy rejections happen before publication, and diagnostic reports keep the code and
-empty outputs. `invalid_precision_policy` and `precision_empty_selection` (unmatched
-pattern) are argument errors and exit 2; `precision_limit_exceeded` and
-`analysis_byte_limit_exceeded` exit 1.
-Strict discovery rejection precedes precision and serialization and keeps
-per-origin diagnostics; warning policy
-runs on the accepted report before delivery.
+With `--check --analysis PATH`, both existing files must match and neither is
+written. Drift returns `output_drift` or `analysis_drift`. Missing or unreadable
+analysis returns `analysis_check_failed`. [Coordinated delivery](#coordinated-analysis-delivery)
+defines write order, partial delivery, and delivery records. The report stays Rust-only.
+`CliOutcome` carries the analysis delivery record.
 
-`--check --analysis PATH` requires existing Rust and analysis files and accepts
-only two current artifacts. Neither file is written. Rust and analysis drift
-diagnostics are `output_drift` and `analysis_drift`; unreadable/missing analysis
-uses `analysis_check_failed`. Reports remain independently delivered. Analysis
-publication failures retain the four stable delivery codes above; Rust delivery
-precedes analysis, so sidecar failure after successful Rust delivery is exit 3.
-`--write-if-changed` retains only equal Rust, then writes the sidecar/report.
-There is no all-or-nothing multi-file guarantee. Report outputs keep their
-Rust-only meaning; the additional receipt lives in the CLI outcome.
-
-`run_cli_outcome(CliArgs)` returns a private-field `CliOutcome`; the process uses
-its typed failures and analysis receipt. `run_cli_detailed(CliArgs)` returns the
-legacy `RunOutcome` through explicit conversion. Configuration and empty-selection
-codes become `InvalidArguments`; numeric/byte rejection becomes `GenerationFailed`;
-sidecar delivery codes map to corresponding output categories. Exit class,
-operation correlation, ordered messages and receipts survive; the legacy type
-cannot carry the extra receipt.
+`run_cli_outcome(CliArgs)` returns private-field `CliOutcome` with typed failures
+and the analysis delivery record. `run_cli_detailed(CliArgs)` converts to legacy
+`RunOutcome`: configuration/empty selection become `InvalidArguments`, numeric/byte
+limits become `GenerationFailed`, and analysis-file codes become output categories.
+Exit class, operation identity, and ordered messages survive. The legacy type omits
+the delivery record.
 
 ### Environment diagnosis
 
@@ -940,35 +885,29 @@ reproducibility identity, or readiness guarantee.
 | `--timeout-seconds N` | 30 | Deadline for the optional startup/import probe. |
 | `--help`, `--version` | display only | Exit zero without inspection; exit 3 with `ERROR[output_publication_uncertain]` when stdout rejects the text. |
 
-Probe limits (module-name count and size, timeout range, output thresholds,
-termination and cleanup) are in the
-[probe resource contract](RESOURCE_BUDGETS.md#environment-diagnosis-probes).
+Probe limits are in the
+[CLI output and environment diagnosis contract](OBSERVABILITY_CONTRACT.md#cli-output-and-environment-diagnosis).
 
-Only `PYO3_PYTHON`, `PYTHONHOME`, `PYTHONPATH` and `VIRTUAL_ENV` values are reported.
-PATH lookup reports `python3`/`python` candidates without executing them; native
-Windows lookup uses the corresponding executable names. Non-Unicode path/value
-rendering is explicitly marked lossy. Build selection, linked runtime and PATH
-candidates cannot substitute for one another. Portable binaries may outlive their
-build interpreter path; a missing historical build executable is a warning, not
-proof that the linked runtime is absent. A runtime selection variable is advisory
-for rebuilding and never retargets the current binary.
+Only `PYO3_PYTHON`, `PYTHONHOME`, `PYTHONPATH`, and `VIRTUAL_ENV` are shown.
+PATH lookup lists `python3`/`python` candidates, including native Windows names,
+without running them. Non-Unicode paths/values are marked lossy. Build selection,
+linked runtime, and PATH candidates remain separate. A portable binary may outlive
+its build interpreter path. Its later absence warns but does not show the linked
+runtime is missing. Runtime selectors guide rebuilding, not the current binary.
 
-`build.python.implementation` and `build.python.version` preserve PyO3's resolved
-interpreter configuration. Native discovery usually records the build interpreter;
-cross, configuration-file and interpreter-free stable-ABI builds need not detect
-one. These fields are not runtime observations. `target_implementation`,
-`target_version` and `target_abi` describe the separately resolved ABI, including
-its compatibility minimum; `executable` is null when unavailable.
+`build.python.implementation` and `build.python.version` report PyO3's resolved
+interpreter configuration, not runtime observations. Native discovery finds the build
+interpreter. Cross, configuration-file, and interpreter-free stable-ABI builds may
+not. `target_implementation`, `target_version`, and `target_abi` report the resolved
+ABI and compatibility minimum. `executable` is null when unavailable.
 
-Exit zero means the requested checks completed with no error diagnostics; warnings
-are retained. Diagnosis/import/probe failures use exit 1; parser and range errors
-use exit 2. Output write failure uses the partial-output exit 3 class.
-Machine output stays on stdout and command/probe diagnostics stay on stderr.
-Diagnostic entries retain severity, stable code, message and actionable guidance.
-Distinct codes cover incompatible runtime version, unavailable runtime metadata,
-missing PATH/build candidates, ignored runtime build selection, missing requested
-features, module import failure, probe startup/exit/protocol/timeout/output limits,
-cleanup failure and output I/O failure.
+Exit 0 means requested checks finished without errors, though warnings may remain.
+Diagnosis/import/probe failures exit 1, parser/range errors exit 2, and output
+write failures exit 3. Machine output goes to stdout. Command and probe diagnostics
+go to stderr. Each diagnostic has severity, stable code, message, and guidance.
+Codes distinguish runtime/version metadata, missing PATH/build candidates, ignored
+runtime selection, missing features, import failure, probe startup/exit/protocol/
+timeout/output limits, cleanup failure, and output I/O failure.
 
 Optional probes disable ordinary bytecode-cache writes in their own environment;
 trusted startup/import code retains its normal capabilities. No package
@@ -984,15 +923,13 @@ build and feature diagnostics. Captured bytes use the environment path value/los
 format. Failed or oversized captures may be null, as may OS-unavailable probe exit
 codes. Non-string `sys.path` entries are inspection errors, not fabricated strings.
 
-JSON diagnostics use the code spellings enumerated by the schema. Parser errors
-(`invalid_arguments`), serialization errors (`doctor_serialization_failed`) and
-stdout write/flush errors (`doctor_output_failed`) are process diagnostics on
-stderr, since the document may be absent or only partially delivered.
-`build.python.initialization_supported` reflects this diagnostic command's
-CPython embedding capability. Explicit initialization on other builds returns
-`runtime_initialization_unsupported` without a probe; external-IR generation and
-default build/linked-runtime inspection retain their independent boundaries.
-The documented pre-initialization metadata calls are CPython-only. Other
-interpreter builds return `runtime_metadata_unsupported` (exit 1) with null linked
-facts, including the unknown initialization state, while retaining build/PATH
-observations. This preserves their supported external-IR linking behavior.
+JSON diagnostics use schema code spellings. Parser errors (`invalid_arguments`),
+serialization errors (`doctor_serialization_failed`) and stdout write/flush errors
+(`doctor_output_failed`) go to stderr because JSON may be missing or partial.
+`build.python.initialization_supported` reports this command's CPython embedding
+support. On other builds, an explicit initialization request (`--initialize` or
+`--module-name`) returns `runtime_initialization_unsupported` without probing.
+External-IR generation and default build/runtime inspection remain available.
+Pre-initialization metadata calls work only on CPython. Other interpreters return
+`runtime_metadata_unsupported` (exit 1) with null linked facts, including unknown
+initialization state, while keeping build/PATH observations and external-IR linking.

@@ -209,7 +209,7 @@ pub(crate) fn project_with_diagnostics(
 }
 
 #[cfg(test)]
-// Keep each independent metering input visible at this test-only projection seam.
+// Keep each independent metering input explicit in this test helper.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn project_metered(
     modules: &[Module],
@@ -244,7 +244,7 @@ pub(crate) fn project_metered(
     )
 }
 
-/// Independent capture options and bounded sidecars passed across the projection seam.
+/// Capture options and bounded sidecars used to project the schema.
 pub(crate) struct ProjectionSettings<'a> {
     pub(crate) typed_numpy: bool,
     pub(crate) include_overloads: bool,

@@ -229,7 +229,6 @@ impl Type {
             ),
             Self::Other(type_name) => Self::map_type(type_name, local_types),
 
-            // Primitives
             Self::PyBool => OutputType::new_identical(quote!(::core::primitive::bool)),
             Self::PyBytes => OutputType::new(
                 quote!(::std::vec::Vec<::core::primitive::u8>),
@@ -252,7 +251,6 @@ impl Type {
                 quote!(&::core::primitive::str),
             ),
 
-            // Enums
             Self::Optional(inner_type) => {
                 let inner_type =
                     inner_type.into_rs_with_explicit_none(local_types, declared, false);
@@ -285,20 +283,9 @@ impl Type {
                 }
             }
 
-            // Collections
-            // A collection-protocol container lowers to the generic
-            // `PyCollection<T>` wrapper emitted once on the external-IR path. The
-            // element type resolves through `local_types` exactly like any other class
-            // reference. The wrapper itself is referenced via a module-relative path
-            // carried separately from Python-name resolution in `LocalTypes` (see
-            // `Module::generate`); if that support path is absent, fall back safely to
-            // a dynamic handle.
+            // External IR emits `PyCollection<T>`; absent support falls back dynamically.
             Self::Collection(inner_type) => {
-                // The generic `PyCollection<T>` wrapper exists only when the external-IR
-                // path emits it (its module-relative path is carried separately in
-                // `local_types`). When that path is absent — the live path never
-                // emits the wrapper, and never produces `Type::Collection` either — fall
-                // back to the untyped handle instead of referencing an undefined type.
+                // The wrapper exists only on the external-IR path, with its path in `local_types`.
                 let wrapper: Option<SynPath> = local_types
                     .collection_wrapper()
                     .map(|local_type| local_type.rust_path().clone());
@@ -323,10 +310,7 @@ impl Type {
                     .with_mapping(Mapping::MissingCollectionWrapper),
                 }
             }
-            // Lower a fixed-shape numeric array to a Rust fixed-size array.
-            // Row-major nesting: the first dimension is the outermost, so
-            // `dims == [M, N]` yields `[[T; N]; M]`. The element type maps exactly
-            // like a scalar of the same Python type.
+            // Row-major nesting makes `dims == [M, N]` yield `[[T; N]; M]`.
             Self::FixedArray(elem, dims) => {
                 let elem_ty = elem.into_rs_with_explicit_none(local_types, declared, false);
                 let contains_py_any = elem_ty.contains_py_any;
@@ -448,7 +432,6 @@ impl Type {
                 }
             }
 
-            // Additional types - std
             // pyo3 0.30 only implements `FromPyObject` for the combined
             // `::std::net::IpAddr` enum (see `pyo3::conversions::std::ipaddr`), not for
             // `Ipv4Addr`/`Ipv6Addr` individually, so an owned/return-position type of a
@@ -470,7 +453,6 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PySlice>),
             ),
 
-            // Additional types - num-complex
             #[cfg(feature = "num-complex")]
             Self::PyComplex => OutputType::new_identical(quote!(::num_complex::Complex64)),
             #[cfg(not(feature = "num-complex"))]
@@ -479,7 +461,6 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyComplex>),
             ),
 
-            // Additional types - datetime
             #[cfg(not(Py_LIMITED_API))]
             Self::PyDate => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyDate>),
@@ -509,7 +490,6 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyTzInfo>),
             ),
 
-            // Python-specific types
             Self::PyCapsule => OutputType::new(
                 quote!(::pyo3::Bound<'py, ::pyo3::types::PyCapsule>),
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyCapsule>),
@@ -524,8 +504,7 @@ impl Type {
                 quote!(&::pyo3::Bound<'py, ::pyo3::types::PyCode>),
             ),
             Self::PyEllipsis => {
-                // `...` has no Rust counterpart and its semantics stay deferred, so it lowers
-                // dynamically.
+                // `...` has no Rust counterpart, so it lowers dynamically.
                 OutputType::new_dynamic(
                     quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
                     quote!(impl ::pyo3::IntoPyObject<'py>),
@@ -637,13 +616,12 @@ impl Type {
     /// derives `Eq + Hash`; see `syntax::enumeration`). A generated *class* newtype
     /// derives only `Debug` and is deliberately excluded, so a `dict`/`set` keyed on a
     /// class degrades to the untyped `Bound<PyDict>`/`Bound<PySet>`. Shared by the dict
-    /// and set gates so the two can never drift.
+    /// and set key checks.
     fn is_hashable_key(&self, local_types: &LocalTypes) -> bool {
         self.is_hashable() || self.is_local_enum(local_types)
     }
 
     fn map_type(type_name: String, local_types: &LocalTypes) -> OutputType {
-        // Try to map the local types
         let type_name_without_delimiters = type_name
             .split_once('[')
             .map_or_else(|| type_name.as_ref(), |s| s.0);
@@ -794,7 +772,6 @@ impl Type {
             }));
         }
 
-        // Unhandled types
         OutputType::new_dynamic(
             quote!(::pyo3::Bound<'py, ::pyo3::types::PyAny>),
             quote!(impl ::pyo3::IntoPyObject<'py>),
@@ -826,7 +803,6 @@ impl Type {
     }
 
     fn try_map_external_type(type_name: &str) -> Option<OutputType> {
-        // Other packages need explicit target types and conversions.
         let base_type = type_name
             .split_once('[')
             .map_or(type_name, |(base_type, _)| base_type);

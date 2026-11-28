@@ -99,8 +99,8 @@ packaged .crate checksum.
 
 Polling can be tuned with PUBLISH_POLL_TIMEOUT_SECONDS,
 PUBLISH_POLL_INTERVAL_SECONDS, and PUBLISH_CURL_TIMEOUT_SECONDS.
-Normal releases require the checked-in Rust 1.100.0 and shared CPython 3.10.22
-pins. --check accepts exact-version overrides for local structural validation.
+Releases require Rust 1.100.0 and shared CPython 3.10.22.
+Only --check accepts other exact versions.
 EOF
 }
 

@@ -62,19 +62,19 @@ function clearArtifacts() {
 
 function countInput() {
   const size = new TextEncoder().encode(input.value).byteLength;
-  byteCount.textContent = `${size.toLocaleString()} / 1,048,576 bytes`;
+  byteCount.textContent = `${size.toLocaleString()} bytes / 1 MiB`;
   const over = size > MAX_REQUEST_BYTES;
   input.classList.toggle('over-limit', over);
   input.disabled = Boolean(activeController);
   inputError.hidden = !over;
-  inputError.textContent = over ? 'This document exceeds the 1 MiB request limit.' : '';
+  inputError.textContent = over ? 'Request exceeds 1 MiB.' : '';
   if (over) setStatus('overlimit', 'Over limit');
   generateButton.disabled = Boolean(activeController) || over;
   return size;
 }
 
 function localValidation() {
-  if (countInput() > MAX_REQUEST_BYTES) return { state: 'overlimit', message: 'Reduce the document to 1 MiB or less before generating.' };
+  if (countInput() > MAX_REQUEST_BYTES) return { state: 'overlimit', message: 'Reduce input to 1 MiB or less, then retry.' };
   let value;
   try {
     value = JSON.parse(input.value);
@@ -84,7 +84,7 @@ function localValidation() {
   if (!value || typeof value !== 'object' || Array.isArray(value)
       || !Object.hasOwn(value, 'schema')
       || !value.schema || typeof value.schema !== 'object' || !Array.isArray(value.schema.modules)) {
-    return { state: 'incomplete', message: 'This document is incomplete. Include schema and schema.modules.' };
+    return { state: 'incomplete', message: 'Include schema.modules.' };
   }
   return null;
 }
@@ -93,7 +93,7 @@ async function readBoundedText(response, signal) {
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
     void response.body?.cancel().catch(() => {});
-    throw new RangeError('The service response exceeds the 16 MiB display limit.');
+    throw new RangeError('The response is over the 16 MiB display limit.');
   }
   if (!response.body) return '';
   const reader = response.body.getReader();
@@ -107,7 +107,7 @@ async function readBoundedText(response, signal) {
       size += value.byteLength;
       if (size > MAX_RESPONSE_BYTES) {
         void reader.cancel().catch(() => {});
-        throw new RangeError('The service response exceeds the 16 MiB display limit.');
+        throw new RangeError('The response is over the 16 MiB display limit.');
       }
       chunks.push(value);
     }
@@ -189,16 +189,16 @@ async function generate() {
   } catch (error) {
     if (controller.signal.aborted || error?.name === 'AbortError') {
       setStatus('idle', 'Cancelled');
-      showMessage('Generation cancelled from this page.');
+      showMessage('Generation cancelled.');
     } else if (error instanceof RangeError) {
       setStatus('overlimit', 'Over limit');
       showMessage(error.message);
     } else if (error instanceof TypeError && /Failed to fetch|Load failed|NetworkError/i.test(error.message)) {
       setStatus('unavailable', 'Unavailable');
-      showMessage('The local generator is unavailable. Check that its service is running and try again.');
+      showMessage('Generator unavailable. Check that the service is running, then retry.');
     } else {
       setStatus('unavailable', 'Unavailable');
-      showMessage(error?.message || 'The local generator could not complete this request.');
+      showMessage(error?.message || 'Local generator could not complete the request.');
     }
   } finally {
     window.clearTimeout(waitTimer);

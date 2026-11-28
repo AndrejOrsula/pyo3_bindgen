@@ -6,12 +6,12 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://andrejorsula.github.io; font-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pyo3_bindgen playground</title>
-  <meta name="description" content="Generate Rust bindings to any Python module in your browser with pyo3_bindgen, then download them as a ready-to-run crate.">
+  <meta name="description" content="Generate Rust bindings for Python modules in your browser with pyo3_bindgen.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="pyo3_bindgen">
   <meta property="og:url" content="https://andrejorsula.github.io/pyo3_bindgen/playground/">
   <meta property="og:title" content="pyo3_bindgen playground">
-  <meta property="og:description" content="Generate Rust bindings to any Python module in your browser with pyo3_bindgen, then download them as a ready-to-run crate.">
+  <meta property="og:description" content="Generate Rust bindings for Python modules in your browser with pyo3_bindgen.">
   <meta property="og:image" content="https://andrejorsula.github.io/img/social-cards/pyo3_bindgen.webp">
   <meta property="og:image:type" content="image/webp">
   <meta property="og:image:width" content="1200">
@@ -38,7 +38,7 @@
       <span class="brand-tag">playground</span>
     </a>
     <a class="demo-home" href="https://andrejorsula.github.io/">Andrej Orsula</a>
-    <p class="tagline">Edit Python, compile Rust, and run it with the generated bindings.</p>
+    <p class="tagline">Generate Rust bindings from Python.</p>
     <p class="status" id="status" role="status" data-state="loading">
       <span class="dot" aria-hidden="true"></span><span id="status-text">Loading pyo3_bindgen playground…</span>
     </p>
@@ -98,7 +98,7 @@
             </div>
           </div>
         </div>
-        <p class="hint">Edit this example or paste Python, then choose <strong>Generate Rust</strong>. Generation and compilation stay in this browser.</p>
+        <p class="hint">Edit Python, then generate.</p>
       </div>
 
       <div class="panel" role="tabpanel" id="panel-package" aria-labelledby="tab-package" hidden>
@@ -120,7 +120,7 @@
           <legend id="installed-title"></legend>
           <div id="installed-modules" class="checks"></div>
         </fieldset>
-        <p class="hint">Pure-Python packages from PyPI and the packages that <a href="https://pyodide.org/en/stable/usage/packages-in-pyodide.html" target="_blank" rel="noopener">Pyodide builds</a>, such as NumPy, install here. Packages that only ship native wheels for other platforms do not.</p>
+        <p class="hint">Install pure-Python or <a href="https://pyodide.org/en/stable/usage/packages-in-pyodide.html" target="_blank" rel="noopener">Pyodide wheels</a>, such as NumPy. Other native wheels cannot run here.</p>
       </div>
 
       <div class="panel" role="tabpanel" id="panel-module" aria-labelledby="tab-module" hidden>
@@ -136,7 +136,7 @@
           <button type="button" class="chip" data-modules="pathlib">pathlib</button>
           <button type="button" class="chip" data-modules="random statistics">random statistics</button>
         </p>
-        <p class="hint">Any module that Python can import here works: the standard library, NumPy, or packages installed in the PyPI tab.</p>
+        <p class="hint">Use standard-library or installed modules.</p>
       </div>
 
       <details class="options" id="options">
@@ -144,29 +144,29 @@
         <div class="option-groups">
           <fieldset>
             <legend>Generate</legend>
-            <label title="Python classes become Rust types with their methods"><input type="checkbox" data-option="generate_classes"> Classes</label>
+            <label title="Bind Python classes and methods"><input type="checkbox" data-option="generate_classes"> Classes</label>
             <label title="Module-level functions"><input type="checkbox" data-option="generate_functions"> Functions</label>
-            <label title="Properties and module constants, with getters and setters"><input type="checkbox" data-option="generate_properties"> Properties</label>
-            <label title="Python enums become Rust enums"><input type="checkbox" data-option="generate_enums"> Enums</label>
-            <label title="typing.TypeVar declarations become type aliases"><input type="checkbox" data-option="generate_type_vars"> Type variables</label>
-            <label title="Re-exports of what the module imports"><input type="checkbox" data-option="generate_imports"> Imports</label>
-            <label title="A prelude module with the names in __all__"><input type="checkbox" data-option="generate_preludes"> <code>__all__</code> prelude</label>
-            <label title="Docstrings become Rust doc comments"><input type="checkbox" data-option="generate_docs"> Doc comments</label>
-            <label title="Constants that record the generator version, module name and input hash"><input type="checkbox" data-option="generate_provenance"> Provenance</label>
+            <label title="Bind properties and module constants"><input type="checkbox" data-option="generate_properties"> Properties</label>
+            <label title="Bind Python enums as Rust enums"><input type="checkbox" data-option="generate_enums"> Enums</label>
+            <label title="Bind typing.TypeVar declarations as type aliases"><input type="checkbox" data-option="generate_type_vars"> Type variables</label>
+            <label title="Re-export imported names"><input type="checkbox" data-option="generate_imports"> Imports</label>
+            <label title="Generate a prelude from __all__"><input type="checkbox" data-option="generate_preludes"> <code>__all__</code> prelude</label>
+            <label title="Include docstrings as Rust doc comments"><input type="checkbox" data-option="generate_docs"> Doc comments</label>
+            <label title="Record generator version, module, and input hash"><input type="checkbox" data-option="generate_provenance"> Provenance</label>
           </fieldset>
           <fieldset>
             <legend>Scope</legend>
-            <label title="Also bind the submodules of a package"><input type="checkbox" data-option="traverse_submodules"> Submodules</label>
-            <label title="Also bind names that start with an underscore"><input type="checkbox" data-option="include_private"> Private names</label>
-            <label title="Also bind the modules that the module imports, as far as they can be found"><input type="checkbox" data-option="generate_dependencies"> Dependencies</label>
-            <label title="Fail instead of skipping submodules or dependencies that cannot be read"><input type="checkbox" data-option="strict_completeness"> Require completeness</label>
+            <label title="Bind package submodules"><input type="checkbox" data-option="traverse_submodules"> Submodules</label>
+            <label title="Bind names that start with an underscore"><input type="checkbox" data-option="include_private"> Private names</label>
+            <label title="Also bind importable dependencies"><input type="checkbox" data-option="generate_dependencies"> Dependencies</label>
+            <label title="Fail when a submodule or dependency cannot be read"><input type="checkbox" data-option="strict_completeness"> Require completeness</label>
             <label class="field skip" title="Attributes with these names are skipped"><span>Skip names</span><input id="blocklist" data-option="blocklist_names" autocomplete="off" spellcheck="false"></label>
           </fieldset>
           <fieldset>
             <legend>Rust API</legend>
-            <label title="Subclasses inherit shared methods through *Methods traits instead of repeating them"><input type="checkbox" data-option="deduplicate_inherited_members"> Share inherited methods</label>
-            <label title="Methods are also callable directly on each type, without importing its trait"><input type="checkbox" data-option="generate_inherent_forwarders"> Direct method calls</label>
-            <label title="A builder per function that lets Rust leave out optional arguments"><input type="checkbox" data-option="call_builders"> Call builders</label>
+            <label title="Share inherited methods through *Methods traits"><input type="checkbox" data-option="deduplicate_inherited_members"> Share inherited methods</label>
+            <label title="Call methods directly without importing their trait"><input type="checkbox" data-option="generate_inherent_forwarders"> Direct method calls</label>
+            <label title="Omit optional arguments with a builder"><input type="checkbox" data-option="call_builders"> Call builders</label>
           </fieldset>
         </div>
         <button type="button" class="link" id="options-reset">Reset to defaults</button>
@@ -175,7 +175,7 @@
       <div class="run">
         <button type="button" class="primary" id="generate" disabled>Generate Rust</button>
         <button type="button" class="secondary" id="cancel" hidden>Cancel</button>
-        <label class="live" title="Generate again shortly after you edit the code or change an option"><input type="checkbox" id="live" checked> Live</label>
+        <label class="live" title="Regenerate after code or option changes"><input type="checkbox" id="live" checked> Live</label>
         <span class="kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
       </div>
     </section>
@@ -184,16 +184,16 @@
       <h2 class="visually-hidden" id="output-title">Rust output</h2>
       <div class="output-head">
         <div class="tabs" role="tablist" aria-label="Output" id="views" hidden>
-          <button type="button" role="tab" id="view-overview" aria-controls="code-wrap" aria-selected="true" title="Each Python item beside the Rust that calls it">Overview</button>
-          <button type="button" role="tab" id="view-crate" aria-controls="code-wrap" aria-selected="false" tabindex="-1" title="The files of the crate that Download crate saves">Crate</button>
-          <button type="button" role="tab" id="view-types" aria-controls="code-wrap" aria-selected="false" tabindex="-1" title="How each annotated Python type became a Rust type">Type map</button>
-          <button type="button" role="tab" id="view-report" aria-controls="code-wrap" aria-selected="false" tabindex="-1" title="What was generated, and any warnings">Report</button>
+          <button type="button" role="tab" id="view-overview" aria-controls="code-wrap" aria-selected="true" title="Python items and Rust bindings">Overview</button>
+          <button type="button" role="tab" id="view-crate" aria-controls="code-wrap" aria-selected="false" tabindex="-1" title="Files in the downloaded crate">Crate</button>
+          <button type="button" role="tab" id="view-types" aria-controls="code-wrap" aria-selected="false" tabindex="-1" title="Python annotations and their Rust types">Type map</button>
+          <button type="button" role="tab" id="view-report" aria-controls="code-wrap" aria-selected="false" tabindex="-1" title="Generated items and warnings">Report</button>
         </div>
         <div class="actions">
           <button type="button" class="secondary" id="copy" disabled>Copy Overview</button>
-          <button type="button" class="secondary" id="show-example-call" disabled title="Open the editable src/main.rs in the crate viewer">Show starter src/main.rs</button>
-          <button type="button" class="primary" id="compile-run" disabled aria-describedby="compiler-cost" title="The first run downloads compiler assets and starts a Linux VM. Later runs may reuse the last successful compile for identical files; edits use the warm VM while it is retained.">Compile and run</button>
-          <button type="button" class="primary" id="download" disabled title="A ZIP of a Cargo project with these bindings, an example main.rs, and a README">Download crate</button>
+          <button type="button" class="secondary" id="show-example-call" disabled title="Edit the starter src/main.rs">Edit starter</button>
+          <button type="button" class="primary" id="compile-run" disabled aria-describedby="compiler-cost" title="Identical files reuse a successful build. Edits reuse the running VM.">Compile and run</button>
+          <button type="button" class="primary" id="download" disabled title="Download a Cargo crate with bindings and a sample">Download crate</button>
         </div>
       </div>
       <div class="toolbar" id="toolbar" hidden>
@@ -220,15 +220,15 @@
         <div class="view" id="view" hidden></div>
         <div class="empty" id="empty">
           <ol class="steps" id="steps" aria-label="Getting ready">
-            <li data-step="python"><span class="step-mark" aria-hidden="true"></span><span><strong>Start Python</strong><span class="hint">Python 3.14 for the browser, from Pyodide</span></span></li>
-            <li data-step="generator"><span class="step-mark" aria-hidden="true"></span><span><strong>Install pyo3_bindgen</strong><span class="hint">The generator, compiled to WebAssembly</span></span></li>
-            <li data-step="generate"><span class="step-mark" aria-hidden="true"></span><span><strong>Generate bindings</strong><span class="hint">For the example on the left</span></span></li>
+            <li data-step="python"><span class="step-mark" aria-hidden="true"></span><span><strong>Start Python</strong><span class="hint">Pyodide · Python 3.14</span></span></li>
+            <li data-step="generator"><span class="step-mark" aria-hidden="true"></span><span><strong>Load pyo3_bindgen</strong><span class="hint">WebAssembly generator</span></span></li>
+            <li data-step="generate"><span class="step-mark" aria-hidden="true"></span><span><strong>Generate bindings</strong><span class="hint">From the input</span></span></li>
           </ol>
-          <p class="empty-text" id="empty-text" hidden>The generated Rust appears here.</p>
+          <p class="empty-text" id="empty-text" hidden>Generate bindings to see the crate.</p>
         </div>
-        <p class="stale" id="stale" hidden>Outdated: this shows the last bindings that generated.</p>
+        <p class="stale" id="stale" hidden>Bindings are out of date. Generate again.</p>
       </div>
-      <p class="rust-editor-help" id="rust-editor-help" hidden>Edit src/main.rs directly. Rust edits affect compilation and the downloaded crate; shared links include Python inputs only.</p>
+      <p class="rust-editor-help" id="rust-editor-help" hidden>Runs and downloads include Rust edits. Shared links omit them.</p>
       <p class="message" id="message" role="alert" hidden></p>
       <button type="button" class="secondary" id="retry" hidden>Retry Python startup</button>
       <p class="message note" id="note" role="status" hidden></p>
@@ -264,7 +264,7 @@
   </main>
 
   <footer class="foot">
-    <p class="about">Your Python and Rust source stay in this browser and are not sent to a server for generation or compilation. Python code and imported packages can make network requests. Shared links include Python inputs but exclude Rust edits; downloaded crates include your edited <code>src/main.rs</code>. First compilation downloads the browser compiler assets. Python packages install from PyPI or Pyodide.</p>
+    <p class="about">Inputs stay in your browser. Python and packages may use the network. Shared links include Python inputs and options; downloads include Rust edits. The first Rust build downloads the compiler.</p>
     <p><span class="demo-home"><a class="demo-home" href="https://andrejorsula.github.io/demos/">More demos</a> · </span><a href="curated/">Precomputed reference</a> · <a id="compiler-notices" href="compiler/licenses/README.html" hidden>Compiler licenses and sources</a> · <a href="https://github.com/AndrejOrsula/pyo3_bindgen" target="_blank" rel="noopener">GitHub</a> · <a href="https://docs.rs/pyo3_bindgen" target="_blank" rel="noopener">Docs</a> · <a href="https://crates.io/crates/pyo3_bindgen" target="_blank" rel="noopener">crates.io</a> · <span id="build-info"></span></p>
   </footer>
 </body>

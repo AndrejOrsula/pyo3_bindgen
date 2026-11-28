@@ -238,7 +238,6 @@ impl Module {
         let mut exports = Vec::new();
         let mut type_aliases = Vec::new();
 
-        // Extra configuration for top-level modules
         let is_top_level = top_level_modules.contains(self);
         if is_top_level {
             output.extend(syntax::lint_allowance());
@@ -254,7 +253,6 @@ impl Module {
             }
         }
 
-        // Get the names of all functions to avoid name clashes
         let mut scoped_function_names = if cfg.generate_functions {
             NameAllocator::from_python_names(
                 self.functions.iter().map(|function| function.name.name()),
@@ -307,7 +305,6 @@ impl Module {
             }
         }
 
-        // Generate the module content
         let mut module_content = proc_macro2::TokenStream::new();
         // Imports
         for emitted_import in &emitted_imports {
@@ -876,7 +873,6 @@ impl Module {
             proc_macro2::TokenStream::new()
         };
 
-        // Finalize the module with its content
         let name = self.name.name();
         let module_ident: syn::Ident = if let Some(ident) =
             naming::rust_ident(name, SymbolKind::Module)
