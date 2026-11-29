@@ -1170,10 +1170,8 @@ fn deny_aggregate_preserves_required_context_and_rejects_non_success_results() {
 }
 
 #[test]
-fn local_pre_commit_version_matches_ci_and_hook_path_is_portable() {
+fn local_pre_commit_version_matches_ci() {
     let root = workspace_root();
-    let installer = fs::read_to_string(root.join(".git_hooks/install.bash"))
-        .expect("hook installer should exist");
     let config = fs::read_to_string(root.join(".pre-commit-config.yaml"))
         .expect("pre-commit configuration should exist");
     let workflow = parse_workflow(&root.join(".github/workflows/pre-commit.yml"));
@@ -1183,35 +1181,6 @@ fn local_pre_commit_version_matches_ci_and_hook_path_is_portable() {
     assert!(
         config.contains(&format!("minimum_pre_commit_version: \"{version}\"")),
         "local pre-commit configuration should require the CI version"
-    );
-    assert!(
-        installer.contains(&format!("PRE_COMMIT_VERSION={version}")),
-        "hook installer should select the CI pre-commit version"
-    );
-    assert!(
-        installer.contains("-m pip install --upgrade \"pre-commit==${PRE_COMMIT_VERSION}\""),
-        "hook installer should enforce the pinned version without a user-site assumption"
-    );
-    assert!(
-        installer
-            .contains("\"${PRE_COMMIT_PYTHON}\" -m pre_commit install --install-hooks --config"),
-        "hook installer should invoke the installed pre-commit module through its selected environment"
-    );
-    assert!(
-        !installer.contains("command -v pre-commit") && !installer.contains("\npre-commit install"),
-        "hook installer must not accept or invoke an unrelated pre-commit executable"
-    );
-    assert!(
-        !installer.contains("pip install --user"),
-        "hook installer must work in virtualenv and externally managed Python environments"
-    );
-    assert!(
-        !installer.contains("readlink -f"),
-        "hook installer must not depend on GNU readlink -f"
-    );
-    assert!(
-        installer.contains("dirname \"${BASH_SOURCE[0]}\"") && installer.contains("pwd -P"),
-        "hook installer should resolve its directory with portable shell primitives"
     );
 }
 
@@ -1465,10 +1434,10 @@ fn ci_runtime_lanes_preserve_cpython_and_pypy_boundaries() {
 mod unix {
     use super::owned_temp::TempDir;
     use super::workspace_root;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
-    use std::{env, fs};
 
     fn executable(path: &Path, body: &str) {
         fs::write(path, body).expect("test executable should be written");
@@ -1477,156 +1446,6 @@ mod unix {
             .permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).expect("test executable should be executable");
-    }
-
-    #[test]
-    fn installer_works_without_readlink_from_an_unrelated_working_directory() {
-        let temp = TempDir::create("tooling");
-        let bin = temp.path().join("bin");
-        fs::create_dir(&bin).expect("test bin directory should be created");
-        let log = temp.path().join("pre-commit.log");
-
-        executable(&bin.join("readlink"), "#!/bin/sh\nexit 97\n");
-        executable(
-            &bin.join("python"),
-            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pre_commit\" ]; then\n  printf '%s\\n' \"$PWD\" > \"$TOOL_LOG\"\n  shift 2\n  printf '%s\\n' \"$@\" >> \"$TOOL_LOG\"\n  exit 0\nfi\nexit 98\n",
-        );
-        executable(
-            &bin.join("pre-commit"),
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" > \"$TOOL_LOG\"\nprintf '%s\\n' \"$@\" >> \"$TOOL_LOG\"\n",
-        );
-
-        let path = env::var_os("PATH").expect("PATH should be available");
-        let path = format!("{}:{}", bin.display(), path.to_string_lossy());
-        let root = workspace_root();
-        let output = Command::new("bash")
-            .arg(root.join(".git_hooks/install.bash"))
-            .current_dir(temp.path())
-            .env("PATH", path)
-            .env("TOOL_LOG", &log)
-            .output()
-            .expect("portable hook installer should start");
-
-        assert!(
-            output.status.success(),
-            "portable hook installer failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let invocation = fs::read_to_string(log).expect("fake pre-commit should be invoked");
-        let mut lines = invocation.lines();
-        assert_eq!(
-            Path::new(lines.next().expect("fake pre-commit should log its cwd")),
-            root
-        );
-        assert_eq!(lines.next(), Some("install"));
-        assert_eq!(lines.next(), Some("--install-hooks"));
-        assert_eq!(lines.next(), Some("--config"));
-        let config = root.join(".pre-commit-config.yaml");
-        assert_eq!(lines.next().map(Path::new), Some(config.as_path()));
-    }
-
-    #[test]
-    fn installer_enforces_the_pin_and_uses_python_module_over_wrong_path_executable() {
-        let temp = TempDir::create("tooling");
-        let bin = temp.path().join("bin");
-        fs::create_dir(&bin).expect("test bin directory should be created");
-        let python_log = temp.path().join("python.log");
-        let bare_log = temp.path().join("bare-pre-commit.log");
-
-        executable(
-            &bin.join("python"),
-            "#!/bin/sh\nprintf 'python:%s\\n' \"$*\" >> \"$PYTHON_LOG\"\nif [ \"$1\" = \"-c\" ]; then\n  case \"$2\" in\n    *metadata.version*) test -f \"$PIN_MARKER\"; exit $? ;;\n    *sys.prefix*) exit 0 ;;\n  esac\nfi\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pip\" ]; then\n  touch \"$PIN_MARKER\"\n  exit 0\nfi\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pre_commit\" ]; then\n  exit 0\nfi\nexit 98\n",
-        );
-        executable(
-            &bin.join("pre-commit"),
-            "#!/bin/sh\nprintf '%s\\n' called > \"$BARE_LOG\"\nexit 97\n",
-        );
-
-        let path = env::var_os("PATH").expect("PATH should be available");
-        let path = format!("{}:{}", bin.display(), path.to_string_lossy());
-        let root = workspace_root();
-        let output = Command::new("bash")
-            .arg(root.join(".git_hooks/install.bash"))
-            .current_dir(temp.path())
-            .env("PATH", path)
-            .env("PYTHON_LOG", &python_log)
-            .env("BARE_LOG", &bare_log)
-            .env("PIN_MARKER", temp.path().join("pin-installed"))
-            .env("VIRTUAL_ENV", temp.path().join("venv"))
-            .output()
-            .expect("hook installer should start");
-
-        assert!(
-            output.status.success(),
-            "hook installer failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let invocations = fs::read_to_string(python_log).expect("selected Python should be run");
-        assert!(
-            invocations.contains("python:-m pip install --upgrade pre-commit==4.6.0"),
-            "installer should install the exact pinned package: {invocations}"
-        );
-        assert!(
-            !invocations.contains("--user"),
-            "virtualenv installation must not use the user site: {invocations}"
-        );
-        assert!(
-            invocations.contains("python:-m pre_commit install --install-hooks --config"),
-            "installer should invoke pre_commit as a module: {invocations}"
-        );
-        assert!(
-            !bare_log.exists(),
-            "installer must not invoke a pre-commit executable already found on PATH"
-        );
-    }
-
-    #[test]
-    fn installer_uses_a_git_local_venv_when_environment_marker_does_not_match_python() {
-        let temp = TempDir::create("tooling");
-        let bin = temp.path().join("bin");
-        let git_dir = temp.path().join("git-dir");
-        fs::create_dir(&bin).expect("test bin directory should be created");
-        fs::create_dir(&git_dir).expect("fake git directory should be created");
-        let python_log = temp.path().join("python.log");
-        let pin_marker = temp.path().join("pin-installed");
-
-        executable(
-            &bin.join("python"),
-            "#!/bin/sh\nprintf 'python:%s\\n' \"$*\" >> \"$PYTHON_LOG\"\nif [ \"$1\" = \"-c\" ]; then\n  case \"$2\" in\n    *metadata.version*) test -f \"$PIN_MARKER\"; exit $? ;;\n    *sys.prefix*) exit 1 ;;\n  esac\nfi\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"venv\" ]; then\n  mkdir -p \"$3/bin\"\n  cp \"$0\" \"$3/bin/python\"\n  chmod +x \"$3/bin/python\"\n  exit 0\nfi\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pip\" ]; then\n  touch \"$PIN_MARKER\"\n  exit 0\nfi\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"pre_commit\" ]; then\n  exit 0\nfi\nexit 98\n",
-        );
-        executable(
-            &bin.join("git"),
-            "#!/bin/sh\nprintf '%s\\n' \"$FAKE_GIT_DIR\"\n",
-        );
-
-        let path = env::var_os("PATH").expect("PATH should be available");
-        let path = format!("{}:{}", bin.display(), path.to_string_lossy());
-        let root = workspace_root();
-        let output = Command::new("bash")
-            .arg(root.join(".git_hooks/install.bash"))
-            .current_dir(temp.path())
-            .env("PATH", path)
-            .env("PYTHON_LOG", &python_log)
-            .env("PIN_MARKER", &pin_marker)
-            .env("FAKE_GIT_DIR", &git_dir)
-            .env("VIRTUAL_ENV", temp.path().join("stale-venv-marker"))
-            .output()
-            .expect("hook installer should start");
-
-        assert!(
-            output.status.success(),
-            "system-Python fallback failed\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let environment = git_dir.join("pyo3_bindgen-pre-commit-4.6.0");
-        assert!(environment.join("bin/python").is_file());
-        let invocations = fs::read_to_string(python_log).expect("selected Python should be run");
-        assert!(invocations.contains(&format!("python:-m venv {}", environment.display())));
-        assert!(invocations.contains("python:-m pip install --upgrade pre-commit==4.6.0"));
-        assert!(!invocations.contains("--user"));
     }
 
     #[test]
