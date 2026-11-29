@@ -5264,8 +5264,8 @@ fn setter_type_is_honored() {
 }
 
 /// An `Optional[<in-IR class>]` property must lower per the contract rows
-/// `Optional[T]` -> `Option<T_owned>` / `Option<T_param>` and class-reference -> newtype
-/// (`docs/EXTERNAL_IR_LOWERING_CONTRACT.md)`: the getter returns
+/// `Optional[T]` -> `Option<T_owned>` / `Option<T_param>` and class-reference -> newtype:
+/// the getter returns
 /// `PyResult<Option<A>>` and the setter takes `p_value: Option<A>` — never a degraded
 /// `Bound<PyAny>` and never a dangling reference. This checks both the generated getter and
 /// setter for an optional class-valued property.

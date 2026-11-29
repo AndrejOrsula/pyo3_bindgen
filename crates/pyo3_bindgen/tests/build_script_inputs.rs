@@ -7,10 +7,91 @@ use std::time::{Duration, SystemTime};
 #[allow(dead_code)]
 mod bounded_consumer;
 
+const SCHEMA_JSON: &str = r#"{
+  "modules": [
+    {
+      "name": "math",
+      "is_package": false,
+      "functions": [
+        {
+          "name": "math.sqrt",
+          "kind": "Function",
+          "params": [
+            {
+              "name": "x",
+              "kind": "PositionalOnly",
+              "annotation": "float",
+              "has_default": false
+            }
+          ],
+          "return_type": "float"
+        }
+      ]
+    }
+  ]
+}"#;
+const SCHEMA_BUILD: &str = r#"use pyo3_bindgen::{Codegen, SchemaIr};
+use std::path::PathBuf;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-env-changed=PYO3_BINDGEN_SCHEMA");
+    let schema_path = PathBuf::from(
+        std::env::var_os("PYO3_BINDGEN_SCHEMA").unwrap_or_else(|| "schema.json".into()),
+    );
+    println!("cargo:rerun-if-changed={}", schema_path.display());
+    let schema: SchemaIr = serde_json::from_slice(&std::fs::read(schema_path)?)?;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?)
+        .join("bindings.rs");
+    Codegen::default()
+        .modules_from_ir(schema)?
+        .build_if_changed(output)?;
+    Ok(())
+}"#;
+const SCHEMA_MAIN: &str = r#"include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        assert_eq!(math::sqrt(py, 81.0)?, 9.0);
+        assert!(math::sqrt(py, -1.0).is_err());
+        Ok(())
+    })
+}"#;
+const DYNAMIC_PYTHON: &str = r#"def payload():
+    return {"answer": 42, "label": "life"}"#;
+const DYNAMIC_MAIN: &str = r#"use pyo3::prelude::*;
+
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> PyResult<()> {
+    Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        let value: Bound<'_, PyAny> = tutorial::payload(py)?;
+        let answer: i64 = value.get_item("answer")?.extract()?;
+        let label: String = value.get_item("label")?.extract()?;
+        assert_eq!(answer, 42);
+        assert_eq!(label, "life");
+        assert!(value.get_item("label")?.extract::<i64>().is_err());
+        Ok(())
+    })
+}"#;
+const BUILDER_PYTHON: &str = r#"def greet(name: str, prefix: str = "Hello") -> str:
+    return f"{prefix}, {name}!""#;
+const BUILDER_OPTIONS: &str = r"        .with_generation_options(pyo3_bindgen::GenerationOptions::new().with_call_builders(true))";
+const BUILDER_MAIN: &str = r#"include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        assert_eq!(tutorial::greet_builder(py, "Ada")?.call()?, "Hello, Ada!");
+        assert_eq!(tutorial::greet_builder(py, "Ada")?.with_prefix("Hi")?.call()?, "Hi, Ada!");
+        Ok(())
+    })
+}"#;
+
 fn section<'a>(readme: &'a str, title: &str) -> &'a str {
     let rest = readme
         .split_once(&format!("{title}\n"))
-        .unwrap_or_else(|| panic!("usage guide is missing section {title}"))
+        .unwrap_or_else(|| panic!("README is missing section {title}"))
         .1;
     rest.split_once("\n### ").map_or(rest, |(body, _)| body)
 }
@@ -19,9 +100,9 @@ fn snippet<'a>(section: &'a str, language: &str, index: usize) -> &'a str {
     section
         .split(&format!("```{language}\n"))
         .nth(index + 1)
-        .unwrap_or_else(|| panic!("usage guide section is missing {language} block {index}"))
+        .unwrap_or_else(|| panic!("README section is missing {language} block {index}"))
         .split_once("\n```")
-        .expect("usage guide code fence must close")
+        .expect("README code fence must close")
         .0
 }
 
@@ -146,20 +227,24 @@ fn change_input(path: &Path, contents: &str) {
 }
 
 #[test]
-fn documented_schema_build_tracks_inputs_and_retains_equal_output() {
-    let Some(root) = bounded_consumer::workspace_root("documented_schema_build") else {
+fn schema_build_tracks_inputs_and_retains_equal_output() {
+    let Some(root) = bounded_consumer::workspace_root("schema_build") else {
         return;
     };
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
-    let schema_section = section(&usage, "### Reproducible schema builds");
+    let usage = fs::read_to_string(root.join("README.md")).unwrap();
+    let dependencies = snippet(section(&usage, "### Build script"), "toml", 0).replacen(
+        "\n\n[dependencies]",
+        "\nserde_json = \"1\"\n\n[dependencies]",
+        1,
+    );
     let mut consumer = consumer(
         &root,
-        "documented_schema_build",
-        snippet(schema_section, "toml", 0),
-        snippet(schema_section, "rs", 0),
-        snippet(schema_section, "rs", 1),
+        "schema_build",
+        &dependencies,
+        SCHEMA_BUILD,
+        SCHEMA_MAIN,
     );
-    let schema = snippet(schema_section, "json", 0);
+    let schema = SCHEMA_JSON;
     for name in ["schema.json", "equivalent.json"] {
         fs::write(consumer.path().join(name), schema).unwrap();
     }
@@ -211,8 +296,8 @@ fn documented_live_build_tracks_source_and_environment() {
     let Some(root) = bounded_consumer::workspace_root("documented_live_build") else {
         return;
     };
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
-    let live = section(&usage, "Option 1: Build script");
+    let usage = fs::read_to_string(root.join("README.md")).unwrap();
+    let live = section(&usage, "### Build script");
     let mut consumer = consumer(
         &root,
         "documented_live_build",
@@ -255,53 +340,42 @@ fn documented_live_build_tracks_source_and_environment() {
 }
 
 #[test]
-fn documented_dynamic_consumer_extracts_and_rejects_mismatched_values() {
-    let Some(root) = bounded_consumer::workspace_root("documented_dynamic_consumer") else {
+fn dynamic_consumer_extracts_and_rejects_mismatched_values() {
+    let Some(root) = bounded_consumer::workspace_root("dynamic_consumer") else {
         return;
     };
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
-    let live = section(&usage, "Option 1: Build script");
-    let dynamic = section(&usage, "### Working with dynamic values");
+    let usage = fs::read_to_string(root.join("README.md")).unwrap();
+    let live = section(&usage, "### Build script");
     let mut consumer = consumer(
         &root,
-        "documented_dynamic_consumer",
+        "dynamic_consumer",
         snippet(live, "toml", 0),
         snippet(live, "rs", 0),
-        snippet(dynamic, "rs", 0),
+        DYNAMIC_MAIN,
     );
-    fs::write(
-        consumer.path().join("tutorial.py"),
-        snippet(dynamic, "py", 0),
-    )
-    .unwrap();
+    fs::write(consumer.path().join("tutorial.py"), DYNAMIC_PYTHON).unwrap();
     run(&mut consumer, &[]);
 }
 
 #[test]
-fn documented_builder_consumer_omits_and_supplies_python_defaults() {
-    let Some(root) = bounded_consumer::workspace_root("documented_builder_consumer") else {
+fn builder_consumer_omits_and_supplies_python_defaults() {
+    let Some(root) = bounded_consumer::workspace_root("builder_consumer") else {
         return;
     };
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
-    let live = section(&usage, "Option 1: Build script");
-    let builders = section(&usage, "### Omitting Python default arguments");
+    let usage = fs::read_to_string(root.join("README.md")).unwrap();
+    let live = section(&usage, "### Build script");
     let anchor = "Codegen::new(config)";
     let (before, after) = snippet(live, "rs", 0)
         .split_once(anchor)
-        .expect("Option 1 must contain the documented insertion point");
-    let options = snippet(builders, "rs", 0);
-    let build = format!("{before}{anchor}\n{options}{after}");
+        .expect("the README build script must contain the insertion point");
+    let build = format!("{before}{anchor}\n{BUILDER_OPTIONS}{after}");
     let mut consumer = consumer(
         &root,
-        "documented_builder_consumer",
+        "builder_consumer",
         snippet(live, "toml", 0),
         &build,
-        snippet(builders, "rs", 1),
+        BUILDER_MAIN,
     );
-    fs::write(
-        consumer.path().join("tutorial.py"),
-        snippet(builders, "py", 0),
-    )
-    .unwrap();
+    fs::write(consumer.path().join("tutorial.py"), BUILDER_PYTHON).unwrap();
     run(&mut consumer, &[]);
 }

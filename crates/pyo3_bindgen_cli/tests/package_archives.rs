@@ -184,30 +184,40 @@ fn nested_cargo_timeout_override_accepts_only_whole_seconds_in_range() {
     }
 }
 
+const CAPTURE_PYTHON: &str = r"def answer(value: int = 40, *, offset: int = 2) -> int:
+    return value + offset";
+const CAPTURE_MAIN: &str = r#"include!("bindings.rs");
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        assert_eq!(captured_tutorial::answer_builder(py)?.call()?, 42);
+        assert_eq!(
+            captured_tutorial::answer_builder(py)?.with_value(7)?.with_offset(3)?.call()?,
+            10,
+        );
+        Ok(())
+    })
+}"#;
+const CAPTURE_COMMANDS: [&str; 3] = [
+    r"env PYTHONPATH=. pyo3_bindgen capture --module-name captured_tutorial --no-traverse-submodules --allow-partial --output capture.json",
+    r"pyo3_bindgen --ir capture.json --call-builders --output src/bindings.rs --report replay-report.json",
+    r"env PYTHONPATH=. cargo run",
+];
+
 #[test]
-fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
+fn capture_replay_workflow_runs_in_both_consumer_editions() {
     let Some((root, _)) = source_workspace() else {
-        eprintln!("SKIP capture tutorial: source workspace unavailable in package archive");
+        eprintln!("SKIP capture replay: source workspace unavailable in package archive");
         return;
     };
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
-    let section = usage
-        .split_once("### Capturing and replaying Python interfaces\n")
-        .expect("usage guide capture tutorial must exist")
-        .1
-        .split("\n### ")
-        .next()
-        .unwrap();
-    let snippet = |language: &str, index: usize| {
-        section
-            .split(&format!("```{language}\n"))
-            .nth(index + 1)
-            .unwrap_or_else(|| panic!("missing capture tutorial {language} block {index}"))
-            .split_once("\n```")
-            .unwrap()
-            .0
-    };
-    // Execute the documented argument vectors directly, without a shell.
+    // Reuse the runtime dependency of the README build script.
+    let usage = fs::read_to_string(root.join("README.md")).unwrap();
+    let dependencies = usage
+        .split_once("\n[dependencies]\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .expect("README build script must declare runtime dependencies")
+        .0;
+    // Execute the argument vectors directly, without a shell.
     let command = |text: &str, directory: &TempDir| {
         let words: Vec<_> = text.split_whitespace().collect();
         let mut words = words.as_slice();
@@ -239,16 +249,15 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
         fs::create_dir(directory.path().join("src")).unwrap();
         fs::write(
             directory.path().join("captured_tutorial.py"),
-            snippet("py", 0),
+            CAPTURE_PYTHON,
         )
         .unwrap();
-        fs::write(directory.path().join("src/main.rs"), snippet("rs", 0)).unwrap();
+        fs::write(directory.path().join("src/main.rs"), CAPTURE_MAIN).unwrap();
         fs::write(directory.path().join("Cargo.toml"), format!(
-            "[package]\nname = \"capture_tutorial\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n{}\n",
-            snippet("toml", 0)
+            "[package]\nname = \"capture_tutorial\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n[workspace]\n\n[dependencies]\n{dependencies}\n"
         )).unwrap();
-        for (index, label) in [(0, "documented capture"), (1, "documented replay")] {
-            let mut command = command(snippet("sh", index), &directory);
+        for (index, label) in [(0, "capture"), (1, "replay")] {
+            let mut command = command(CAPTURE_COMMANDS[index], &directory);
             if index == 1 {
                 command.env("PYTHONHOME", directory.path().join("unavailable-python"));
             }
@@ -270,11 +279,11 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
                 .unwrap();
         assert_eq!(
             report["complete"], true,
-            "documented replay should report complete output"
+            "replay should report complete output"
         );
         assert!(
             report["python"].is_null(),
-            "documented replay should not require a Python runtime: {report}"
+            "replay should not require a Python runtime: {report}"
         );
         assert!(
             report["diagnostics"]
@@ -283,14 +292,14 @@ fn documented_capture_replay_workflow_runs_in_both_consumer_editions() {
                 .iter()
                 .any(|item| item["code"] == "capture_manifest")
         );
-        let mut runtime = command(snippet("sh", 2), &directory);
+        let mut runtime = command(CAPTURE_COMMANDS[2], &directory);
         let output = run_or_panic(
-            "documented capture consumer",
+            "capture consumer",
             &mut runtime,
             nested_cargo_timeout(CONSUMER_TIMEOUT),
             &mut directory,
         );
-        assert_command_succeeds("documented capture consumer", output);
+        assert_command_succeeds("capture consumer", output);
     }
 }
 
@@ -1780,11 +1789,8 @@ fn publishable_archives_contain_canonical_licenses_and_portable_readme() {
         }
     }
 
-    // crates.io renders this README outside the packaged archive, so license
-    // links must resolve independently of both archive-relative paths and a
-    // release tag that may not exist yet.
-    assert!(readme.contains("[MIT](https://opensource.org/license/mit/)"));
-    assert!(readme.contains("[Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)"));
+    // crates.io renders this README outside the packaged archive, so links
+    // must not point at archive-relative license or crate paths.
     assert!(!readme.contains("](LICENSE-MIT)"));
     assert!(!readme.contains("](LICENSE-APACHE)"));
     assert!(!readme.contains("](./crates/pyo3_bindgen_engine/"));

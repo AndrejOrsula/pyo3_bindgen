@@ -6,60 +6,103 @@
   </a>
 </p>
 
-Generate Rust bindings for Python modules with PyO3. The experimental
-`import_python!` macro imports Python’s `math` module at compile time.
+Generate typed [PyO3](https://pyo3.rs) bindings for Python modules.
+**[Try it in your browser.](https://andrejorsula.github.io/pyo3_bindgen/playground/)**
 
-[Try the browser playground](https://andrejorsula.github.io/pyo3_bindgen/playground/)
+- **Typed API:** annotations become Rust types; classes, inheritance, and enums become structs,
+  traits, and Rust enums, with docstrings as doc comments.
+- **Default arguments:** call builders omit arguments that have Python defaults.
+- **Python-free builds:** generate from `.pyi` stubs or a captured JSON interface.
+- **Selection:** generate only the symbols you need.
+- **NumPy and complex numbers:** the `numpy` and `num-complex` features map them to Rust types.
 
-```rust
-pyo3_bindgen::import_python!("math");
+## Usage
+
+Requires Rust 1.85+ and CPython 3.9–3.14 with a shared `libpython`. Set `PYO3_PYTHON` to choose
+the interpreter. Live generation imports modules and may run their code, so use trusted modules.
+
+### Build script
+
+```toml
+[build-dependencies]
+pyo3_bindgen = "=0.6.0"
+
+[dependencies]
+pyo3 = { version = "=0.30.1", features = ["auto-initialize"] }
+```
+
+`tutorial.py`:
+
+```py
+def answer_to(question: str) -> int:
+    """Return the answer to a question."""
+    return 42
+```
+
+`build.rs`:
+
+```rs
+use pyo3_bindgen::{Codegen, Config};
+use std::path::PathBuf;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=tutorial.py");
+    for name in ["PYO3_PYTHON", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?)
+        .join("bindings.rs");
+    let config = Config::builder()
+        .generate_dependencies(false)
+        .traverse_submodules(false)
+        .build();
+    Codegen::new(config)
+        .module_from_str(&std::fs::read_to_string("tutorial.py")?, "tutorial")?
+        .build_if_changed(output)?;
+    Ok(())
+}
+```
+
+`src/main.rs`:
+
+```rs
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 fn main() -> pyo3::PyResult<()> {
     pyo3::Python::attach(|py| {
-        let pi: f64 = math::pi(py)?;
-        println!("Python Pi: {pi}");
+        tutorial::pyo3_embed_python_source_code(py)?;
+        assert_eq!(tutorial::answer_to(py, "life")?, 42);
         Ok(())
     })
 }
 ```
 
-## Quick start
+### Macro
 
-With Rust 1.85+ and CPython 3.9–3.14 (shared `libpython`), run this from the repository root.
+The experimental `macros` feature generates bindings while compiling:
 
-```sh
-cargo run --locked -p pyo3_bindgen_examples --example math
+```toml
+[dependencies]
+pyo3 = { version = "0.30", features = ["auto-initialize"] }
+pyo3_bindgen = { version = "0.6", features = ["macros"] }
 ```
 
-It prints `Python Pi: 3.141592653589793`. Set `PYO3_PYTHON` to choose a Python executable.
+```rs
+pyo3_bindgen::import_python!("math");
 
-<a id="instructions"></a>
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        assert_eq!(math::pi(py)?, std::f64::consts::PI);
+        Ok(())
+    })
+}
+```
 
-## Use the bindings
+### CLI
 
-- <a id="-option-1-build-script"></a>[Generate bindings in a build script](/docs/USAGE.md#option-1-build-script).
-- <a id="-option-2-procedural-macros-experimental"></a>[Use the macro in your own crate](/docs/USAGE.md#option-2-procedural-macros-experimental).
-- <a id="-option-3-cli-tool"></a>[Generate a Rust file with the CLI](/docs/USAGE.md#option-3-cli-tool).
+```sh
+cargo install --locked pyo3_bindgen_cli
+pyo3_bindgen -m math --root math.sqrt -o src/bindings.rs
+```
 
-Live generation and capture execute Python code with your process’s privileges. Use trusted modules.
-To generate without running Python, read a <a id="capturing-and-replaying-python-interfaces"></a>[capture](/docs/USAGE.md#capturing-and-replaying-python-interfaces),
-<a id="reproducible-schema-builds"></a>[schema](/docs/USAGE.md#reproducible-schema-builds), or
-<a id="static-interface-stubs"></a>[`.pyi` stub](/docs/USAGE.md#static-interface-stubs). The bindings still use Python at runtime.
-
-<a id="working-with-dynamic-values"></a><a id="omitting-python-default-arguments"></a><a id="calling-inherited-methods"></a><a id="selecting-python-symbols"></a><a id="optional-type-mappings"></a><a id="handwritten-application-wrappers"></a><a id="current-limitations"></a><a id="environment-diagnosis"></a>
-
-For examples and troubleshooting, see [docs/USAGE.md](/docs/USAGE.md).
-
-<a id="overview"></a>
-
-Version `0.6` of `pyo3_bindgen` targets the `pyo3` `0.30` API.
-See the [upgrade notes](/docs/release_notes_0.6.md#before-upgrading) and [documentation](/docs/README.md).
-
-## License
-
-Licensed under either [MIT](https://opensource.org/license/mit/) or
-[Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0), at your option.
-
-## Contributing
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+`pyo3_bindgen --help` covers capture and replay, `.pyi` stubs, selection, and up-to-date checks.

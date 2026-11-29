@@ -58,9 +58,6 @@ stay private. Status codes include 400 for invalid envelopes, 403 for rejected o
 413 for oversized requests, 415 for media type, 422 for generation errors or limits,
 429 for a full queue, 408/503/504 for timeouts, and 502/503 for backend failures.
 
-The [external-IR contract](../../docs/EXTERNAL_IR_LOWERING_CONTRACT.md#wire-document-limits-and-identity)
-defines the envelope, schema, field grammar, exact JSON integers, identities, and metadata.
-
 ## Checks
 
 From the repository root, format and lint:

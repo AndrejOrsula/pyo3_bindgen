@@ -53,8 +53,8 @@
 //! [`BindingSource`] adapters may still run Python while loading. Generated bindings need a
 //! compatible runtime.
 //!
-//! Generated code may need the optional `numpy` or `num-complex` crates.
-//! The repository's `docs/USAGE.md` lists the supported type mappings.
+//! The `numpy` and `num-complex` features map `NumPy` arrays and complex numbers; generated
+//! code then needs the matching crates.
 
 #![warn(missing_docs)]
 #![warn(clippy::panic, clippy::unreachable)]

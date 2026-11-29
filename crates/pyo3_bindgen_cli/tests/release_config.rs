@@ -66,22 +66,8 @@ fn bounded_section<'a>(document: &'a str, start: &str, end: &str, name: &str) ->
         )
 }
 
-fn usage_build_tutorials(usage: &str) -> [(&'static str, &str); 2] {
-    [
-        (
-            "live",
-            bounded_section(usage, "Option 1: Build script", "Option 2:", "usage guide"),
-        ),
-        (
-            "schema",
-            bounded_section(
-                usage,
-                "### Reproducible schema builds",
-                "## Static interface stubs",
-                "usage guide",
-            ),
-        ),
-    ]
+fn readme_build_script(readme: &str) -> &str {
+    bounded_section(readme, "### Build script", "### Macro", "README")
 }
 
 fn parse_yaml(name: &str, source: &str) -> Yaml {
@@ -348,15 +334,6 @@ fn workspace_pyo3_version(root: &Path) -> String {
         .to_owned()
 }
 
-fn release_notes_path(root: &Path, release_minor_version: &str) -> PathBuf {
-    root.join(format!("docs/release_notes_{release_minor_version}.md"))
-}
-
-fn release_notes(root: &Path, release_minor_version: &str) -> String {
-    fs::read_to_string(release_notes_path(root, release_minor_version))
-        .expect("release notes for workspace package version should exist")
-}
-
 fn release_minor_version(root: &Path) -> String {
     minor_version(&workspace_package_version(root))
 }
@@ -448,36 +425,18 @@ fn release_version_examples_track_workspace_package_version() {
     );
 
     let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
-    let notes = release_notes(&root, &release_minor_version);
 
-    let version_note = format!("Version `{release_minor_version}` of `pyo3_bindgen`");
     let dependency_snippet = format!("pyo3_bindgen = {{ version = \"{release_minor_version}\"");
-    let release_notes_heading = format!("# pyo3_bindgen {release_minor_version} Release Notes");
 
     assert!(
-        readme.contains(&version_note),
-        "README API compatibility note should track workspace package and PyO3 versions"
+        readme_build_script(&readme).contains(&format!("pyo3_bindgen = \"={workspace_version}\"")),
+        "README build script should pin the workspace package version"
     );
-    assert!(
-        readme.contains("](/docs/USAGE.md)"),
-        "README should link to the usage guide in the current checkout"
-    );
-    for (name, tutorial) in usage_build_tutorials(&usage) {
-        assert!(
-            tutorial.contains(&format!("pyo3_bindgen = \"={workspace_version}\"")),
-            "usage guide {name} tutorial should pin the workspace package version"
-        );
-    }
     assert!(
         public_docs.matches(&dependency_snippet).count() >= 2,
         "public crate docs dependency examples should track workspace package minor version"
-    );
-    assert!(
-        notes.contains(&release_notes_heading),
-        "release notes heading should track workspace package minor version"
     );
 }
 
@@ -755,7 +714,7 @@ fn duplicated_pyo3_pins_track_the_workspace_version() {
         ),
         ("examples/playground/Cargo.toml", 1),
         ("examples/playground/compiler/Cargo.toml", 1),
-        ("docs/USAGE.md", 4),
+        ("README.md", 1),
     ] {
         let source = fs::read_to_string(root.join(path))
             .unwrap_or_else(|error| panic!("{path} should be readable: {error}"));
@@ -2653,8 +2612,6 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
             "publish {job_name} must run on a hosted Linux runner"
         );
     }
-    let security_policy = fs::read_to_string(root.join("SECURITY.md"))
-        .expect("repository security policy should exist");
     let deny_config =
         fs::read_to_string(root.join("deny.toml")).expect("cargo-deny config should exist");
     let pre_commit_config = fs::read_to_string(root.join(".pre-commit-config.yaml"))
@@ -3845,11 +3802,6 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "the license policy should permit the locked NumPy consumer fixture dependency"
     );
     assert!(
-        security_policy.contains("security/advisories/new")
-            && security_policy.contains("Do not open a public issue"),
-        "security policy should provide a private disclosure route"
-    );
-    assert!(
         !publish_workflow.contains("--no-verify")
             && !publish_workflow.contains("CARGO_REGISTRY_TOKEN: ${{ secrets."),
         "publishing should leave verification to the scripts and use short-lived trusted credentials"
@@ -3883,33 +3835,18 @@ fn pyo3_version_examples_track_workspace_pin() {
     let pyo3_minor_version = minor_version(&pyo3_version);
 
     let readme = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
-    let notes = release_notes(&root, &release_minor_version(&root));
 
-    let api_snippet = format!("targets the `pyo3` `{pyo3_minor_version}` API");
-    let release_notes_snippet = format!("PyO3 `{pyo3_minor_version}`");
-
-    assert!(
-        readme.contains(&api_snippet),
-        "README API compatibility note should track workspace pyo3 minor version"
-    );
     let dependency_snippet = format!("pyo3 = {{ version = \"{pyo3_minor_version}\"");
     assert!(
         public_docs.contains(&dependency_snippet),
         "public crate docs dependency example should track workspace pyo3 minor version"
     );
     assert!(
-        notes.contains(&release_notes_snippet),
-        "release notes should name the workspace pyo3 minor version"
+        readme_build_script(&readme).contains(&format!(r#"pyo3 = {{ version = "={pyo3_version}""#)),
+        "README build script should pin the workspace pyo3 patch version"
     );
-    for (name, tutorial) in usage_build_tutorials(&usage) {
-        assert!(
-            tutorial.contains(&format!(r#"pyo3 = {{ version = "={pyo3_version}""#)),
-            "usage guide {name} tutorial should pin the workspace pyo3 patch version"
-        );
-    }
 }
 
 #[test]
@@ -3926,37 +3863,31 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
         "pyo3_bindgen = {{ version = \"{release_minor_version}\", features = [\"macros\"] }}"
     );
 
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).expect("docs/USAGE.md should exist");
+    let usage = fs::read_to_string(root.join("README.md")).expect("README.md should exist");
     let public_docs = fs::read_to_string(root.join("crates/pyo3_bindgen/src/lib.rs"))
         .expect("pyo3_bindgen public docs should exist");
-    let build_script =
-        bounded_section(&usage, "Option 1: Build script", "Option 2:", "usage guide");
-    let macros = bounded_section(
-        &usage,
-        "Option 2: Procedural macros",
-        "Option 3:",
-        "usage guide",
-    );
+    let build_script = readme_build_script(&usage);
+    let macros = bounded_section(&usage, "### Macro", "### CLI", "README");
 
     assert!(
         build_script.contains(&pinned_pyo3_dependency),
-        "usage guide build-script instructions should require direct PyO3 dependency"
+        "README build-script instructions should require direct PyO3 dependency"
     );
     assert!(
         !build_script.contains("pyo3_bindgen::pyo3"),
-        "usage guide must not claim facade re-export can satisfy generated `::pyo3` paths"
+        "README must not claim facade re-export can satisfy generated `::pyo3` paths"
     );
     assert!(
         macros.contains(&pyo3_dependency),
-        "usage guide macro instructions should require direct PyO3 dependency"
+        "README macro instructions should require direct PyO3 dependency"
     );
     assert!(
         macros.contains(&facade_dependency),
-        "usage guide macro instructions should enable macros on the facade crate"
+        "README macro instructions should enable macros on the facade crate"
     );
     assert!(
         !macros.contains("pyo3_bindgen_macros =") && !macros.contains("add `pyo3_bindgen_macros`"),
-        "usage guide must not instruct consumers to depend on the internal macro crate"
+        "README must not instruct consumers to depend on the internal macro crate"
     );
 
     let public_build_script =
@@ -3969,32 +3900,4 @@ fn public_dependency_guidance_matches_generated_code_requirements() {
         !public_build_script.contains("pyo3_bindgen::pyo3"),
         "public crate docs must not claim facade re-export can satisfy generated `::pyo3` paths"
     );
-}
-
-#[test]
-fn release_notes_cover_api_breakage_and_fallbacks() {
-    let Some(root) = workspace_root() else {
-        return;
-    };
-    let release_minor_version = release_minor_version(&root);
-    let notes = release_notes(&root, &release_minor_version);
-    let notes = normalize_whitespace(&notes).to_lowercase();
-
-    for required in [
-        "generated api breakage",
-        "wrapper semantics",
-        "enum mirror behavior",
-        "report format",
-        "known fallbacks",
-        "gymnasium",
-        "cartpole-v1",
-        "generic",
-        "pyo3",
-        "cpython",
-    ] {
-        assert!(
-            notes.contains(required),
-            "release notes should cover {required}"
-        );
-    }
 }

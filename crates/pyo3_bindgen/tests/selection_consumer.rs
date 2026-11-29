@@ -5,6 +5,32 @@ use std::fs;
 #[allow(dead_code)]
 mod bounded_consumer;
 
+const SELECTION_PYTHON: &str = r"def keep(value: int) -> int:
+    return value + 1
+
+
+def omit() -> int:
+    return 99
+";
+const SELECTION_BUILD: &str = r#"    let selected = Codegen::new(config)
+        .with_selection(pyo3_bindgen::selection::SelectionOptions::new(["tutorial.keep"]))?
+        .module_from_str(&std::fs::read_to_string("tutorial.py")?, "tutorial")?
+        .generate_artifact_with_selection()?;
+    assert_eq!(selected.manifest().roots(), ["tutorial.keep"]);
+    assert!(!selected.generated().artifact.contents().contains("pub fn omit"));
+    selected.generated().artifact.write(output)?;
+"#;
+const SELECTION_MAIN: &str = r#"include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+fn main() -> pyo3::PyResult<()> {
+    pyo3::Python::attach(|py| {
+        tutorial::pyo3_embed_python_source_code(py)?;
+        assert_eq!(tutorial::keep(py, 41)?, 42);
+        Ok(())
+    })
+}
+"#;
+
 fn blocks<'a>(section: &'a str, language: &str) -> Vec<&'a str> {
     section
         .split(&format!("```{language}\n"))
@@ -14,30 +40,25 @@ fn blocks<'a>(section: &'a str, language: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn documented_selection_and_python_free_ir_compile_and_run_through_the_facade() {
+fn selection_and_python_free_ir_compile_and_run_through_the_facade() {
     let Some(root) = bounded_consumer::workspace_root("selection_consumer") else {
         return;
     };
-    let usage = fs::read_to_string(root.join("docs/USAGE.md")).unwrap();
+    let usage = fs::read_to_string(root.join("README.md")).unwrap();
     let section = |heading: &str| {
         let (_, body) = usage
             .split_once(&format!("### {heading}\n"))
-            .unwrap_or_else(|| panic!("usage guide is missing {heading}"));
+            .unwrap_or_else(|| panic!("README is missing {heading}"));
         body.split("\n### ").next().unwrap()
     };
-    let selection = section("Selecting Python symbols");
-    let rust = blocks(selection, "rs");
-    let python = blocks(selection, "py");
-    assert_eq!(rust.len(), 2);
-    assert_eq!(python.len(), 1);
-    let build = blocks(section("Option 1: Build script"), "rs")[0];
+    let build = blocks(section("Build script"), "rs")[0];
     let (setup, chain) = build
         .split_once("    Codegen::new(config)")
-        .expect("Option 1 must contain the generation chain");
+        .expect("the README build script must contain the generation chain");
     let (_, finish) = chain
         .split_once(".build_if_changed(output)?;")
-        .expect("Option 1 must write the bindings");
-    let selection_build = format!("{setup}{}{finish}", rust[0].trim_end());
+        .expect("the README build script must write the bindings");
+    let selection_build = format!("{setup}{}{finish}", SELECTION_BUILD.trim_end());
     for edition in ["2021", "2024"] {
         for live in [false, true] {
             let mut consumer = bounded_consumer::ConsumerWorkspace::new("selection-api");
@@ -61,9 +82,9 @@ serde_json = "1"
             )
             .unwrap();
             if live {
-                fs::write(consumer.path().join("tutorial.py"), python[0]).unwrap();
+                fs::write(consumer.path().join("tutorial.py"), SELECTION_PYTHON).unwrap();
                 fs::write(consumer.path().join("build.rs"), &selection_build).unwrap();
-                fs::write(consumer.path().join("src/main.rs"), rust[1]).unwrap();
+                fs::write(consumer.path().join("src/main.rs"), SELECTION_MAIN).unwrap();
             } else {
                 fs::write(consumer.path().join("build.rs"), r###"
 use pyo3_bindgen::{Codegen, SchemaIr, selection::{ReferencedTypes, SelectedArtifact, SelectionOptions}};

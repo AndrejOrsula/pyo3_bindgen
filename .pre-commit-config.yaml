@@ -4,15 +4,6 @@
 minimum_pre_commit_version: "4.6.0"
 exclude: Cargo.lock
 repos:
-  - repo: local
-    hooks:
-      - id: documentation-contract
-        name: documentation contract
-        entry: scripts/check-docs.sh
-        language: system
-        pass_filenames: false
-        files: (^|/)docs/.*\.md$|(^|/).*\.md$
-
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
     hooks:

@@ -8,8 +8,7 @@ use std::path::Path;
 
 /// Generation report and provenance data.
 ///
-/// The wire shape is defined by the [generation report schema](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/schemas/generation_report.json)
-/// and the [report producer contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/docs/PRODUCER_SUPPORT.md#reportprovenance-consumers).
+/// The wire shape is defined by the [generation report schema](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/schemas/generation_report.json).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationReport {
     /// Deterministic correlation fingerprint for this source/config operation.
@@ -37,8 +36,7 @@ const fn report_complete_default() -> bool {
 /// A generation report together with forward-compatible root-level extensions.
 ///
 /// Extensions are flattened into the report object. Serialization rejects keys reserved by
-/// [`GenerationReport`], including `operation_id` when that optional field is omitted; see the
-/// [report producer contract](https://github.com/AndrejOrsula/pyo3_bindgen/blob/dev/docs/PRODUCER_SUPPORT.md#reportprovenance-consumers).
+/// [`GenerationReport`], including `operation_id` when that optional field is omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
 pub struct GenerationReportDocument {

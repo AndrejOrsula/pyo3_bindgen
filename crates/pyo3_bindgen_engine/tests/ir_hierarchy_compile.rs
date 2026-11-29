@@ -536,7 +536,7 @@ fn contract_module() -> ModuleIr {
     }
 }
 
-/// The external-IR lowering contract (see `docs/EXTERNAL_IR_LOWERING_CONTRACT.md`): each IR
+/// External-IR lowering: each IR
 /// shape lowers to a documented Rust shape, the output is byte-stable across runs, and the
 /// whole module compiles (proving no dangling reference to an omitted type). Guards the
 /// forwarder-bloat, `set[Enum]` → `PySet` and rejected-RNA-IR regressions.
@@ -714,7 +714,7 @@ pub mod __flagset_probe {
     );
 }
 
-/// The same `set[Flags]` lowering promised by `docs/EXTERNAL_IR_LOWERING_CONTRACT.md`, but
+/// The same `set[Flags]` external-IR lowering, but
 /// reached through STRICT external IR via the per-enum `plain_mirror` opt-in instead of the
 /// blanket `--lenient-ir` escape hatch. A producer that signs off on dropping flag semantics
 /// must get the identical `HashSet<Flags>` property, not a raw `Bound<PySet>`.
