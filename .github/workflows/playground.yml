@@ -22,24 +22,13 @@ on:
       - "crates/**"
       - "examples/playground/**"
   workflow_dispatch:
-    inputs:
-      deploy:
-        description: Deploy the playground to GitHub Pages
-        required: true
-        type: boolean
-        default: false
-      upload_artifacts:
-        description: Upload the playground site and screenshots for review
-        required: true
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: "${{ github.workflow }}-${{ inputs.deploy && 'deploy' || github.ref }}"
-  cancel-in-progress: ${{ !inputs.deploy }}
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   PYTHON_VERSION: "3.14.2"
@@ -54,16 +43,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Enforce public main Pages source
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy }}
-        env:
-          GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          set -euo pipefail
-          [[ "${GITHUB_REPOSITORY}" == AndrejOrsula/pyo3_bindgen ]] || { echo "Pages deployment requires AndrejOrsula/pyo3_bindgen" >&2; exit 1; }
-          [[ "${GITHUB_REPOSITORY_PRIVATE}" == false ]] || { echo "Pages deployment requires a public repository" >&2; exit 1; }
-          [[ "${GITHUB_REF}" == refs/heads/main ]] || { echo "Pages deployment requires refs/heads/main" >&2; exit 1; }
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -183,8 +162,7 @@ jobs:
             cmp "${first}/archives/${example}.zip" "${PLAYGROUND_WORK}/pages/playground/curated/archives/${example}.zip"
           done
       - name: Upload screenshots
-        id: screenshots
-        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts }}
+        if: ${{ failure() }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -192,70 +170,24 @@ jobs:
           path: ${{ env.PLAYGROUND_WORK }}/evidence
           if-no-files-found: ignore
           retention-days: 7
-
       - name: Upload the site
-        id: site_artifact
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.deploy || inputs.upload_artifacts) }}
-        continue-on-error: ${{ !inputs.deploy }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.repository == 'AndrejOrsula/pyo3_bindgen' && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          name: playground-site
           path: ${{ env.PLAYGROUND_WORK }}/pages
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Report optional artifact upload failures
-        if: ${{ always() && (steps.screenshots.outcome == 'failure' || (github.event_name == 'workflow_dispatch' && inputs.upload_artifacts && !inputs.deploy && steps.site_artifact.outcome == 'failure')) }}
-        env:
-          SCREENSHOTS_OUTCOME: ${{ steps.screenshots.outcome }}
-          SITE_ARTIFACT_OUTCOME: ${{ steps.site_artifact.outcome }}
-          DEPLOY_REQUESTED: ${{ inputs.deploy }}
-        run: |
-          {
-            echo '### Optional artifact upload failed'
-            if [[ "${SCREENSHOTS_OUTCOME}" == failure ]]; then
-              echo '- Screenshot upload failed; this best-effort upload does not fail the job.'
-            fi
-            if [[ "${SITE_ARTIFACT_OUTCOME}" == failure && "${DEPLOY_REQUESTED}" != true ]]; then
-              echo '- Review site upload failed; this best-effort upload does not fail the job.'
-            fi
-          } >> "${GITHUB_STEP_SUMMARY}"
 
   deploy:
     needs: build
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
+    if: ${{ github.repository == 'AndrejOrsula/pyo3_bindgen' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      actions: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}playground/
     steps:
-      # Keep this guard before every action in the credential-bearing job.
-      - name: Enforce public main Pages deployment
-        env:
-          GITHUB_REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
-          INPUTS_DEPLOY: ${{ inputs.deploy }}
-        run: |
-          set -euo pipefail
-          [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]] || { echo "Pages deployment requires workflow_dispatch" >&2; exit 1; }
-          [[ "${GITHUB_REPOSITORY}" == AndrejOrsula/pyo3_bindgen ]] || { echo "Pages deployment requires AndrejOrsula/pyo3_bindgen" >&2; exit 1; }
-          [[ "${GITHUB_REPOSITORY_PRIVATE}" == false ]] || { echo "Pages deployment requires a public repository" >&2; exit 1; }
-          [[ "${GITHUB_REF}" == refs/heads/main ]] || { echo "Pages deployment requires refs/heads/main" >&2; exit 1; }
-          [[ "${GITHUB_WORKFLOW_REF}" == AndrejOrsula/pyo3_bindgen/.github/workflows/playground.yml@refs/heads/main ]] || { echo "Pages deployment workflow ref is not trusted" >&2; exit 1; }
-          [[ "${INPUTS_DEPLOY}" == true ]] || { echo "Pages deployment was not explicitly requested" >&2; exit 1; }
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: playground-site
-          path: ${{ runner.temp }}/pages
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: ${{ runner.temp }}/pages
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

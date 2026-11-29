@@ -368,16 +368,6 @@ fn workflow_step<'a>(job: &'a Yaml, name: &str) -> &'a Yaml {
     workflow_step_by_name(steps, name).0
 }
 
-fn workflow_dispatch_input<'a>(workflow: &'a Yaml, name: &str) -> &'a Yaml {
-    yaml_get(
-        yaml_get(
-            yaml_get(yaml_get(workflow, "on"), "workflow_dispatch"),
-            "inputs",
-        ),
-        name,
-    )
-}
-
 fn workflow_job_steps(job: &Yaml) -> &[Yaml] {
     yaml_get(job, "steps")
         .as_vec()
@@ -425,7 +415,7 @@ fn yaml_contains_key_recursive(value: &Yaml, key: &str) -> bool {
 }
 
 #[test]
-fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_guards() {
+fn playground_stages_the_curated_root_before_browser_tests() {
     let root = workspace_root();
     let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
     let build = workflow_job(&workflow, "build");
@@ -461,29 +451,6 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
     assert_eq!(
         yaml_string(
             yaml_get(
-                workflow_step(build, "Enforce public main Pages source"),
-                "name"
-            ),
-            "Pages source guard name"
-        ),
-        "Enforce public main Pages source"
-    );
-    assert_eq!(
-        yaml_string(
-            yaml_get(
-                workflow_step(
-                    workflow_job(&workflow, "deploy"),
-                    "Enforce public main Pages deployment"
-                ),
-                "name"
-            ),
-            "Pages deployment guard name"
-        ),
-        "Enforce public main Pages deployment"
-    );
-    assert_eq!(
-        yaml_string(
-            yaml_get(
                 yaml_get(workflow_job(&workflow, "deploy"), "environment"),
                 "name"
             ),
@@ -497,13 +464,6 @@ fn playground_stages_the_curated_root_before_browser_tests_and_keeps_delivery_gu
         "read"
     );
     let deploy_permissions = yaml_get(workflow_job(&workflow, "deploy"), "permissions");
-    assert_eq!(
-        yaml_string(
-            yaml_get(deploy_permissions, "actions"),
-            "actions permission"
-        ),
-        "read"
-    );
     assert_eq!(
         yaml_string(yaml_get(deploy_permissions, "pages"), "Pages permission"),
         "write"
@@ -881,91 +841,44 @@ fn cpython_matrix_names_the_engine_tests_in_flight_before_the_full_suite() {
 }
 
 #[test]
-fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
+fn playground_deploys_public_main_and_uploads_screenshots_on_failure() {
     let root = workspace_root();
     let workflow = parse_workflow(&root.join(".github/workflows/playground.yml"));
     let build = workflow_job(&workflow, "build");
     let deploy = workflow_job(&workflow, "deploy");
+    let public_main = "${{ github.repository == 'AndrejOrsula/pyo3_bindgen' && github.ref == 'refs/heads/main' }}";
 
-    let deploy_input = workflow_dispatch_input(&workflow, "deploy");
     assert!(
-        yaml_string(yaml_get(deploy_input, "type"), "deploy input type") == "boolean"
-            && yaml_get(deploy_input, "default").as_bool() == Some(false),
-        "Pages deployment must remain an opt-in manual input"
-    );
-    assert!(
-        yaml_string(yaml_get(deploy, "if"), "deploy job condition")
-            == "${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}"
+        yaml_string(yaml_get(deploy, "if"), "deploy job condition") == public_main
+            && yaml_string(yaml_get(deploy, "needs"), "deploy prerequisite") == "build"
             && !yaml_has_field(deploy, "continue-on-error"),
-        "Pages deployment must require explicit dispatch and propagate job failure"
+        "Pages deployment must follow a successful build of public main"
     );
-
-    let upload_artifacts = workflow_dispatch_input(&workflow, "upload_artifacts");
+    let deployment = workflow_step(deploy, "Deploy to GitHub Pages");
     assert!(
-        yaml_string(
-            yaml_get(upload_artifacts, "type"),
-            "upload artifacts input type"
-        ) == "boolean"
-            && yaml_get(upload_artifacts, "default").as_bool() == Some(false),
-        "review artifact uploads must be an opt-in manual input"
-    );
-
-    let screenshots = workflow_step(build, "Upload screenshots");
-    assert_eq!(
-        yaml_string(yaml_get(screenshots, "id"), "screenshots step id"),
-        "screenshots"
-    );
-    assert_eq!(
-        yaml_string(yaml_get(screenshots, "if"), "screenshots upload condition"),
-        "${{ always() && github.event_name == 'workflow_dispatch' && inputs.upload_artifacts }}"
-    );
-    assert_eq!(
-        yaml_get(screenshots, "continue-on-error").as_bool(),
-        Some(true)
+        yaml_string(yaml_get(deployment, "uses"), "deployment action")
+            .starts_with("actions/deploy-pages@"),
+        "the deploy job must publish the uploaded Pages artifact"
     );
 
     let site = workflow_step(build, "Upload the site");
-    assert_eq!(
-        yaml_string(yaml_get(site, "id"), "site upload step id"),
-        "site_artifact"
-    );
-    assert_eq!(
-        yaml_string(yaml_get(site, "if"), "site upload condition"),
-        "${{ github.event_name == 'workflow_dispatch' && (inputs.deploy || inputs.upload_artifacts) }}"
-    );
-    assert_eq!(
-        yaml_string(
-            yaml_get(site, "continue-on-error"),
-            "site upload failure policy"
-        ),
-        "${{ !inputs.deploy }}"
-    );
-    assert_eq!(
-        yaml_string(
-            yaml_get(yaml_get(site, "with"), "if-no-files-found"),
-            "site artifact missing-file policy"
-        ),
-        "error"
+    assert!(
+        yaml_string(yaml_get(site, "if"), "site upload condition") == public_main
+            && yaml_string(yaml_get(site, "uses"), "site upload action")
+                .starts_with("actions/upload-pages-artifact@")
+            && yaml_string(yaml_get(yaml_get(site, "with"), "path"), "site path")
+                == "${{ env.PLAYGROUND_WORK }}/pages"
+            && !yaml_has_field(site, "continue-on-error"),
+        "public main must upload the tested site as the Pages artifact"
     );
 
-    let upload_report = workflow_step(build, "Report optional artifact upload failures");
-    assert_eq!(
-        yaml_string(
-            yaml_get(upload_report, "if"),
-            "artifact failure report condition"
-        ),
-        "${{ always() && (steps.screenshots.outcome == 'failure' || (github.event_name == 'workflow_dispatch' && inputs.upload_artifacts && !inputs.deploy && steps.site_artifact.outcome == 'failure')) }}"
+    let screenshots = workflow_step(build, "Upload screenshots");
+    assert!(
+        yaml_string(yaml_get(screenshots, "if"), "screenshots upload condition")
+            == "${{ failure() }}"
+            && yaml_get(screenshots, "continue-on-error").as_bool() == Some(true),
+        "screenshot upload must be a best-effort failure aid"
     );
-    assert_eq!(
-        yaml_string(
-            yaml_get(yaml_get(upload_report, "env"), "DEPLOY_REQUESTED"),
-            "deploy requested environment"
-        ),
-        "${{ inputs.deploy }}"
-    );
-    assert!(workflow_run(upload_report, "artifact failure reporting script").contains(
-        "if [[ \"${SITE_ARTIFACT_OUTCOME}\" == failure && \"${DEPLOY_REQUESTED}\" != true ]]; then"
-    ));
 
     for name in [
         "Build the native CLI for comparison",
@@ -983,28 +896,6 @@ fn playground_artifact_uploads_are_opt_in_best_effort_and_deploy_required() {
     assert!(
         !yaml_has_field(build, "continue-on-error"),
         "the required build job must not mask failures"
-    );
-
-    assert_eq!(
-        yaml_string(yaml_get(deploy, "needs"), "deploy prerequisite"),
-        "build"
-    );
-    let deployment_guard = workflow_step(deploy, "Enforce public main Pages deployment");
-    assert!(workflow_run(deployment_guard, "deployment guard").contains("GITHUB_EVENT_NAME"));
-    let download = workflow_job_steps(deploy)
-        .iter()
-        .find(|step| {
-            yaml_get_opt(step, "uses")
-                .and_then(Yaml::as_str)
-                .is_some_and(|uses| uses.starts_with("actions/download-artifact@"))
-        })
-        .expect("deploy job should download the site artifact");
-    assert_eq!(
-        yaml_string(
-            yaml_get(yaml_get(download, "with"), "name"),
-            "download artifact name"
-        ),
-        "playground-site"
     );
 }
 

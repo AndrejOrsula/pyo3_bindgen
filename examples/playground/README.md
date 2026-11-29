@@ -246,11 +246,5 @@ text.
 ## Deploy
 
 The [Playground workflow](../../.github/workflows/playground.yml) builds and tests crate and
-playground changes. On manual runs, `upload_artifacts` saves screenshots and the site (default
-`false`). Screenshot upload may fail. Deployment requires the site upload.
-
-The public demo is served from `gh-pages:/`. The Playground workflow builds and tests changes;
-its manual deployment uploads the site artifact to GitHub Pages.
-
-If Pages switches to GitHub Actions, dispatch the workflow on public `main`
-with `deploy=true`.
+playground changes. On public `main`, it deploys the tested site to GitHub Pages. Failed runs
+upload screenshots.
