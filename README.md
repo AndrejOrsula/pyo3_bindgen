@@ -1,5 +1,11 @@
 # pyo3_bindgen
 
+<p align="center">
+  <a href="https://andrejorsula.github.io/pyo3_bindgen/playground/">
+    <img src=".github/media/overview.svg" width="960" alt="Animated overview: pyo3_bindgen turns Python modules into typed PyO3 bindings that Rust code calls. Select the image to open the browser playground.">
+  </a>
+</p>
+
 Generate Rust bindings for Python modules with PyO3. The experimental
 `import_python!` macro imports Python’s `math` module at compile time.
 
