@@ -1085,7 +1085,7 @@ fn dependency_audit_runs_pinned_and_scoped_before_expensive_rust_jobs() {
     let (install_step, install_audit) = workflow_step_by_field(
         steps,
         "uses",
-        "taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91",
+        "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
     );
     let (_, audit) = workflow_step_by_field(
         steps,

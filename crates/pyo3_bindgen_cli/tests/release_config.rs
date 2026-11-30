@@ -2994,7 +2994,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         workflow_job_steps(cargo_deny_job).iter().any(|step| {
             step["uses"].as_str()
-                == Some("taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91")
+                == Some("taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83")
                 && step["with"]["tool"].as_str() == Some("cargo-deny@0.22.1")
         }),
         "cargo-deny must use the existing pinned native installer and version"
@@ -3778,7 +3778,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
     assert!(
         security_workflow.contains("schedule:")
             && cargo_deny_workflow
-                .contains("taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91",)
+                .contains("taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",)
             && !cargo_deny_workflow.contains("cargo-deny-action@"),
         "security workflow should refresh advisory evidence on a schedule"
     );
@@ -3787,7 +3787,7 @@ fn release_workflows_are_pinned_read_only_and_fail_closed() {
         "crates/pyo3_bindgen_engine/tests/fixtures/numpy_consumer/Cargo.toml",
         "Cargo.toml.fixture",
         "Cargo.lock.fixture",
-        "taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31",
+        "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11",
         "tool: cargo-deny@0.22.1",
         "--all-features --config deny.toml",
         "check --allow license-exception-not-encountered advisories bans licenses sources",
