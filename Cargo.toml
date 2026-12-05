@@ -57,7 +57,7 @@ tree-sitter-language = { version = "=0.1.7" }
 tree-sitter-python = { version = "=0.25.0" }
 typed-builder = { version = "0.22" }
 unicode-normalization = { version = "0.1" }
-windows-sys = { version = "0.61" }
+windows-sys = { version = "0.101" }
 yaml-rust2 = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
