@@ -13,7 +13,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["http1", "jso
 hyper = { version = "=1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["server", "server-graceful", "service", "tokio"] }
 libc = "=0.2.191"
-jsonschema = { version = "=0.63.2", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "=0.64.1", default-features = false, features = ["arbitrary-precision"] }
 pyo3_bindgen = { path = "../../crates/pyo3_bindgen", version = "0.6.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "raw_value"] }
